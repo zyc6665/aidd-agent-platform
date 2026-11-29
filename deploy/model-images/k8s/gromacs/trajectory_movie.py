@@ -776,6 +776,53 @@ def _signature_group_number_matching_is_forced(
     return True
 
 
+def _signature_group_with_unreadable_number_is_forced(
+    expected_numbers: Sequence[int | None],
+    actual_numbers: Sequence[int | None],
+    slots: Sequence[int],
+) -> bool:
+    """Whether a signature group containing unreadable numbers still pins order.
+
+    A slot whose expected or actual number is unreadable skips the numbering
+    check entirely. The helper accepts only when it can prove the pairing: at
+    most one member is unreadable, its actual value is readable, the readable
+    neighbours are uniquely paired among themselves, and that actual value
+    disagrees with every readable neighbour's expected number. An exchange then
+    lands on a checked pair. Only that one direction can be observed: an
+    unreadable actual is refused outright, because its value could match any
+    neighbour. The refusal is therefore conservative, not a claim that every
+    rejected input hides an unseen exchange.
+    """
+    opaque = [
+        slot
+        for slot in slots
+        if expected_numbers[slot] is None or actual_numbers[slot] is None
+    ]
+    if len(opaque) > 1:
+        return False
+    if not opaque:
+        return _signature_group_number_matching_is_forced(
+            expected_numbers, actual_numbers, slots
+        )
+    opaque_set = set(opaque)
+    readable = [slot for slot in slots if slot not in opaque_set]
+    if len(readable) >= 2 and not _signature_group_number_matching_is_forced(
+        expected_numbers, actual_numbers, readable
+    ):
+        return False
+    opaque_slot = opaque[0]
+    opaque_actual = actual_numbers[opaque_slot]
+    if opaque_actual is None:
+        return False
+    if any(
+        expected_numbers[slot] is not None
+        and _residue_numbers_match(expected_numbers[slot], opaque_actual)
+        for slot in readable
+    ):
+        return False
+    return True
+
+
 def _atom_serial(atom: Any) -> int | None:
     """Atom serial as a positive int, or None when the source cannot prove one."""
     value = getattr(atom, "serial", None)
@@ -1087,8 +1134,9 @@ def _validate_trajectory_topology(
         # fold the whole run is one residue identity, so every repeated name in
         # it needs its atom serial. Without a fold, only a repeat inside one PDB
         # residue is ambiguous: a GRO run may legitimately merge two PDB
-        # residues across a chain boundary, where the same atom name appears
-        # twice and the positional order is all either file carries. Runs with
+        # residues across a chain/segment/icode boundary (any change in the PDB
+        # residue key), where the same atom name appears twice and the
+        # positional order is all either file carries. Runs with
         # an unreadable number cannot prove a fold either, so they take the
         # per-residue scope.
         template_residue_keys = [
@@ -1152,17 +1200,19 @@ def _validate_trajectory_topology(
                     "without atom-serial proof; refusing to render"
                 )
             else:
-                # No readable pair proves the identity of these runs. A run
-                # alone in its signature has no run it could hide behind, but
-                # two interchangeable runs could exchange without changing any
-                # field the output compares -- and the swap sends the
-                # unreadable number into the other slot, so the numbering check
-                # cannot see it either. The signature group must therefore
-                # prove the pairing by its numbers, which it cannot while a
-                # member is unreadable.
+                # No readable pair proves the whole set, but a signature group
+                # may still pin its own order. A run alone in its signature has
+                # no run it could hide behind. Two interchangeable runs could
+                # exchange without changing any field the output compares, so
+                # the group's numbers must prove the pairing -- including when
+                # exactly one member is unreadable: its readable value has to
+                # disagree with every neighbour, because an exchange would then
+                # land on a checked pair. Anything the group cannot prove (a
+                # second unreadable member, or an unreadable actual whose value
+                # could agree with a neighbour) is refused conservatively.
                 if any(
                     len(group) > 1
-                    and not _signature_group_number_matching_is_forced(
+                    and not _signature_group_with_unreadable_number_is_forced(
                         expected_numbers, traj_numbers, group
                     )
                     for group in _signature_groups(

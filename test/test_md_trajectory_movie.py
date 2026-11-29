@@ -1650,6 +1650,76 @@ def test_gro_topology_accepts_chain_boundary_merged_by_gro(tmp_path: Path):
     assert stats["written"] is True
 
 
+def test_gro_topology_accepts_segment_boundary_merged_by_gro(tmp_path: Path):
+    """A TER line splits PDB segments, but GRO records carry no segment at all:
+    two ALA 1 residues, one per segment, are still one MDTraj residue. The
+    duplicate CA names are only ambiguous inside one PDB residue key, so the
+    per-residue scope must accept the merge instead of demanding serials."""
+    pdb = tmp_path / "topology.pdb"
+    pdb.write_text(
+        "\n".join(
+            [
+                _pdb_line(1, "CA", "ALA", "A", 1, element="C"),
+                "TER",
+                _pdb_line(2, "CA", "ALA", "A", 1, element="C"),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    gro = tmp_path / "md.gro"
+    gro.write_text("test gro\n2\n" + "   5.00000   5.00000   5.00000\n", encoding="utf-8")
+    xtc = tmp_path / "md.xtc"
+    xtc.write_bytes(b"xtc")
+
+    gro_atoms = [
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=1),
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=1),
+    ]
+    trajectory = _two_frame_trajectory(gro_atoms)
+    stats = movie.export_desolvated_pdb_movie(
+        pdb, xtc, tmp_path / "movie.pdb",
+        topology_gro=gro,
+        trajectory_loader=lambda top, traj: trajectory,
+    )
+    assert stats["written"] is True
+    assert (tmp_path / "movie.pdb").is_file()
+
+
+def test_gro_topology_accepts_icode_boundary_merged_by_gro(tmp_path: Path):
+    """Insertion codes distinguish PDB residues that GRO cannot represent: ALA 1
+    and ALA 1B merge into one MDTraj residue. Their CA atoms share a name but
+    sit in different PDB residue keys, so the merge is not ambiguous."""
+    pdb = tmp_path / "topology.pdb"
+    pdb.write_text(
+        "\n".join(
+            [
+                _pdb_line(1, "CA", "ALA", "A", 1, element="C"),
+                _pdb_line(2, "CA", "ALA", "A", 1, icode="B", element="C"),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    gro = tmp_path / "md.gro"
+    gro.write_text("test gro\n2\n" + "   5.00000   5.00000   5.00000\n", encoding="utf-8")
+    xtc = tmp_path / "md.xtc"
+    xtc.write_bytes(b"xtc")
+
+    gro_atoms = [
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=1),
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=1),
+    ]
+    trajectory = _two_frame_trajectory(gro_atoms)
+    stats = movie.export_desolvated_pdb_movie(
+        pdb, xtc, tmp_path / "movie.pdb",
+        topology_gro=gro,
+        trajectory_loader=lambda top, traj: trajectory,
+    )
+    assert stats["written"] is True
+    assert (tmp_path / "movie.pdb").is_file()
+
+
 def test_gro_topology_rejects_renumbering_without_atom_serial_proof(tmp_path: Path):
     """Residue numbers alone cannot prove atom order after a renumbering: a clean
     1..N rewrite would also accept two same-resname residues swapped in place.
@@ -2799,11 +2869,79 @@ def test_gro_topology_rejects_twin_runs_with_unreadable_residue_numbers(tmp_path
     assert not (tmp_path / "bad.pdb").exists()
 
 
+def test_gro_topology_accepts_single_unreadable_number_beside_a_readable_pair(tmp_path: Path):
+    """One PDB field is unreadable and the other is 1; the trajectory numbers 2
+    and 1 still pin the pairing. Exchanging the runs would put 2 against the
+    readable 1, which the numbering check rejects, so the order is provable and
+    the movie must be written instead of refusing every group with an opaque
+    member."""
+    ca_line = _pdb_line(0, "CA", "ALA", "A", 1, element="C")
+    invalid_line = ca_line[:22] + "9ZZZ" + ca_line[26:]
+    pdb = tmp_path / "topology.pdb"
+    pdb.write_text("\n".join([invalid_line, ca_line]) + "\n", encoding="utf-8")
+    gro = tmp_path / "md.gro"
+    gro.write_text("test gro\n2\n   5.00000   5.00000   5.00000\n", encoding="utf-8")
+    xtc = tmp_path / "md.xtc"
+    xtc.write_bytes(b"xtc")
+
+    atoms = [
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=2),
+        _NamedGroAtom("CA", "C", "ALA", resindex=1, resseq=1),
+    ]
+    stats = movie.export_desolvated_pdb_movie(
+        pdb, xtc, tmp_path / "movie.pdb",
+        topology_gro=gro,
+        trajectory_loader=lambda top, traj: _two_frame_trajectory(atoms),
+    )
+    assert stats["written"] is True
+    assert (tmp_path / "movie.pdb").is_file()
+
+
+def test_gro_topology_rejects_unreadable_number_matching_a_readable_neighbour(tmp_path: Path):
+    """The unreadable ALA and the readable ALA 1 are separated by GLY 3, so the
+    trajectory residue grouping is what MDTraj would build (two equal keys next
+    to each other would merge). The opaque run's readable value 1 agrees with
+    its ALA neighbour, so exchanging the two runs would satisfy both visible
+    pairs and stay invisible; the group must be refused."""
+    ca_line = _pdb_line(0, "CA", "ALA", "A", 1, element="C")
+    invalid_line = ca_line[:22] + "9ZZZ" + ca_line[26:]
+    pdb = tmp_path / "topology.pdb"
+    pdb.write_text(
+        "\n".join(
+            [
+                invalid_line,
+                _pdb_line(0, "CB", "GLY", "A", 3, element="C"),
+                ca_line,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    gro = tmp_path / "md.gro"
+    gro.write_text("test gro\n3\n   5.00000   5.00000   5.00000\n", encoding="utf-8")
+    xtc = tmp_path / "md.xtc"
+    xtc.write_bytes(b"xtc")
+
+    atoms = [
+        _NamedGroAtom("CA", "C", "ALA", resindex=0, resseq=1),
+        _NamedGroAtom("CB", "C", "GLY", resindex=1, resseq=3),
+        _NamedGroAtom("CA", "C", "ALA", resindex=2, resseq=1),
+    ]
+    with pytest.raises(ValueError, match="without atom-serial proof"):
+        movie.export_desolvated_pdb_movie(
+            pdb, xtc, tmp_path / "bad.pdb",
+            topology_gro=gro,
+            trajectory_loader=lambda top, traj: _two_frame_trajectory(atoms),
+        )
+    assert not (tmp_path / "bad.pdb").exists()
+
+
 def test_gro_topology_rejects_duplicate_atom_names_without_fold_or_serials(tmp_path: Path):
-    """Two LIG C1 atoms share one PDB residue and carry no serials. The run is
-    not folded, but the atoms are still interchangeable in the output -- neither
-    name nor element tells them apart -- so a refusal is required just as under
-    a fold."""
+    """Two LIG C1 atoms share one PDB residue and the topology PDB carries no
+    usable serial (both are 0, which parsing treats as unknown). The trajectory
+    serials 8/7 cannot prove which atom comes first, so the atoms remain
+    interchangeable -- neither name nor element tells them apart -- and a
+    refusal is required just as under a fold."""
     pdb = tmp_path / "topology.pdb"
     pdb.write_text(
         "\n".join(
@@ -2943,10 +3081,12 @@ def test_gro_residue_numbers_match_across_truncated_fields():
 
 
 def test_gro_signature_matching_aligns_negative_remainder_classes():
-    """The truncated PDB side must be counted under its C++ remainder class,
-    the same key the GRO side uses. ``-10001`` and ``-1`` are one class, so a
-    single run is forced; keying the expected counter by the raw value read
-    them as two different classes and refused."""
+    """Unit-level only: a 4-column PDB resSeq field cannot hold a value at or
+    below -10000, so no end-to-end input reaches this branch. The truncated PDB
+    side must still be counted under its C++ remainder class, the same key the
+    GRO side uses. ``-10001`` and ``-1`` are one class, so a single run is
+    forced; keying the expected counter by the raw value read them as two
+    different classes and refused."""
     assert movie._signature_group_number_matching_is_forced([-10_001], [-10_001], [0])
     assert not movie._signature_group_number_matching_is_forced(
         [-10_001, -10_001], [-10_001, -10_001], [0, 1]
