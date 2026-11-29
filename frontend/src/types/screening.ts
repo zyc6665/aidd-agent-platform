@@ -65,8 +65,8 @@ export const SCREENING_RANKED_COLUMNS = [
 export const SCREENING_RANKED_COLUMN_I18N: Record<string, string> = {
   molecule_id: 'colMoleculeId',
   smiles: 'colSmiles',
-  pharmacophore_features: 'colPharmacophoreFeatures',
-  stage_pharmacophore: 'stagePharmacophore',
+  pharmacophore_features: 'colChemicalFeatures',
+  stage_pharmacophore: 'stageChemicalFeatures',
   stage_docking: 'stageDocking',
   docking_score: 'dockingScore',
   stage_cutoff: 'stageCutoff',

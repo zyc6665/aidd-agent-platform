@@ -6,7 +6,6 @@ import { message } from 'ant-design-vue'
 import AppPageHeader from '@/components/common/AppPageHeader.vue'
 import { uploadFile } from '@/api/files'
 import { submitToolTask } from '@/api/screening'
-import ModelSelect from '@/components/design/ModelSelect.vue'
 import ModelParameterForm, { type ParameterFieldOverride } from '@/components/design/ModelParameterForm.vue'
 import FragmentSketchModal from '@/components/design/FragmentSketchModal.vue'
 import MoleculeInlineFragmentCard from '@/components/design/MoleculeInlineFragmentCard.vue'
@@ -50,30 +49,15 @@ const props = withDefaults(defineProps<{ projectIdOverride?: string }>(), { proj
 const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
-const {
-  options: modelOptions,
-  selectedSlug,
-  selectedOption,
-  loading: modelLoading,
-  load: loadModels
-} = useModelOptions('docking', {
+const { selectedSlug, selectedOption, load: loadModels } = useModelOptions('docking', {
   defaultSlug: VINA_TOOL_SLUG,
   includeSlugs: [LDDM_GENERATION_TOOL_SLUG]
 })
 void loadModels()
 
-const displayModelOptions = computed(() =>
-  modelOptions.value.map(option =>
-    option.slug === LDDM_GENERATION_TOOL_SLUG
-      ? {
-          ...option,
-          name: t('screening.config.lddmDockModelName'),
-          description: t('screening.config.lddmDockModelDesc')
-        }
-      : option
-  )
-)
-const isLddmDock = computed(() => selectedSlug.value === LDDM_GENERATION_TOOL_SLUG)
+const workflowMode = ref<'library-vina' | 'single-vina' | 'single-lddm'>('library-vina')
+const isLddmDock = computed(() => workflowMode.value === 'single-lddm')
+const isSingleVina = computed(() => workflowMode.value === 'single-vina')
 
 const projectId = computed(() => {
   if (props.projectIdOverride) return props.projectIdOverride
@@ -384,6 +368,7 @@ const canEncodePocketCoordinate = (value: number | null): value is number =>
 const vinaPocketValues = computed(() => vinaPocketAxes.map(axis => vinaPocketCoordinates[axis]))
 const vinaPocketInvalid = computed(() => !pocketFile.value && vinaPocketValues.value.some(value => value != null) &&
   !vinaPocketValues.value.every(canEncodePocketCoordinate))
+const vinaPocketReady = computed(() => Boolean(pocketFile.value) || vinaPocketValues.value.every(canEncodePocketCoordinate))
 const vinaPocketSequence = useRequestSequence()
 
 function clearVinaPocket(): void {
@@ -621,11 +606,12 @@ const canSubmit = computed(() => {
       lddmParameterErrors.value.length === 0
     )
   }
-  if (vinaPocketInvalid.value) return false
+  if (vinaPocketInvalid.value || (isSingleVina.value && !vinaPocketReady.value)) return false
   if (ligandSource.value === 'inline') return Boolean(inlineParsed.value.validRows.length)
   if (ligandSource.value === 'candidate') return Boolean(candidateSetId.value && selectedCandidateSet.value)
-  if (preuploadedLigandFileId.value) return !ligandError.value
-  return !countingLigands.value && ligandFiles.value.length > 0 && !ligandError.value && ligandCount.value > 0
+  if (preuploadedLigandFileId.value) return !ligandError.value && !isSingleVina.value
+  const inputReady = !countingLigands.value && ligandFiles.value.length > 0 && !ligandError.value && ligandCount.value > 0
+  return inputReady && (!isSingleVina.value || (ligandCount.value === 1 && ligandFiles.value.length === 1 && ligandFormat.value === 'sdf'))
 })
 
 function fileStem(name: string): string {
@@ -738,6 +724,8 @@ function detectFormat(name: string): 'sdf' | 'csv' | '' {
 async function handleLigandUpload(file: File): Promise<boolean> {
   const format = detectFormat(file.name)
   if (!format) { ligandError.value = t('screening.config.onlySdfOrCsv'); return false }
+  if (isSingleVina.value && format !== 'sdf') { ligandError.value = t('screening.config.singleVinaOnlySdf'); return false }
+  if (isSingleVina.value && ligandFiles.value.length >= 1) { ligandError.value = t('screening.config.workflowNotSingle'); return false }
   if (ligandFormat.value && ligandFormat.value !== format) { ligandError.value = t('screening.config.mixedLigandFormats'); return false }
   ligandFormat.value = format
   ligandFiles.value = [...ligandFiles.value, file]
@@ -762,6 +750,30 @@ function clearLigands(): void {
   preuploadedLigandFileId.value = ''
   preuploadedLigandFilename.value = ''
 }
+
+function setWorkflowMode(mode: 'library-vina' | 'single-vina' | 'single-lddm'): void {
+  workflowMode.value = mode
+  selectedSlug.value = mode === 'single-lddm' ? LDDM_GENERATION_TOOL_SLUG : VINA_TOOL_SLUG
+  if (mode === 'single-vina') {
+    if (ligandSource.value !== 'upload') {
+      ligandSource.value = 'upload'
+      candidateSetId.value = ''
+      inlineText.value = ''
+    }
+    // A pre-uploaded handoff or a CSV/library upload may contain many ligands; require one local SDF/MOL.
+    preuploadedLigandFileId.value = ''
+    preuploadedLigandFilename.value = ''
+    if (ligandFiles.value.length > 1 || ligandFormat.value === 'csv') clearLigands()
+    ligandError.value = ''
+  }
+}
+
+function handleWorkflowChange(value: unknown): void {
+  // antd RadioGroup: `update:value` 给纯值，`change` 给 RadioChangeEvent（值在 target.value）。
+  const next = typeof value === 'string' ? value : (value as { target?: { value?: unknown } } | null)?.target?.value
+  if (next === 'library-vina' || next === 'single-vina' || next === 'single-lddm') setWorkflowMode(next)
+}
+
 
 async function countLigands(files: File[], format: 'sdf' | 'csv'): Promise<number> {
   if (format === 'csv') {
@@ -897,6 +909,14 @@ async function handleSubmit(): Promise<void> {
   }
 
   if (vinaPocketInvalid.value) { formError.value = t('screening.config.vinaPocketCenterInvalid'); return }
+  // canSubmit 已经拦过一遍；这里再守一次，避免回车/程序化调用绕过按钮禁用。
+  if (isSingleVina.value) {
+    if (!vinaPocketReady.value) { formError.value = t('screening.config.singleVinaPocketRequired'); return }
+    if (ligandFiles.value.length !== 1 || ligandFormat.value !== 'sdf' || ligandCount.value !== 1) {
+      formError.value = t('screening.config.singleVinaOnlySdf')
+      return
+    }
+  }
   const snapshot = {
     receptorSource: receptorSource.value,
     receptorFile: receptorFile.value,
@@ -989,8 +1009,26 @@ const paramFields = computed(() => [
       <p class="screen-config__hint">{{ t('screening.config.projectHint') }}</p>
     </a-card>
 
-    <a-card :title="t('design.modelSelect.label')">
-      <ModelSelect v-model="selectedSlug" :options="displayModelOptions" :loading="modelLoading" />
+    <a-card :title="t('screening.config.workflow')" data-testid="screening-workflow-card">
+      <a-radio-group
+        :value="workflowMode"
+        button-style="solid"
+        data-testid="screening-workflow-select"
+        @update:value="handleWorkflowChange"
+      >
+        <a-radio-button value="library-vina" data-testid="workflow-library-screening">
+          {{ t('screening.config.workflowLibrary') }}
+        </a-radio-button>
+        <a-radio-button value="single-vina" data-testid="workflow-single-vina">
+          {{ t('screening.config.workflowSingleVina') }}
+        </a-radio-button>
+        <a-radio-button value="single-lddm" data-testid="workflow-single-lddm">
+          {{ t('screening.config.workflowSingleLddm') }}
+        </a-radio-button>
+      </a-radio-group>
+      <p class="screen-config__hint" data-testid="screening-workflow-hint">
+        {{ t(`screening.config.workflowHint.${workflowMode}`) }}
+      </p>
     </a-card>
 
     <a-card :title="t('screening.config.inputs')">
@@ -1077,8 +1115,9 @@ const paramFields = computed(() => [
           </template>
         </a-form-item>
 
-        <a-form-item v-if="!isLddmDock" :label="t('screening.config.ligandLibrary')" required>
+        <a-form-item v-if="!isLddmDock" :label="t(isSingleVina ? 'screening.config.singleLigand' : 'screening.config.ligandLibrary')" required>
           <a-radio-group
+            v-if="!isSingleVina"
             v-model:value="ligandSource"
             button-style="solid"
             data-testid="screen-config-ligand-source"
@@ -1094,7 +1133,7 @@ const paramFields = computed(() => [
             </a-radio-button>
           </a-radio-group>
 
-          <template v-if="ligandSource === 'candidate'">
+          <template v-if="!isSingleVina && ligandSource === 'candidate'">
             <a-select
               v-model:value="candidateSetId"
               :options="candidateSetOptions"
@@ -1113,7 +1152,7 @@ const paramFields = computed(() => [
             </p>
           </template>
 
-          <template v-else-if="ligandSource === 'inline'">
+          <template v-else-if="!isSingleVina && ligandSource === 'inline'">
             <a-textarea v-model:value="inlineText" :rows="6" :placeholder="t('screening.config.inlineSmilesPlaceholder')" data-testid="screen-config-inline-smiles" />
             <p class="screen-config__hint">{{ t('screening.config.inlineSmilesSummary', { valid: inlineParsed.validRows.length, total: inlineParsed.totalNonEmptyLines, skipped: inlineParsed.skippedCount }) }}</p>
             <div class="screen-config__files" data-testid="screen-config-inline-preview">
@@ -1125,39 +1164,35 @@ const paramFields = computed(() => [
             <a-alert v-if="inlineText && !inlineParsed.validRows.length" type="warning" show-icon :message="t('screening.config.inlineSmilesEmpty')" />
           </template>
           <template v-else>
-          <a-upload
-            :before-upload="handleLigandUpload"
-            multiple
-            accept=".sdf,.mol,.csv"
-            :file-list="[]"
-            data-testid="screen-config-ligands-upload"
-          >
-            <a-button>{{ t('screening.config.chooseFiles') }}</a-button>
-          </a-upload>
-          <a-button
-            v-if="ligandFiles.length || preuploadedLigandFileId"
-            type="link"
-            size="small"
-            @click="clearLigands"
-          >
-            {{ t('screening.config.clearLigands') }}
-          </a-button>
-          <p class="screen-config__hint">{{ t('screening.config.ligandLibraryHint') }}</p>
-          <div
-            v-if="preuploadedLigandFileId"
-            class="screen-config__files"
-            data-testid="screen-config-preuploaded-ligands"
-          >
-            <a-tag color="blue">
-              {{ preuploadedLigandFilename || preuploadedLigandFileId }}
-            </a-tag>
-            <span class="screen-config__hint">{{ t('screening.config.preuploadedLigands') }}</span>
-          </div>
-          <div v-if="ligandFiles.length" class="screen-config__files" data-testid="screen-config-ligand-files">
-            <a-tag v-for="file in ligandFiles" :key="file.name">{{ file.name }}</a-tag>
-            <span class="screen-config__hint">{{ t('screening.config.ligandCountValue', { count: ligandCount }) }}</span>
-          </div>
-          <a-alert v-if="ligandError" type="warning" show-icon :message="ligandError" />
+            <a-upload
+              :before-upload="handleLigandUpload"
+              :multiple="!isSingleVina"
+              :max-count="isSingleVina ? 1 : undefined"
+              :accept="isSingleVina ? '.sdf,.mol' : '.sdf,.mol,.csv'"
+              :file-list="[]"
+              data-testid="screen-config-ligands-upload"
+            >
+              <a-button>{{ isSingleVina ? t('screening.config.chooseFile') : t('screening.config.chooseFiles') }}</a-button>
+            </a-upload>
+            <a-button
+              v-if="ligandFiles.length || preuploadedLigandFileId"
+              type="link"
+              size="small"
+              @click="clearLigands"
+            >
+              {{ t('screening.config.clearLigands') }}
+            </a-button>
+            <p class="screen-config__hint">{{ isSingleVina ? t('screening.config.singleLigandHint') : t('screening.config.ligandLibraryHint') }}</p>
+            <div v-if="preuploadedLigandFileId" class="screen-config__files" data-testid="screen-config-preuploaded-ligands">
+              <a-tag color="blue">{{ preuploadedLigandFilename || preuploadedLigandFileId }}</a-tag>
+              <span class="screen-config__hint">{{ t('screening.config.preuploadedLigands') }}</span>
+            </div>
+            <div v-if="ligandFiles.length" class="screen-config__files" data-testid="screen-config-ligand-files">
+              <a-tag v-for="file in ligandFiles" :key="file.name">{{ file.name }}</a-tag>
+              <span class="screen-config__hint">{{ t('screening.config.ligandCountValue', { count: ligandCount }) }}</span>
+            </div>
+            <a-alert v-if="ligandError" type="warning" show-icon :message="ligandError" />
+            <a-alert v-if="isSingleVina && ligandCount > 1" type="warning" show-icon :message="t('screening.config.workflowNotSingle')" data-testid="screening-single-vina-count-error" />
           </template>
         </a-form-item>
 
@@ -1262,6 +1297,7 @@ const paramFields = computed(() => [
             <a-button v-if="pocketName" type="link" :disabled="submitting" @click="clearVinaPocket">{{ t('common.clear') }}</a-button>
           </a-space>
           <p class="screen-config__hint">{{ t('screening.config.vinaPocketCenterHint') }}</p>
+          <a-alert v-if="isSingleVina && !vinaPocketReady" type="warning" show-icon :message="t('screening.config.singleVinaPocketRequired')" data-testid="screening-single-vina-pocket-required" />
           <a-alert v-if="vinaPocketInvalid" type="warning" show-icon :message="t('screening.config.vinaPocketCenterInvalid')" />
         </a-form-item>
       </a-form>
@@ -1298,8 +1334,8 @@ const paramFields = computed(() => [
               <span v-else>{{ t('screening.config.ruleInputHint', { count: ligandCount }) }}</span>
             </li>
             <li>
-              <strong>{{ t('screening.config.rulePharmacophore') }}</strong>
-              <span>{{ t('screening.config.rulePharmacophoreHint', { count: params.pharmacophore_min_features }) }}</span>
+              <strong>{{ t('screening.config.ruleChemicalFeatures') }}</strong>
+              <span>{{ t('screening.config.ruleChemicalFeaturesHint', { count: params.pharmacophore_min_features }) }}</span>
             </li>
             <li>
               <strong>{{ t('screening.config.ruleDocking') }}</strong>

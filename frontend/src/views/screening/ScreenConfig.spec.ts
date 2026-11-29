@@ -100,7 +100,7 @@ const AButtonStub = {
 
 const ARadioGroupStub = {
   props: ['value'],
-  emits: ['update:value'],
+  emits: ['update:value', 'change'],
   template: '<div class="radio-group"><slot /></div>'
 }
 
@@ -125,7 +125,7 @@ const AInputNumberStub = {
 
 const mountedWrappers: Array<ReturnType<typeof mount>> = []
 
-function mountPage(props: Record<string, unknown> = {}) {
+function mountPage(props: Record<string, unknown> = {}, stubOverrides: Record<string, unknown> = {}) {
   const wrapper = mount(ScreenConfig, {
     props,
     global: {
@@ -150,7 +150,8 @@ function mountPage(props: Record<string, unknown> = {}) {
           props: ['open', 'molecule', 'selectedIndices', 'mode'],
           emits: ['update:open', 'confirm'],
           template: '<div v-if="open" data-testid="dock-sketch-modal" />'
-        }
+        },
+        ...stubOverrides
       }
     }
   })
@@ -207,6 +208,87 @@ describe('ScreenConfig input sources', () => {
     submitToolTaskMock.mockResolvedValue({ id: 'task-1' })
   })
 
+  it('exposes distinct Vina library, single-Vina, and single-LDDM workflows', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const workflowGroup = wrapper.findAllComponents(ARadioGroupStub)[0]!
+    workflowGroup.vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="workflow-single-vina"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workflow-single-lddm"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screen-config-ligand-source"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="screen-config-ligands-upload"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screening-workflow-hint"]').text()).toContain('screening.config.workflowHint.single-vina')
+
+    const upload = wrapper.findAllComponents(AUploadStub).find(item => item.attributes('data-testid') === 'screen-config-ligands-upload')!
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+    await (upload.props('beforeUpload') as (file: File) => Promise<boolean>)(makeTextFile('two.sdf', 'mol1\n$$$$\nmol2\n$$$$\n'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screening-single-vina-pocket-required"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('真实 antd RadioGroup 点击能切换工作流（P0 回归）', async () => {
+    // stub 直接 $emit 裸值会掩盖 antd `update:value` / `change(target.value)` 的差异，这里挂真组件。
+    const antd = await vi.importActual<typeof import('ant-design-vue')>('ant-design-vue')
+    const wrapper = mountPage({}, {
+      'a-radio-group': antd.Radio.Group,
+      'a-radio-button': antd.Radio.Button
+    })
+    await flushPromises()
+
+    const radios = wrapper.find('[data-testid="screening-workflow-select"]').findAll('input[type="radio"]')
+    expect(radios).toHaveLength(3)
+
+    await radios[1]!.setValue()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screen-config-ligand-source"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="screening-workflow-hint"]').text()).toContain('screening.config.workflowHint.single-vina')
+  }, 20000)
+
+  it('单分子 Vina 拒绝 CSV 配体库', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+
+    const upload = wrapper.findAllComponents(AUploadStub).find(item => item.attributes('data-testid') === 'screen-config-ligands-upload')!
+    const csv = new File(['id,smiles\n1,CCO\n'], 'library.csv')
+    Object.defineProperty(csv, 'text', { value: vi.fn().mockResolvedValue('id,smiles\n1,CCO\n') })
+    const accepted = await (upload.props('beforeUpload') as (file: File) => Promise<boolean>)(csv)
+    await flushPromises()
+
+    expect(accepted).toBe(false)
+    expect(wrapper.text()).toContain('screening.config.singleVinaOnlySdf')
+  })
+
+  it('切到单分子 Vina 时清掉已拖入的 CSV 配体库', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const upload = () =>
+      wrapper
+        .findAllComponents(AUploadStub)
+        .find(item => item.attributes('data-testid') === 'screen-config-ligands-upload')!
+    const csv = new File(['id,smiles\n1,CCO\n'], 'library.csv')
+    Object.defineProperty(csv, 'text', { value: vi.fn().mockResolvedValue('id,smiles\n1,CCO\n') })
+    await (upload().props('beforeUpload') as (file: File) => Promise<boolean>)(csv)
+    await flushPromises()
+    expect(wrapper.text()).toContain('library.csv')
+
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('library.csv')
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeDefined()
+  })
+
   it('没有 project_id 时给出项目选择器，而不是一个空的项目来源', async () => {
     const wrapper = mountPage()
     await flushPromises()
@@ -238,9 +320,9 @@ describe('ScreenConfig input sources', () => {
     await flushPromises()
 
     const groups = wrapper.findAllComponents(ARadioGroupStub)
-    expect(groups).toHaveLength(2)
-    groups[0]!.vm.$emit('update:value', 'project')
-    groups[1]!.vm.$emit('update:value', 'candidate')
+    expect(groups).toHaveLength(3)
+    groups[1]!.vm.$emit('update:value', 'project')
+    groups[2]!.vm.$emit('update:value', 'candidate')
     await flushPromises()
 
     await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
@@ -279,7 +361,7 @@ describe('ScreenConfig input sources', () => {
     await flushPromises()
 
     const groups = wrapper.findAllComponents(ARadioGroupStub)
-    groups[0]!.vm.$emit('update:value', 'project')
+    groups[1]!.vm.$emit('update:value', 'project')
     await flushPromises()
 
     await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
@@ -335,7 +417,7 @@ describe('ScreenConfig input sources', () => {
     expect(badge.text()).toContain('generated_molecules.csv')
 
     const groups = wrapper.findAllComponents(ARadioGroupStub)
-    groups[0]!.vm.$emit('update:value', 'project')
+    groups[1]!.vm.$emit('update:value', 'project')
     await flushPromises()
     await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
     await flushPromises()
@@ -380,6 +462,8 @@ describe('ScreenConfig input sources', () => {
     }
 
     const wrapper = mountPage()
+    await flushPromises()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-lddm')
     await flushPromises()
 
     expect(wrapper.find('[data-testid="screen-dock-ligand-section"]').exists()).toBe(true)
@@ -468,6 +552,8 @@ describe('ScreenConfig input sources', () => {
     }
 
     const wrapper = mountPage()
+    await flushPromises()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-lddm')
     await flushPromises()
 
     const makeTextFile = (name: string, text: string) => {

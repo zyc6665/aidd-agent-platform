@@ -148,7 +148,7 @@ const exportColumns = computed(() => SCREENING_RANKED_COLUMNS.map(key => ({ key,
 const funnelStages = computed(() => funnelFromRankedRows(rows.value))
 const keptCount = computed(() => countPasses(rows.value))
 const stageLabels = computed<Record<FunnelStageKey, string>>(() => ({
-  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stagePharmacophore'),
+  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'),
   docking: t('screening.result.stageDocking'), cutoff: t('screening.result.stageCutoff'), kept: t('screening.result.stageKept')
 }))
 const stageRows = computed(() => funnelStages.value.map((stage, index) => {
