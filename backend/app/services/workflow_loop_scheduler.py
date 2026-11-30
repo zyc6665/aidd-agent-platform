@@ -17,7 +17,7 @@ from app.services.run_preparation import prepare_workflow_node_run
 from app.services.workflow_loop_convergence import evaluate_loop_convergence
 from app.services.workflow_task_lookup import find_existing_workflow_node_task
 from app.services.workflow_tool_lookup import load_available_workflow_tool
-from app.services.workflow_tool_version import resolve_tool_version
+from app.services.workflow_tool_version import load_resolved_tool_version, resolve_tool_version
 
 
 ScheduleTaskFn = Callable[..., Awaitable[Any]]
@@ -67,6 +67,9 @@ async def schedule_loop_node(
         resolved_version_id, _ = resolve_tool_version(
             body_states.get(body_node_id) or {}, body_node, tool
         )
+        resolved_version = await load_resolved_tool_version(
+            db, tool=tool, resolved_version_id=resolved_version_id
+        )
         node_params = {
             **dict(body_node.get("params") or {}),
             "workflow_run_id": str(run.id),
@@ -91,6 +94,7 @@ async def schedule_loop_node(
             tool=tool,
             current_user=current_user,
             params=node_params,
+            tool_version=resolved_version,
         )
         if prepared is None:
             return False

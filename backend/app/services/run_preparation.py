@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.exceptions import ValidationException
 from app.models.files import File as FileModel
 from app.services.artifact_binding_resolver import resolve_artifact_binding
 from app.services.run_input_validation import (
@@ -32,9 +34,27 @@ from app.services.workflow_run_input_sources import (
     WorkflowInputSources,
     resolve_workflow_input_sources,
 )
+from app.tool_packages.config_resolver import tool_package_manifest_data
+from app.tools.schema_validator import SchemaValidationError, ToolSchemaValidator
 
 
 RunSurface = Literal["tool_detail", "standalone_node", "workflow_node", "agent_plan"]
+
+# Keys the platform (not the user) injects into task params: workflow routing,
+# loop/map state, and legacy executor inputs.  They are not part of any tool's
+# user-facing ``parameters_schema`` and must not trip ``additionalProperties``.
+_PLATFORM_INJECTED_PARAM_KEYS = frozenset({
+    "workflow_run_id",
+    "workflow_node_id",
+    "workflow_definition_id",
+    "workflow_node_type",
+    "workflow_node_attempt",
+    "loop_iteration",
+    "map_item",
+    "map_index",
+    "input_files",
+    "builtin_inputs",
+})
 
 
 @dataclass(frozen=True)
@@ -88,6 +108,7 @@ async def prepare_run(db: AsyncSession, *, input: RunPreparationInput) -> Prepar
         file_ids=file_ids,
         project_id=project_id,
     )
+    _validate_parameters_schema(input.tool_version, params)
     input_bindings = normalize_string_mapping(input.input_bindings)
     standard_input_uploads = normalize_string_mapping(input.standard_input_uploads)
 
@@ -184,6 +205,104 @@ async def prepare_run(db: AsyncSession, *, input: RunPreparationInput) -> Prepar
     )
 
 
+def _parameters_schema(tool_version: Any) -> dict[str, Any] | None:
+    """Return the run-time parameter schema for the exact tool version, if any."""
+    if tool_version is None:
+        return None
+    config = tool_version_config(tool_version)
+    manifest = tool_package_manifest_data(config) or {}
+    candidates: list[Any] = [
+        config.get("parameters_schema"),
+        manifest.get("parameters_schema"),
+    ]
+    fallback: dict[str, Any] | None = None
+    for schema in candidates:
+        if not isinstance(schema, dict):
+            continue
+        properties = schema.get("properties")
+        if isinstance(properties, dict) and properties:
+            return schema
+        # 空 properties 也是有效契约（例如 additionalProperties: false 的
+        # “不接受任何参数”），不能因为没字段就跳过校验。
+        fallback = fallback or schema
+    return fallback
+
+
+def _platform_parameter_keys(
+    schema: dict[str, Any],
+    params: dict[str, Any],
+) -> set[str]:
+    """Return platform-injected keys that are not part of this tool's contract.
+
+    A schema that explicitly declares a key owns it: the user value must be
+    validated like any other parameter, even if its name collides with a
+    platform-injected routing/loop/map key.
+    """
+    properties = schema.get("properties")
+    declared = properties if isinstance(properties, dict) else {}
+    return {
+        key
+        for key in params
+        if key in _PLATFORM_INJECTED_PARAM_KEYS and key not in declared
+    }
+
+
+def _normalized_parameters(schema: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Build the instance validated against ``schema``.
+
+    - Platform-injected routing/loop/map keys are never user parameters unless
+      the schema declares them.
+    - ``null`` is dropped only for declared optional properties: optional form
+      fields submit null when cleared, but a required null must still fail and
+      an unknown null key must still trip ``additionalProperties``.
+    - Declared defaults are applied for absent keys, matching the UI form and
+      allowing schemas that mark a defaulted field as required.
+    """
+    properties = schema.get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+    required = schema.get("required")
+    required_names = set(required) if isinstance(required, list) else set()
+    platform_keys = _platform_parameter_keys(schema, params)
+    instance: dict[str, Any] = {}
+    for key, value in params.items():
+        if key in platform_keys:
+            continue
+        if value is None and key in properties and key not in required_names:
+            continue
+        instance[key] = value
+    for key, field_schema in properties.items():
+        if key not in instance and isinstance(field_schema, dict) and "default" in field_schema:
+            instance[key] = copy.deepcopy(field_schema["default"])
+    return instance
+
+
+def _validate_parameters_schema(tool_version: Any, params: dict[str, Any]) -> None:
+    """Enforce ``parameters_schema`` so API creation and the UI share one limit set."""
+    schema = _parameters_schema(tool_version)
+    if schema is None:
+        return
+    instance = _normalized_parameters(schema, params)
+    try:
+        ToolSchemaValidator.validate_input_params(instance, schema, raise_exception=True)
+    except SchemaValidationError as exc:
+        # Keep both keys even when the failing schema node is the root: callers
+        # rely on a stable shape, not on which fields happened to be present.
+        detail = {"field": exc.field, "schema_path": exc.schema_path}
+        raise ValidationException(
+            f"参数校验失败：{exc.field or 'params'} {exc.message}",
+            detail=detail,
+        ) from exc
+    # Persist exactly the instance that was validated: defaults are applied,
+    # and optional-null values the schema accepted as absent are removed
+    # instead of reaching the runner as explicit ``null``.
+    platform_params = {
+        key: params[key] for key in _platform_parameter_keys(schema, params)
+    }
+    params.clear()
+    params.update(platform_params)
+    params.update(instance)
+
+
 async def _include_legacy_input_files(
     db: AsyncSession,
     *,
@@ -245,8 +364,15 @@ async def prepare_workflow_node_run(
     tool: Any,
     current_user: Any,
     params: dict[str, Any],
+    tool_version: Any | None = None,
 ) -> PreparedRun | None:
-    """Prepare a workflow tool invocation, returning None while upstream is pending."""
+    """Prepare a workflow tool invocation, returning None while upstream is pending.
+
+    ``tool_version`` must be the version resolved for this run snapshot.  Falling
+    back to ``tool.current_version`` here would validate an old run's params
+    against a newer contract than the task is actually scheduled with.
+    """
+    resolved_tool_version = tool_version or getattr(tool, "current_version", None)
     sources = await resolve_workflow_input_sources(
         db,
         run=run,
@@ -269,7 +395,7 @@ async def prepare_workflow_node_run(
 
     preparation_input = RunPreparationInput(
         tool=tool,
-        tool_version=getattr(tool, "current_version", None),
+        tool_version=resolved_tool_version,
         context=RunContext(
             surface="workflow_node",
             user_id=str(getattr(current_user, "id", "")),
@@ -304,11 +430,11 @@ async def prepare_workflow_node_run(
         return prepared
 
     next_params = dict(prepared.params)
-    if tool_version_config(getattr(tool, "current_version", None)).get("type") == "builtin":
+    if tool_version_config(resolved_tool_version).get("type") == "builtin":
         for standard_type, file_id in sources.semantic_file_bindings.items():
             await project_file_to_legacy_params(
                 db,
-                tool_version=getattr(tool, "current_version", None),
+                tool_version=resolved_tool_version,
                 input_slot={"name": standard_type, "type": standard_type},
                 file_id=file_id,
                 params=next_params,
@@ -318,7 +444,7 @@ async def prepare_workflow_node_run(
             slot = sources.artifact_slots.get(slot_name) or {"name": slot_name}
             await project_file_to_legacy_params(
                 db,
-                tool_version=getattr(tool, "current_version", None),
+                tool_version=resolved_tool_version,
                 input_slot=slot,
                 file_id=file_id,
                 params=next_params,

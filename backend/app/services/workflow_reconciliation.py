@@ -97,12 +97,19 @@ async def reconcile_waiting_workflow_runs(
             await db.commit()
             continue
 
-        await sync_workflow_run(
-            db,
-            current_user=owner,
-            run_id=run.id,
-            schedule_task_fn=schedule_task_fn,
-        )
+        try:
+            await sync_workflow_run(
+                db,
+                current_user=owner,
+                run_id=run.id,
+                schedule_task_fn=schedule_task_fn,
+            )
+        except Exception:
+            # One broken run must not stall reconciliation for every run behind
+            # it: log, release the claim, count it as visited, and retry on the
+            # next interval.
+            logger.exception("Failed to reconcile workflow run %s", run.id)
+            await db.rollback()
         processed += 1
 
     return processed

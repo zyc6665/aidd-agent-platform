@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.exceptions import ValidationException
 from app.common.time import utcnow
 from app.models.users import User
 from app.models.workflows import WorkflowRun
@@ -13,6 +14,7 @@ from app.services.workflow_condition_scheduler import schedule_condition_node
 from app.services.workflow_dependencies import dependencies_satisfied
 from app.services.workflow_loop_scheduler import schedule_loop_node
 from app.services.workflow_map_scheduler import schedule_map_node
+from app.services.workflow_run_failures import mark_workflow_node_failed
 from app.services.workflow_tool_scheduler import schedule_workflow_node
 from app.services.workflow_validation import (
     is_condition_node,
@@ -55,51 +57,67 @@ async def start_ready_workflow_nodes(
             continue
 
         node = indexed_nodes[current_node_id]
-        if is_condition_node(node):
-            if await schedule_condition_node(
-                run=run,
-                node_id=current_node_id,
-                node=node,
+        try:
+            if is_condition_node(node):
+                if await schedule_condition_node(
+                    run=run,
+                    node_id=current_node_id,
+                    node=node,
+                    node_states=node_states,
+                ):
+                    scheduled_count += 1
+            elif is_map_node(node):
+                if await schedule_map_node(
+                    db,
+                    current_user=current_user,
+                    run=run,
+                    node_id=current_node_id,
+                    node=node,
+                    node_states=node_states,
+                    schedule_task_fn=schedule_task_fn,
+                ):
+                    scheduled_count += 1
+            elif is_tool_node(node):
+                if await schedule_workflow_node(
+                    db,
+                    current_user=current_user,
+                    run=run,
+                    node_id=current_node_id,
+                    node=node,
+                    node_states=node_states,
+                    schedule_task_fn=schedule_task_fn,
+                ):
+                    scheduled_count += 1
+            elif is_loop_node(node):
+                if await schedule_loop_node(
+                    db,
+                    current_user=current_user,
+                    run=run,
+                    node_id=current_node_id,
+                    node=node,
+                    node_states=node_states,
+                    schedule_task_fn=schedule_task_fn,
+                ):
+                    scheduled_count += 1
+        except ValidationException as exc:
+            # An invalid node contract (missing tool, bad params, foreign
+            # pinned version) is deterministic.  Fail this node and keep
+            # scheduling independent branches instead of aborting the run and
+            # poisoning the reconciliation batch for every other run.
+            mark_workflow_node_failed(
+                run,
                 node_states=node_states,
-            ):
-                scheduled_count += 1
-        elif is_map_node(node):
-            if await schedule_map_node(
-                db,
-                current_user=current_user,
-                run=run,
                 node_id=current_node_id,
-                node=node,
-                node_states=node_states,
-                schedule_task_fn=schedule_task_fn,
-            ):
-                scheduled_count += 1
-        elif is_tool_node(node):
-            if await schedule_workflow_node(
-                db,
-                current_user=current_user,
-                run=run,
-                node_id=current_node_id,
-                node=node,
-                node_states=node_states,
-                schedule_task_fn=schedule_task_fn,
-            ):
-                scheduled_count += 1
-        elif is_loop_node(node):
-            if await schedule_loop_node(
-                db,
-                current_user=current_user,
-                run=run,
-                node_id=current_node_id,
-                node=node,
-                node_states=node_states,
-                schedule_task_fn=schedule_task_fn,
-            ):
-                scheduled_count += 1
+                state=dict(node_states.get(current_node_id) or state),
+                error_message=exc.message or str(exc),
+            )
 
     run.node_states = node_states
     if scheduled_count > 0:
         run.status = "waiting_task"
+        # A failed node may have stamped the run as finished above; the run is
+        # still active as long as another branch made progress.
+        run.finished_at = None
         run.started_at = run.started_at or utcnow()
     elif run.execution_order and all(
         (node_states.get(current_node_id) or {}).get("status")

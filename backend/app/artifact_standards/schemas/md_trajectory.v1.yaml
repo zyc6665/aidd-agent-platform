@@ -57,8 +57,14 @@ metadata_schema:
       type: number
     frames:
       type: integer
+    timestep_ps:
+      type: number
     temperature_k:
       type: number
+    output_interval:
+      type: integer
+    device:
+      type: string
     mock:
       type: boolean
     note:

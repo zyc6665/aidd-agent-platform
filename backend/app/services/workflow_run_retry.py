@@ -23,7 +23,16 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
         raise ValidationException("Only failed workflow nodes can be retried")
 
     initial_states = initial_node_states(definition, list(run.execution_order or []))
-    node_states[node_id] = dict(initial_states.get(node_id) or {"status": "pending"})
+    retry_state = dict(initial_states.get(node_id) or {"status": "pending"})
+    # Runs created before version snapshots were written into the definition
+    # still carry the version on the first attempt's node state.  Resetting to
+    # the initial state must not drop it, or the retry would silently resolve
+    # the tool's live version instead of the one the run was planned with.
+    for key in ("tool_id", "tool_slug", "tool_version_id", "tool_version"):
+        value = current_state.get(key)
+        if value:
+            retry_state[key] = value
+    node_states[node_id] = retry_state
 
     artifact_lineage = dict(run.artifact_lineage or {})
     artifact_lineage.pop(node_id, None)

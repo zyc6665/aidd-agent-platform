@@ -5,17 +5,84 @@
 负责验证工具输入参数和生成前端表单配置。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 import logging
 
 try:
-    from jsonschema import validate, ValidationError as JSONSchemaValidationError
     from jsonschema import Draft7Validator
     HAS_JSONSCHEMA = True
 except ImportError:
     HAS_JSONSCHEMA = False
 
+try:
+    # jsonschema 4.18+ resolves ``$ref`` through ``referencing``.  With an empty
+    # registry and no ``retrieve`` callback, any non-local reference fails fast
+    # instead of attempting a network fetch at validation time.
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+    HAS_REFERENCING = True
+except ImportError:  # pragma: no cover - requirements pin jsonschema 4.25.1
+    HAS_REFERENCING = False
+
 logger = logging.getLogger(__name__)
+
+
+def _iter_schema_refs(node: Any) -> Iterator[str]:
+    """Yield every ``$ref`` string in a schema document."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            yield ref
+        for value in node.values():
+            yield from _iter_schema_refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_schema_refs(item)
+
+
+def _resolve_local_ref(schema: Dict[str, Any], ref: str) -> Any:
+    """Resolve a local ``#/...`` JSON Pointer against ``schema``."""
+    pointer = ref[1:]
+    if not pointer:
+        return schema
+    if not pointer.startswith("/"):
+        raise ValueError(f"unsupported local reference {ref!r}")
+    node: Any = schema
+    for raw_token in pointer[1:].split("/"):
+        token = raw_token.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict):
+            node = node[token]
+        elif isinstance(node, list):
+            node = node[int(token)]
+        else:
+            raise KeyError(token)
+    return node
+
+
+def _check_schema_refs(schema: Dict[str, Any], field_name: str) -> None:
+    """Reject references the offline runtime cannot resolve.
+
+    A schema is stored and later validated inside an offline deployment, so an
+    external ``$ref`` would either trigger an outbound request or fail at run
+    time.  Both cases must be rejected when the schema is registered.
+    """
+    for ref in _iter_schema_refs(schema):
+        if not ref.startswith("#"):
+            raise ValueError(
+                f"{field_name} must not reference external schemas: {ref!r} "
+                "(only local '#/...' references are supported)"
+            )
+        if ref == "#":
+            raise ValueError(
+                f"{field_name} must not reference the whole document with '#': "
+                "it makes validation recurse without progress"
+            )
+        try:
+            _resolve_local_ref(schema, ref)
+        except (KeyError, ValueError, IndexError) as exc:
+            raise ValueError(
+                f"{field_name} contains an unresolvable local reference: {ref!r}"
+            ) from exc
 
 
 def validate_json_schema_definition(
@@ -25,6 +92,8 @@ def validate_json_schema_definition(
     """Validate a JSON Schema definition with the supported Draft-07 validator."""
     if not isinstance(schema, dict):
         raise ValueError(f"{field_name} must be a JSON object")
+
+    _check_schema_refs(schema, field_name)
 
     if HAS_JSONSCHEMA:
         try:
@@ -111,38 +180,58 @@ class ToolSchemaValidator:
         Raises:
             SchemaValidationError: 当raise_exception=True且验证失败时
         """
-        errors = []
-
         if not HAS_JSONSCHEMA:
             # 如果没有jsonschema库，执行基本验证
             errors = cls._basic_validation(params, schema)
         else:
             try:
-                validate(instance=params, schema=schema)
-            except JSONSchemaValidationError as e:
-                error = SchemaValidationError(
-                    message=e.message,
-                    field=".".join(str(p) for p in e.path) if e.path else None,
-                    schema_path=".".join(str(p) for p in e.schema_path) if e.schema_path else None,
-                    value=e.instance
-                )
-                errors.append(error)
-
-                # 收集所有错误
-                validator = Draft7Validator(schema)
-                for err in validator.iter_errors(params):
-                    if err.message != e.message:  # 避免重复
-                        errors.append(SchemaValidationError(
-                            message=err.message,
-                            field=".".join(str(p) for p in err.path) if err.path else None,
-                            schema_path=".".join(str(p) for p in err.schema_path) if err.schema_path else None,
-                            value=err.instance
-                        ))
+                errors = cls._collect_errors(params, schema)
+            except Exception as exc:
+                # An unresolvable ``$ref`` must surface as a validation error,
+                # not as an attempt to fetch the referenced document.
+                if HAS_REFERENCING and isinstance(exc, Unresolvable):
+                    raise SchemaValidationError(
+                        message=(
+                            "schema reference cannot be resolved offline: "
+                            f"{exc}"
+                        ),
+                        schema_path="$ref",
+                    ) from exc
+                raise
 
         if errors and raise_exception:
             raise errors[0]
 
         return errors
+
+    @staticmethod
+    def _offline_validator(schema: Dict[str, Any]) -> "Draft7Validator":
+        """Build a validator that never resolves references over the network."""
+        if HAS_REFERENCING:
+            return Draft7Validator(schema, registry=Registry())
+        return Draft7Validator(schema)
+
+    @classmethod
+    def _collect_errors(
+        cls,
+        params: Dict[str, Any],
+        schema: Dict[str, Any],
+    ) -> List[SchemaValidationError]:
+        """Collect every validation error in the schema's natural order."""
+        validator = cls._offline_validator(schema)
+        return [
+            SchemaValidationError(
+                message=err.message,
+                field=".".join(str(p) for p in err.path) if err.path else None,
+                schema_path=(
+                    ".".join(str(p) for p in err.schema_path)
+                    if err.schema_path
+                    else None
+                ),
+                value=err.instance,
+            )
+            for err in validator.iter_errors(params)
+        ]
 
     @classmethod
     def _basic_validation(

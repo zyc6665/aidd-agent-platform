@@ -51,7 +51,14 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
     async def fake_load(db, *, node):
         return tool
 
+    pinned = SimpleNamespace(id="version-1", version="1.0.0", config={})
+
+    async def fake_load_version(db, *, tool, resolved_version_id):
+        assert resolved_version_id == "version-1"
+        return pinned
+
     async def fake_prepare(db, **kwargs):
+        captured["prepare_tool_version"] = kwargs["tool_version"]
         return SimpleNamespace(
             binding_decisions={},
             ready=True,
@@ -71,6 +78,7 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
         return SimpleNamespace(id="task-snap")
 
     monkeypatch.setattr(scheduler_mod, "load_available_workflow_tool", fake_load)
+    monkeypatch.setattr(scheduler_mod, "load_resolved_tool_version", fake_load_version)
     monkeypatch.setattr(scheduler_mod, "prepare_workflow_node_run", fake_prepare)
     monkeypatch.setattr(scheduler_mod, "find_existing_workflow_node_task", fake_find)
 
@@ -103,6 +111,7 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
 
     assert created is True
     assert captured["task_data"].tool_version_id == "version-1"
+    assert captured["prepare_tool_version"] is pinned
     assert node_states["score"]["tool_version_id"] == "version-1"
     assert node_states["score"]["tool_version"]["version"] == "1.0.0"
 
@@ -134,6 +143,9 @@ async def test_schedule_loop_node_uses_pinned_tool_version(monkeypatch):
     async def fake_load(db, *, node):
         return tool
 
+    async def fake_load_version(db, *, tool, resolved_version_id):
+        return SimpleNamespace(id=resolved_version_id, version="1.0.0", config={})
+
     async def fake_find(db, **kwargs):
         return None
 
@@ -144,6 +156,7 @@ async def test_schedule_loop_node_uses_pinned_tool_version(monkeypatch):
         return SimpleNamespace(id="task-loop")
 
     monkeypatch.setattr(loop_scheduler_mod, "load_available_workflow_tool", fake_load)
+    monkeypatch.setattr(loop_scheduler_mod, "load_resolved_tool_version", fake_load_version)
     monkeypatch.setattr(loop_scheduler_mod, "prepare_workflow_node_run", _stub_prepare())
     monkeypatch.setattr(loop_scheduler_mod, "find_existing_workflow_node_task", fake_find)
 
@@ -198,6 +211,9 @@ async def test_schedule_map_node_uses_pinned_tool_version(monkeypatch):
     async def fake_load(db, *, node):
         return tool
 
+    async def fake_load_version(db, *, tool, resolved_version_id):
+        return SimpleNamespace(id=resolved_version_id, version="1.0.0", config={})
+
     async def fake_find(db, **kwargs):
         return None
 
@@ -211,6 +227,7 @@ async def test_schedule_map_node_uses_pinned_tool_version(monkeypatch):
         return SimpleNamespace(id=f"task-map-{len(captured)}")
 
     monkeypatch.setattr(map_scheduler_mod, "load_available_workflow_tool", fake_load)
+    monkeypatch.setattr(map_scheduler_mod, "load_resolved_tool_version", fake_load_version)
     monkeypatch.setattr(map_scheduler_mod, "prepare_workflow_node_run", _stub_prepare())
     monkeypatch.setattr(map_scheduler_mod, "find_existing_workflow_node_task", fake_find)
     monkeypatch.setattr(map_scheduler_mod, "resolve_map_items", fake_resolve_items)

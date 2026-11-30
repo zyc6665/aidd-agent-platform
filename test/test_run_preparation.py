@@ -733,6 +733,431 @@ async def test_prepare_run_uses_selected_candidate_version_contract(
         )
 
 
+def _bounded_ssh_config() -> dict:
+    return {
+        "type": "ssh_job",
+        "parameters_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "nsteps": {"type": "integer", "minimum": 1, "maximum": 100000000},
+                "device": {"type": "string", "enum": ["auto", "cpu", "gpu"]},
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_enforces_parameters_schema_upper_bound(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="bounded-schema-ssh",
+        config=_bounded_ssh_config(),
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await prepare_run(
+            db_session,
+            input=RunPreparationInput(
+                tool=tool,
+                tool_version=version,
+                context=RunContext(
+                    surface="tool_detail",
+                    user_id=str(owner.id),
+                    project_id="project-1",
+                ),
+                params={"nsteps": 100000001},
+                file_ids=[],
+                input_bindings={},
+                standard_input_uploads={},
+            ),
+        )
+
+    assert exc_info.value.detail["field"] == "nsteps"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_ignores_platform_params_and_null_optional_values(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="bounded-schema-platform-keys",
+        config=_bounded_ssh_config(),
+    )
+
+    prepared = await prepare_run(
+        db_session,
+        input=RunPreparationInput(
+            tool=tool,
+            tool_version=version,
+            context=RunContext(
+                surface="workflow_node",
+                user_id=str(owner.id),
+                project_id="project-1",
+            ),
+            params={
+                "nsteps": 2500,
+                "device": None,
+                "workflow_node_type": "tool",
+                "workflow_node_attempt": 1,
+            },
+            file_ids=[],
+            input_bindings={},
+            standard_input_uploads={},
+        ),
+    )
+
+    assert prepared.ready is True
+    assert prepared.params["nsteps"] == 2500
+    # An optional field cleared to null is absent from the executed params; the
+    # runner must apply its own default instead of receiving an explicit null.
+    assert "device" not in prepared.params
+
+
+def _defaulted_ssh_config() -> dict:
+    return {
+        "type": "ssh_job",
+        "parameters_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["nsteps"],
+            "properties": {
+                "nsteps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100000000,
+                    "default": 5000000,
+                },
+                "device": {"type": "string", "enum": ["auto", "cpu", "gpu"]},
+            },
+        },
+    }
+
+
+async def _prepare_params(
+    db: AsyncSession,
+    *,
+    owner: UserModel,
+    tool: ToolModel,
+    version: ToolVersionModel,
+    params: dict,
+):
+    return await prepare_run(
+        db,
+        input=RunPreparationInput(
+            tool=tool,
+            tool_version=version,
+            context=RunContext(
+                surface="tool_detail",
+                user_id=str(owner.id),
+                project_id="project-1",
+            ),
+            params=params,
+            file_ids=[],
+            input_bindings={},
+            standard_input_uploads={},
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_applies_schema_defaults_for_absent_required_fields(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="defaulted-schema-ssh",
+        config=_defaulted_ssh_config(),
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={},
+    )
+
+    assert prepared.ready is True
+    assert prepared.params["nsteps"] == 5000000
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_rejects_null_required_parameter(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="required-null-schema-ssh",
+        config=_defaulted_ssh_config(),
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"nsteps": None},
+        )
+
+    assert exc_info.value.detail["field"] == "nsteps"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_rejects_unknown_null_key_via_additional_properties(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="unknown-null-schema-ssh",
+        config=_defaulted_ssh_config(),
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"nsteps": 2500, "typo": None},
+        )
+
+    # Root-level schema errors carry no field name, but callers still rely on
+    # both detail keys being present.
+    assert exc_info.value.detail == {"field": None, "schema_path": "additionalProperties"}
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_enforces_empty_parameters_schema(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="empty-schema-ssh",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {},
+            },
+        },
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"nsteps": 1},
+        )
+
+    assert exc_info.value.detail["schema_path"] == "additionalProperties"
+
+
+def _nested_manifest_config(schema: dict) -> dict:
+    return {
+        "type": "ssh_job",
+        "tool_package": {
+            "manifest": {
+                "api_version": "aidd.platform/tool-package",
+                "kind": "ToolPackage",
+                "metadata": {
+                    "slug": "nested-manifest-ssh",
+                    "name": "Nested Manifest SSH",
+                    "version": "1.0.0",
+                },
+                "artifacts": {"inputs": [], "outputs": []},
+                "parameters_schema": schema,
+                "runtime": {},
+                "variants": [],
+            }
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_enforces_schema_nested_in_tool_package_manifest(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="nested-manifest-ssh",
+        config=_nested_manifest_config(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "nsteps": {"type": "integer", "minimum": 1, "maximum": 1000},
+                },
+            }
+        ),
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"nsteps": 5000},
+        )
+
+    assert exc_info.value.detail["field"] == "nsteps"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_validates_schema_declared_platform_named_parameter(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="declared-platform-key-ssh",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "workflow_node_type": {"type": "integer"},
+                },
+            },
+        },
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"workflow_node_type": "tool"},
+        )
+
+    assert exc_info.value.detail["field"] == "workflow_node_type"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_keeps_schema_declared_platform_named_parameter(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="declared-platform-key-kept-ssh",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"map_item": {"type": "string"}},
+            },
+        },
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={"map_item": "ligand-a"},
+    )
+
+    assert prepared.ready is True
+    assert prepared.params["map_item"] == "ligand-a"
+
+
+@pytest.mark.asyncio
+async def test_prepare_workflow_node_run_validates_against_pinned_tool_version(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, _current_version = await _create_tool(
+        db_session,
+        owner,
+        slug="pinned-contract-workflow-ssh",
+        config=_bounded_ssh_config(),
+    )
+    pinned_version = ToolVersionModel(
+        tool_id=tool.id,
+        version="0.9.0",
+        is_active=True,
+        deprecated=False,
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "nsteps": {"type": "integer", "minimum": 1, "maximum": 1000},
+                },
+            },
+        },
+    )
+    db_session.add(pinned_version)
+    await db_session.flush()
+
+    run = SimpleNamespace(
+        id="run-pinned",
+        workflow_definition_id="workflow-1",
+        project_id=None,
+        input_files={},
+    )
+    node = {"id": "md", "kind": "tool"}
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await prepare_workflow_node_run(
+            db_session,
+            run=run,
+            node_id="md",
+            node=node,
+            node_states={},
+            tool=tool,
+            current_user=owner,
+            params={"nsteps": 5000},
+            tool_version=pinned_version,
+        )
+
+    assert exc_info.value.detail["field"] == "nsteps"
+
+    prepared = await prepare_workflow_node_run(
+        db_session,
+        run=run,
+        node_id="md",
+        node=node,
+        node_states={},
+        tool=tool,
+        current_user=owner,
+        params={"nsteps": 5000},
+    )
+
+    assert prepared is not None
+    assert prepared.ready is True
+    assert prepared.params["nsteps"] == 5000
+
+
 @pytest.mark.asyncio
 async def test_prepare_workflow_node_run_projects_workflow_input_to_builtin(
     db_session: AsyncSession,

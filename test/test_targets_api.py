@@ -842,7 +842,9 @@ async def test_pocket_prediction_uses_registered_lvpocket_tool(
     assert response.status_code == 200, response.text
     assert len(submitted_tasks) == 1
     submitted = submitted_tasks[0]
-    assert submitted.params["top_k"] == 5
+    # ``top_k`` 不在 LVpocket 的 parameters_schema 里、runner 也不消费；
+    # 旧客户端仍会传，接口兼容接收但不再转给执行器。
+    assert "top_k" not in submitted.params
     # 口袋预测的输入不是「挂几个文件」，而是按工具形态二选一：
     # 这里注册的是没有 tool_package_manifest 的工具，所以走标准输入上传槽。
     assert submitted.file_ids == []

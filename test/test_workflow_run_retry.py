@@ -55,3 +55,40 @@ def test_prepare_workflow_node_retry_resets_failed_node_and_lineage():
     }
     assert run.node_states["dock"] == {"status": "pending"}
     assert run.artifact_lineage == {}
+
+
+def test_prepare_workflow_node_retry_preserves_pinned_tool_version():
+    definition = {
+        "nodes": [{"id": "md", "kind": "tool", "tool_slug": "gromacs-md"}],
+        "edges": [],
+    }
+    snapshot = {"id": "version-pinned", "version": "1.0.0"}
+    run = SimpleNamespace(
+        status="failure",
+        error_message="temporary failure",
+        finished_at="2026-11-30T00:00:00Z",
+        definition=definition,
+        execution_order=["md"],
+        node_states={
+            "md": {
+                "status": "failure",
+                "task_id": "old-task",
+                "tool_id": "tool-1",
+                "tool_slug": "gromacs-md",
+                "tool_version_id": "version-pinned",
+                "tool_version": snapshot,
+            }
+        },
+        artifact_lineage={},
+    )
+
+    prepare_workflow_node_retry(run, node_id="md")
+
+    retried_state = run.node_states["md"]
+    assert retried_state["status"] == "pending"
+    assert retried_state["tool_id"] == "tool-1"
+    assert retried_state["tool_slug"] == "gromacs-md"
+    assert retried_state["tool_version_id"] == "version-pinned"
+    assert retried_state["tool_version"] == snapshot
+    # The previous attempt's task id must not leak into the retry.
+    assert "task_id" not in retried_state
