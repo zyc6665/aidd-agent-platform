@@ -3,8 +3,8 @@ kind: ToolPackage
 metadata:
   slug: lddm-pocket-ligand-generation
   name: LDDM 口袋条件分子生成
-  version: 1.0.1
-  description: 基于 LPDI-EPFL LDDM 的统一 3D 口袋条件分子生成模型，支持 De novo 生成、片段生长/连接、口袋对接与局部对接。
+  version: 1.0.2
+  description: 基于 LPDI-EPFL LDDM 的统一 3D 口袋条件分子生成模型，支持 De novo 生成、片段生长、片段连接、口袋对接与局部对接。
 artifacts:
   inputs:
     - name: protein_pdb
@@ -19,7 +19,7 @@ artifacts:
       type: binding_pocket@1
       required: false
     - name: fragment_sdf
-      title: 片段或配体结构（片段生长 / 对接模式必填）
+      title: 片段或配体结构（片段生长 / 片段连接 / 对接模式必填）
       type: ligand_structure@1
       required: false
       role_preferences:
@@ -53,10 +53,11 @@ parameters_schema:
       enum:
         - denovo
         - fragment
+        - linking
         - dock
       default: denovo
       title: 生成模式
-      description: denovo：从头分子生成；fragment：固定片段生长/连接；dock：口袋内全配体或局部对接。
+      description: denovo：从头分子生成；fragment：固定一个或多个片段生长；linking：同一条 SDF 记录内恰好两个不连通片段，模型在两者之间生成连接子；dock：口袋内全配体或局部对接。
     device:
       type: string
       enum:
@@ -160,8 +161,8 @@ runtime:
   artifacts:
     primary:
       kind: container
-      image: registry.example/aidd/compute-lddm:1.0.1
-      image_digest: "sha256:6fc5496e4e27b424f1042be19a6166a14739ae0434845bee21466d2031b889b6"
+      image: registry.example/aidd/compute-lddm:1.0.2
+      image_digest: "sha256:0ae09214d11704dd097ced85e0269484420032cb8fc0ed42ac45b0ba8d8bdb16"
       includes:
         - python
         - cuda_runtime
@@ -186,7 +187,7 @@ variants:
     accelerator: nvidia_cuda
     executor_types:
       - container
-    image: registry.example/aidd/compute-lddm@sha256:6fc5496e4e27b424f1042be19a6166a14739ae0434845bee21466d2031b889b6
+    image: registry.example/aidd/compute-lddm@sha256:0ae09214d11704dd097ced85e0269484420032cb8fc0ed42ac45b0ba8d8bdb16
     entrypoint:
       - /usr/bin/tini
       - --

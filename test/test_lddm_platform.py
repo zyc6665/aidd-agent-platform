@@ -167,6 +167,83 @@ def test_lddm_platform_prepare_with_center_probe_and_finalize(tmp_path: Path, mo
     assert report["tool"] == "lddm-pocket-ligand-generation"
 
 
+def _prepare_linking(tmp_path: Path, monkeypatch, fragments: int):
+    pytest.importorskip("rdkit")
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    mod = _load(f"_test_lddm_linking_{fragments}", LDDM_PLATFORM)
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    work_dir = tmp_path / "work"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    work_dir.mkdir()
+    (in_dir / "protein.pdb").write_text(
+        "ATOM      1  CA  ALA A   1      10.000  10.000  10.000  1.00 20.00           C\nEND\n",
+        encoding="utf-8",
+    )
+    benzene = Chem.MolFromSmiles("c1ccccc1")
+    AllChem.EmbedMolecule(benzene, AllChem.ETKDGv3())
+    combined = benzene
+    for _ in range(fragments - 1):
+        combined = Chem.CombineMols(combined, benzene)
+    Chem.MolToMolFile(combined, str(in_dir / "frag.sdf"))
+
+    ckpt = tmp_path / "lddm.ckpt"
+    ckpt.write_bytes(b"stub")
+    params_json = tmp_path / "params.json"
+    params_json.write_text(
+        json.dumps(
+            {
+                "input_files": {"protein_pdb": "protein.pdb", "fragment_sdf": "frag.sdf"},
+                "params": {
+                    "checkpoint": str(ckpt),
+                    "generation_mode": "linking",
+                    "center_x": 10.0,
+                    "center_y": 10.0,
+                    "center_z": 10.0,
+                    "device": "cpu",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env_out = work_dir / "env.sh"
+    meta_out = work_dir / "meta.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lddm_platform.py", "prepare", "--task-id", "t-lddm-link",
+            "--input-dir", str(in_dir), "--output-dir", str(out_dir),
+            "--params-json", str(params_json), "--work-dir", str(work_dir),
+            "--device", "cpu", "--env-out", str(env_out),
+            "--metadata-out", str(meta_out), "--sdf-out", str(work_dir / "raw.sdf"),
+        ],
+    )
+    assert mod.main() == 0
+    return mod, meta_out, env_out
+
+
+def test_lddm_platform_linking_mode_keeps_requested_mode(tmp_path: Path, monkeypatch) -> None:
+    _, meta_out, env_out = _prepare_linking(tmp_path, monkeypatch, fragments=2)
+    meta = json.loads(meta_out.read_text(encoding="utf-8"))
+    assert meta["generation_mode"] == "linking"
+    assert meta["requested_mode"] == "linking"
+    assert meta["execution_mode"] == "fragment"
+    assert meta["cli_mode"] == "design"
+    assert "LDDM_GENERATION_MODE=fragment" in env_out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fragments", [1, 3])
+def test_lddm_platform_linking_rejects_wrong_component_count(
+    tmp_path: Path, monkeypatch, fragments: int
+) -> None:
+    with pytest.raises(ValueError, match="恰好 2 个不连通片段"):
+        _prepare_linking(tmp_path, monkeypatch, fragments=fragments)
+
+
 def test_lddm_platform_fragment_and_dock_modes(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("rdkit")
     from rdkit import Chem

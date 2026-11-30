@@ -400,6 +400,21 @@ def resolve_fragment_file(raw: Path | None, work_dir: Path) -> Path | None:
     return raw
 
 
+def count_fragment_components(path: Path) -> int:
+    """返回第一条 SDF 记录里的连通分量数（linking 模式要求恰好 2 个）。
+
+    与上游 `Chem.SDMolSupplier(...)[0]` 保持一致：只取第一条记录，首条损坏时
+    直接报错，不会静默跳到后面一条记录。
+    """
+    from rdkit import Chem
+
+    supplier = Chem.SDMolSupplier(str(path), sanitize=False, removeHs=False)
+    mol = next(iter(supplier), None)
+    if mol is None:
+        raise ValueError(f"Unable to parse the first record of fragment/ligand file: {path}")
+    return len(Chem.GetMolFrags(mol, sanitizeFrags=False))
+
+
 def parse_atoms_to_dock(raw: Any) -> list[int]:
     if raw in (None, "", []):
         return []
@@ -470,19 +485,31 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     if not checkpoint.is_file():
         raise FileNotFoundError(f"LDDM checkpoint not found: {checkpoint}")
 
-    generation_mode = str(params.get("generation_mode") or params.get("mode") or "denovo").strip().lower()
-    if generation_mode in {"de_novo", "de-novo", "denovo", "design"}:
-        generation_mode = "denovo"
-    elif generation_mode in {"fragment", "frag", "grow", "growing", "linking"}:
-        generation_mode = "fragment"
-    elif generation_mode in {"dock", "docking", "partial_dock"}:
-        generation_mode = "dock"
+    requested_mode = str(params.get("generation_mode") or params.get("mode") or "denovo").strip().lower()
+    if requested_mode in {"de_novo", "de-novo", "denovo", "design"}:
+        requested_mode = "denovo"
+    elif requested_mode in {"fragment", "frag", "grow", "growing"}:
+        requested_mode = "fragment"
+    elif requested_mode == "linking":
+        requested_mode = "linking"
+    elif requested_mode in {"dock", "docking", "partial_dock"}:
+        requested_mode = "dock"
     else:
-        raise ValueError(f"unsupported generation_mode: {generation_mode!r}")
+        raise ValueError(f"unsupported generation_mode: {requested_mode!r}")
 
-    cli_mode = "dock" if generation_mode == "dock" else "design"
-    if generation_mode in {"fragment", "dock"} and frag_ligand is None:
-        raise ValueError(f"generation_mode={generation_mode!r} requires a fragment_sdf / ligand input file")
+    # linking 与 fragment 共用上游 design --ligand 路径，但语义不同：linking 要求
+    # 恰好两个不连通片段。保留 requested_mode 供结果/审计展示，execution_mode 仅用于执行。
+    execution_mode = "fragment" if requested_mode == "linking" else requested_mode
+    cli_mode = "dock" if execution_mode == "dock" else "design"
+    if requested_mode in {"fragment", "linking", "dock"} and frag_ligand is None:
+        raise ValueError(f"generation_mode={requested_mode!r} requires a fragment_sdf / ligand input file")
+    if requested_mode == "linking":
+        component_count = count_fragment_components(frag_ligand)
+        if component_count != 2:
+            raise ValueError(
+                "linking 模式要求同一条 SDF 记录恰好 2 个不连通片段，"
+                f"当前检测到 {component_count} 个"
+            )
     atoms_to_dock = parse_atoms_to_dock(params.get("atoms_to_dock"))
 
     n_samples_raw = params.get("n_samples")
@@ -507,7 +534,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     metadata_path = Path(args.metadata_out).resolve()
     metadata = {
         "task_id": args.task_id,
-        "generation_mode": generation_mode,
+        "generation_mode": requested_mode,
+        "requested_mode": requested_mode,
+        "execution_mode": execution_mode,
         "cli_mode": cli_mode,
         "protein_pdb": str(protein_pdb),
         "pocket_pdb": str(pocket_pdb) if pocket_pdb else None,
@@ -532,7 +561,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         Path(args.env_out).resolve(),
         {
             "LDDM_MODE": cli_mode,
-            "LDDM_GENERATION_MODE": generation_mode,
+            "LDDM_GENERATION_MODE": execution_mode,
             "LDDM_PROTEIN": protein_pdb,
             "LDDM_REF_LIGAND": ref_ligand,
             "LDDM_FRAG_LIGAND": frag_ligand or "",
@@ -614,6 +643,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "smiles_file": "artifacts/SMILES.txt",
             "combined_sdf": "artifacts/generated_molecules.sdf",
             "molecule_count": len(valid_smiles),
+            "generation_mode": metadata.get("generation_mode"),
+            "execution_mode": metadata.get("execution_mode"),
             "ref_ligand_source": metadata.get("ref_ligand_source"),
             "n_steps": metadata.get("n_steps"),
             "sampler": metadata.get("sampler"),

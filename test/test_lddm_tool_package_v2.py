@@ -25,6 +25,9 @@ def test_lddm_v2_package_validates_and_binds_to_k8s() -> None:
     assert isinstance(manifest, ToolPackageManifest)
     assert result.is_valid is True, result.errors
     assert manifest.metadata.slug == "lddm-pocket-ligand-generation"
+    assert manifest.metadata.version == "1.0.2"
+    modes = manifest.parameters_schema["properties"]["generation_mode"]["enum"]
+    assert modes == ["denovo", "fragment", "linking", "dock"]
     assert [item.type for item in manifest.artifacts.inputs] == [
         "protein_structure@1",
         "binding_pocket@1",
@@ -44,5 +47,5 @@ def test_lddm_v2_package_validates_and_binds_to_k8s() -> None:
     )
     assert binding["type"] == "k8s_job"
     assert binding["runtime"]["image"].endswith(
-        "@sha256:6fc5496e4e27b424f1042be19a6166a14739ae0434845bee21466d2031b889b6"
+        "@sha256:0ae09214d11704dd097ced85e0269484420032cb8fc0ed42ac45b0ba8d8bdb16"
     )
