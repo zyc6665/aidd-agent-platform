@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +51,22 @@ async def ensure_local_file(file_record: Any, destination: Path) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     if _storage_backend_name(file_record) == "minio":
-        content = await read_file_bytes(file_record)
-        await asyncio.to_thread(destination.write_bytes, content)
+        # 大轨迹可达数十 GB：按块落盘再原子改名，峰值内存 = 1 个 chunk。
+        # 旧实现 read_file_bytes() 会把整个对象读进内存，标准产物输入一多就 OOM。
+        # 每次调用使用独立临时文件：并发 materialize 同一目标时共用固定 .part
+        # 会互相截断；后完成者原子覆盖目标即可，失败者只清理自己的临时文件。
+        storage_path = _require_storage_path(file_record)
+        storage = get_storage_backend("minio")
+        part = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.part")
+        try:
+            with part.open("wb") as handle:
+                async for chunk in storage.open_stream(storage_path):
+                    if chunk:
+                        handle.write(chunk)
+            await asyncio.to_thread(part.replace, destination)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
         return destination
 
     source = file_storage_path(file_record)

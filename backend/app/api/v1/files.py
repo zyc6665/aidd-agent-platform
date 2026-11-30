@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, case, or_
 from sqlalchemy.orm import joinedload
@@ -45,6 +45,7 @@ from app.files.file_records import (
     delete_stored_content,
     file_storage_path,
     is_file_usable,
+    open_stored_stream,
 )
 from app.files.upload_staging import stream_upload, validate_upload_content
 from app.files.writer import store_file_bytes, store_file_path
@@ -486,13 +487,20 @@ async def download_file(
 
     if file.storage_backend == "minio":
         storage = get_storage_backend("minio")
-        if not await storage.exists(file.storage_path):
+        # 以对象实际大小为准：数据库里的 size_bytes 可能落后于对象（重传或修复后），
+        # 写错 Content-Length 会让客户端按旧长度截断或一直等待。
+        stored = await storage.get_info(file.storage_path)
+        if stored is None:
             raise NotFoundException("文件已被删除")
-        content = await storage.download(file.storage_path)
-        response = Response(
-            content=content,
+        # 轨迹/大产物可达数十 GB：按块转发，不能整文件读入内存。
+        headers = {
+            "Content-Disposition": content_disposition(file.filename),
+            "Content-Length": str(stored.size),
+        }
+        response = StreamingResponse(
+            open_stored_stream(file, storage),
             media_type=file.content_type,
-            headers={"Content-Disposition": content_disposition(file.filename)},
+            headers=headers,
         )
     else:
         file_path = file_storage_path(file)

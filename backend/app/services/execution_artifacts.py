@@ -45,8 +45,10 @@ async def materialize_execution_artifacts(
                 f"Execution artifact file does not exist: {artifact.path}"
             )
 
-        content = source_path.read_bytes()
-        sha256 = hashlib.sha256(content).hexdigest()
+        # Trajectories can be tens of GB: hash and upload in chunks so peak memory
+        # stays bounded (the old read_bytes() held the whole artifact in RAM).
+        sha256 = _sha256_file(source_path)
+        size_bytes = source_path.stat().st_size
         if artifact.sha256 and sha256 != artifact.sha256.lower():
             raise ExecutionArtifactMaterializationError(
                 f"Execution artifact checksum mismatch: {artifact.path}"
@@ -57,11 +59,13 @@ async def materialize_execution_artifacts(
         storage_backend = settings.STORAGE_BACKEND
         object_key = f"inputs/files/{file_id}/{filename}"
         if storage_backend == "minio":
-            stored = await get_storage_backend("minio").upload(
-                content,
-                object_key,
-                artifact.content_type,
-            )
+            with source_path.open("rb") as handle:
+                stored = await get_storage_backend("minio").upload_stream(
+                    handle,
+                    object_key,
+                    size_bytes,
+                    artifact.content_type,
+                )
             persisted_path = stored.path
         else:
             ensure_storage_dir()
@@ -79,7 +83,7 @@ async def materialize_execution_artifacts(
                 or mimetypes.guess_type(filename)[0]
                 or "application/octet-stream"
             ),
-            size_bytes=len(content),
+            size_bytes=size_bytes,
             sha256=sha256,
             storage_backend=storage_backend,
             storage_path=persisted_path,
@@ -108,6 +112,15 @@ async def materialize_execution_artifacts(
         )
 
     return materialized
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Hash a file without loading it into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _resolve_source_path(root: Path, artifact_path: str) -> Path:

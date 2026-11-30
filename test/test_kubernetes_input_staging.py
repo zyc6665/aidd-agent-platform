@@ -14,13 +14,21 @@ class FakeStorage:
         self.objects = objects
         self.uploads: list[tuple[str, bytes, str | None]] = []
 
-    async def download(self, path: str) -> bytes:
-        return self.objects[path]
+    def open_stream(self, path: str, chunk_size: int = 1024 * 1024):
+        data = self.objects[path]
 
-    async def upload(self, content: bytes, path: str, content_type: str | None = None):
+        async def _iter():
+            for start in range(0, len(data), chunk_size):
+                yield data[start:start + chunk_size]
+
+        return _iter()
+
+    async def upload_stream(self, file_stream, path: str, size: int, content_type=None):
+        content = file_stream.read()
+        assert len(content) == size
         self.uploads.append((path, content, content_type))
         self.objects[path] = content
-        return SimpleNamespace(path=path, size=len(content))
+        return SimpleNamespace(path=path, size=size)
 
 
 class FakeResult:
@@ -88,6 +96,57 @@ async def test_stage_kubernetes_inputs_uploads_verified_objects():
     assert storage.uploads == [
         ("inputs/task-1/attempt-1/protein/protein.pdb", content, "chemical/x-pdb")
     ]
+
+
+@pytest.mark.asyncio
+async def test_stage_kubernetes_inputs_deletes_each_staged_file_after_upload():
+    from pathlib import Path
+
+    from app.services.kubernetes_input_staging import stage_kubernetes_inputs
+
+    class CleanupAwareStorage(FakeStorage):
+        def __init__(self, objects: dict[str, bytes]):
+            super().__init__(objects)
+            self.staged_paths: list[Path] = []
+
+        async def upload_stream(self, file_stream, path: str, size: int, content_type=None):
+            self.staged_paths.append(Path(file_stream.name))
+            if len(self.staged_paths) == 2:
+                # 第二个输入开始上传时，第一个输入的临时文件必须已经删除。
+                assert not self.staged_paths[0].exists()
+            return await super().upload_stream(file_stream, path, size, content_type)
+
+    contents = {"source/a.pdb": b"AAAA\n", "source/b.pdb": b"BBBB\n"}
+    records = [
+        SimpleNamespace(
+            id=file_id,
+            filename=filename,
+            storage_path=storage_path,
+            sha256=hashlib.sha256(content).hexdigest(),
+            content_type="chemical/x-pdb",
+        )
+        for file_id, filename, storage_path, content in [
+            ("file-1", "a.pdb", "source/a.pdb", contents["source/a.pdb"]),
+            ("file-2", "b.pdb", "source/b.pdb", contents["source/b.pdb"]),
+        ]
+    ]
+    storage = CleanupAwareStorage(contents)
+    task = SimpleNamespace(
+        id="task-1",
+        inputs=SimpleNamespace(file_ids=["file-1", "file-2"]),
+        extra_data={},
+    )
+
+    inputs = await stage_kubernetes_inputs(
+        FakeDb(records),
+        task=task,
+        attempt_id="attempt-1",
+        storage=storage,
+    )
+
+    assert len(inputs) == 2
+    assert len(storage.staged_paths) == 2
+    assert not any(path.exists() for path in storage.staged_paths)
 
 
 @pytest.mark.asyncio

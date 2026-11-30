@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -504,3 +505,77 @@ async def test_artifacts_api_returns_task_name_when_available(
     assert response.status_code == 200
     item = response.json()["data"]["items"][0]
     assert item["task_name"] == "先导化合物筛选批次 A"
+
+
+@pytest.mark.asyncio
+async def test_minio_download_streams_without_loading_whole_file(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    current_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """MinIO 下载必须按块转发。
+
+    轨迹类产物可达数十 GB，整文件 ``download()``/``read_bytes()`` 会直接打爆
+    API 进程内存；这里用「只实现 open_stream、download 一调用就报错」的存储桩
+    把整文件读取钉死。
+    """
+    content = b"TRJ" * 4096
+    object_path = "inputs/files/big/trajectory.dcd"
+
+    class FakeStorage:
+        async def exists(self, path: str) -> bool:
+            assert path == object_path
+            return True
+
+        async def get_info(self, path: str):
+            assert path == object_path
+            # 对象实际大小与数据库记录不同：响应头必须采用这里的大小。
+            return SimpleNamespace(size=len(content))
+
+        def open_stream(self, path: str, chunk_size: int = 1024 * 1024):
+            assert path == object_path
+
+            async def _iter():
+                for start in range(0, len(content), chunk_size):
+                    yield content[start:start + chunk_size]
+
+            return _iter()
+
+        async def download(self, path: str) -> bytes:
+            raise AssertionError("下载接口不应把整文件读入内存")
+
+    file_record = FileModel(
+        owner_id=current_user.id,
+        filename="trajectory.dcd",
+        content_type="application/octet-stream",
+        sha256=hashlib.sha256(content).hexdigest(),
+        source_type=FileSourceType.TOOL_OUTPUT.value,
+        storage_backend="minio",
+        storage_path=object_path,
+        is_public=True,
+        # 故意写旧值：下载响应必须按 MinIO 对象的实际大小返回 Content-Length。
+        size_bytes=1,
+    )
+    db_session.add(file_record)
+    await db_session.commit()
+    await db_session.refresh(file_record)
+
+    storage = FakeStorage()
+    monkeypatch.setattr(
+        "app.api.v1.files.get_storage_backend",
+        lambda backend: storage,
+    )
+    # 路由传入的 override 只有在「记录后端 == 当前配置后端」时才会被采用；
+    # 测试环境默认 STORAGE_BACKEND=local，所以同时替换工厂，避免连真实 MinIO。
+    monkeypatch.setattr(
+        "app.storage.factory.get_storage_backend",
+        lambda backend: storage,
+    )
+
+    response = await api_client.get(f"/api/v1/files/{file_record.id}/download")
+
+    assert response.status_code == 200
+    assert response.content == content
+    assert response.headers["content-length"] == str(len(content))
+    assert "trajectory.dcd" in response.headers["content-disposition"]

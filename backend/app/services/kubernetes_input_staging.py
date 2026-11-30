@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
-from collections.abc import Mapping
+import tempfile
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -63,50 +65,64 @@ async def stage_kubernetes_inputs(
 
     inputs: list[ExecutionInput] = []
     seen_file_ids: set[str] = set()
-    for index, file_id in enumerate(file_ids):
-        normalized_file_id = str(file_id)
-        if normalized_file_id in seen_file_ids:
-            continue
-        seen_file_ids.add(normalized_file_id)
-        record = records[normalized_file_id]
-        content = await _download(
-            storage,
-            str(record.storage_path),
-            storage_backend=getattr(record, "storage_backend", None),
-        )
-        actual_sha = hashlib.sha256(content).hexdigest()
-        expected_sha = str(record.sha256 or "").lower()
-        if actual_sha != expected_sha:
-            raise KubernetesInputStagingError(
-                f"Kubernetes input checksum mismatch for file {normalized_file_id}"
-            )
+    # 轨迹输入可达数十 GB：先按块落到本地临时文件（顺带算 sha256），再流式上传，
+    # 峰值内存 = 1 个 chunk。旧实现 download() → bytes → upload(bytes) 会整文件入内存。
+    with tempfile.TemporaryDirectory(prefix="aidd-k8s-inputs-") as staging_dir:
+        for index, file_id in enumerate(file_ids):
+            normalized_file_id = str(file_id)
+            if normalized_file_id in seen_file_ids:
+                continue
+            seen_file_ids.add(normalized_file_id)
+            record = records[normalized_file_id]
+            staged_path = Path(staging_dir) / f"input-{index}.bin"
+            try:
+                actual_sha, size_bytes = await _stage_input(
+                    storage,
+                    record,
+                    destination=staged_path,
+                )
+                expected_sha = str(record.sha256 or "").lower()
+                if actual_sha != expected_sha:
+                    raise KubernetesInputStagingError(
+                        f"Kubernetes input checksum mismatch for file {normalized_file_id}"
+                    )
 
-        slot_name = slot_by_file_id.get(normalized_file_id)
-        input_name = _safe_segment(slot_name or f"file-{index}")
-        filename = _input_filename(str(record.filename or "file"), normalized_file_id)
-        binding = binding_by_file_id.get(normalized_file_id, {})
-        object_key = "/".join(
-            (
-                normalized_prefix,
-                _safe_segment(str(task.id)),
-                _safe_segment(attempt_id),
-                input_name,
-                _safe_segment(filename),
-            )
-        )
-        await storage.upload(content, object_key, getattr(record, "content_type", None))
-        inputs.append(
-            ExecutionInput(
-                artifact_version_id=str(version_by_slot.get(slot_name) or normalized_file_id),
-                name=input_name,
-                uri=object_key,
-                sha256=actual_sha,
-                role=binding.get("role"),
-                artifact_type=binding.get("artifact_type"),
-                content_type=getattr(record, "content_type", None),
-                metadata=binding.get("metadata"),
-            )
-        )
+                slot_name = slot_by_file_id.get(normalized_file_id)
+                input_name = _safe_segment(slot_name or f"file-{index}")
+                filename = _input_filename(str(record.filename or "file"), normalized_file_id)
+                binding = binding_by_file_id.get(normalized_file_id, {})
+                object_key = "/".join(
+                    (
+                        normalized_prefix,
+                        _safe_segment(str(task.id)),
+                        _safe_segment(attempt_id),
+                        input_name,
+                        _safe_segment(filename),
+                    )
+                )
+                with staged_path.open("rb") as handle:
+                    await storage.upload_stream(
+                        handle,
+                        object_key,
+                        size_bytes,
+                        getattr(record, "content_type", None),
+                    )
+                inputs.append(
+                    ExecutionInput(
+                        artifact_version_id=str(version_by_slot.get(slot_name) or normalized_file_id),
+                        name=input_name,
+                        uri=object_key,
+                        sha256=actual_sha,
+                        role=binding.get("role"),
+                        artifact_type=binding.get("artifact_type"),
+                        content_type=getattr(record, "content_type", None),
+                        metadata=binding.get("metadata"),
+                    )
+                )
+            finally:
+                # 每个输入上传/校验完立即删除；否则数十 GB 的临时文件会
+                # 一直堆到整批输入处理结束。
+                staged_path.unlink(missing_ok=True)
     return inputs
 
 
@@ -167,26 +183,55 @@ def _artifact_type(artifact: Any, manifest: Mapping[str, Any]) -> str | None:
     return str(manifest_type) if manifest_type else None
 
 
-async def _download(
+_INPUT_CHUNK_BYTES = 1024 * 1024
+
+
+async def _stage_input(
     storage: Any,
-    path: str,
+    record: Any,
     *,
-    storage_backend: str | None = None,
-) -> bytes:
-    if storage_backend == "local":
+    destination: Path,
+) -> tuple[str, int]:
+    """Copy one input into ``destination`` while hashing it, one chunk at a time."""
+    digest = hashlib.sha256()
+    size = 0
+    path = str(record.storage_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with destination.open("wb") as handle:
+            async for chunk in _open_input_chunks(storage, record):
+                if not chunk:
+                    continue
+                digest.update(chunk)
+                size += len(chunk)
+                handle.write(chunk)
+    except KubernetesInputStagingError:
+        raise
+    except Exception as exc:
+        raise KubernetesInputStagingError(f"failed to read Kubernetes input: {path}") from exc
+    return digest.hexdigest(), size
+
+
+async def _open_input_chunks(storage: Any, record: Any) -> AsyncIterator[bytes]:
+    path = str(record.storage_path)
+    if getattr(record, "storage_backend", None) == "local":
         try:
-            return Path(path).read_bytes()
+            handle = Path(path).open("rb")
         except OSError as exc:
             raise KubernetesInputStagingError(
                 f"failed to read local Kubernetes input: {path}"
             ) from exc
-    try:
-        content = await storage.download(path)
-    except Exception as exc:
-        raise KubernetesInputStagingError(f"failed to read Kubernetes input: {path}") from exc
-    if not isinstance(content, bytes):
-        raise KubernetesInputStagingError(f"storage returned non-bytes input: {path}")
-    return content
+        try:
+            while True:
+                chunk = await asyncio.to_thread(handle.read, _INPUT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await asyncio.to_thread(handle.close)
+        return
+    async for chunk in storage.open_stream(path, chunk_size=_INPUT_CHUNK_BYTES):
+        yield chunk
 
 
 def _reverse_mapping(value: object) -> dict[str, str]:
