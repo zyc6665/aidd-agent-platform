@@ -40,11 +40,13 @@ def test_seeded_pocket2mol_schema_omits_pocket_radius() -> None:
             "device",
             "num_samples",
             "batch_size",
+            "beam_size",
+            "max_steps",
+            "seed",
             "center_x",
             "center_y",
             "center_z",
         }
-        assert schema == module.NEW_SCHEMA
 
 
 def test_drop_pocket_radius_migration_round_trip(tmp_path) -> None:

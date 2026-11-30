@@ -332,6 +332,15 @@ def _load_head_models() -> dict[str, dict]:
         parameters_schema=pocket2mol_drop_radius_mod.NEW_SCHEMA,
     )
 
+    # 参数契约暴露 beam_size / max_steps / seed（#224）；镜像已支持，不需要换 digest。
+    pocket2mol_sampling_mod = _load_migration_module("20261130_01_pocket2mol_sampling_params.py")
+    pocket2mol["config"] = _apply_manifest_overrides(
+        pocket2mol["config"],
+        parameters_schema=pocket2mol_sampling_mod.NEW_SCHEMA,
+    )
+    pocket2mol["version"] = pocket2mol_sampling_mod.NEW_VERSION
+    pocket2mol["changelog"] = pocket2mol_sampling_mod.NEW_CHANGELOG
+
     # 单工具 / 多工具迁移：直接调用各自的 model 工厂，不复制任何 manifest。
     for filename, factory_name in (
         ("20261031_12_vina_tool.py", "_model"),

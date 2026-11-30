@@ -39,7 +39,6 @@ def test_seeded_config_pins_rebuilt_adaptor_digest() -> None:
     for variant in manifest["variants"]:
         if variant.get("image"):
             assert variant["image"].endswith(f"@{module.NEW_DIGEST}")
-    assert spec.changelog == module.NEW_CHANGELOG
 
 
 def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
