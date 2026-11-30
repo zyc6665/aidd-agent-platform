@@ -6,12 +6,23 @@ import { SAMPLE_LIGAND_SDF } from '@/domain/molecules/sample-inputs'
 import FragmentSketchModal from './FragmentSketchModal.vue'
 
 const molecule = parseFragmentMolecule(SAMPLE_LIGAND_SDF, 'ligand.sdf')!
+const twoFragmentSdf = [
+  'Two fragments', '  Test', '', '  2  0  0  0  0  0            999 V2000',
+  '    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+  '    5.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+  'M  END'
+].join('\r\n')
+const twoFragments = parseFragmentMolecule(twoFragmentSdf, 'two.sdf')!
 const id = (suffix: string | number) => `[data-testid="sketch-${suffix}"]`
 const atom = (index: number) => id(`atom-${index}`)
 
-function render(mode: 'fragment' | 'dock' = 'fragment', selectedIndices: number[] = []) {
+function render(
+  mode: 'fragment' | 'linking' | 'dock' = 'fragment',
+  selectedIndices: number[] = [],
+  target = molecule
+) {
   return mount(FragmentSketchModal, {
-    props: { open: true, molecule, mode, selectedIndices },
+    props: { open: true, molecule: target, mode, selectedIndices },
     global: {
       plugins: [createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': {} } })],
       stubs: {
@@ -45,6 +56,18 @@ describe('FragmentSketchModal', () => {
     expect(wrapper.get(id('count')).text()).toBe('已选原子：3 / 13')
     await wrapper.get(id('confirm')).trigger('click')
     expect(wrapper.emitted('confirm')).toEqual([[{ selectedIndices: [8, 9, 10], exportedFile: null }]])
+  })
+
+  it('requires exactly two disconnected fragments in linking mode', async () => {
+    const wrapper = render('linking', [0], twoFragments)
+    expect(wrapper.text()).toContain('选择两个待连接片段')
+    expect(wrapper.get(id('linker-components')).text()).toContain('1')
+    expect(wrapper.get(id('confirm')).attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find(button => button.text() === '全选')!.trigger('click')
+    expect(wrapper.get(id('linker-components')).text()).toContain('2')
+    expect(wrapper.get(id('confirm')).attributes('disabled')).toBeUndefined()
+    await wrapper.get(id('confirm')).trigger('click')
+    expect(wrapper.emitted('confirm')).toEqual([[{ selectedIndices: [0, 1], exportedFile: null }]])
   })
 
   it('keeps edits local on cancel, restores the prop when reopened, and reuses the input at full selection', async () => {

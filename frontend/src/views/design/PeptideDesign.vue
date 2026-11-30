@@ -100,7 +100,10 @@
     selectedOption,
     loading: modelLoading,
     load: loadModels
-  } = useModelOptions('peptide_design', { defaultSlug: PEPTIDE_DESIGN_TOOL_SLUG })
+  } = useModelOptions('peptide_design', {
+    defaultSlug: PEPTIDE_DESIGN_TOOL_SLUG,
+    initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
+  })
 
   const form = reactive<{ params: ParameterValues }>({ params: {} })
   const peptideSchema = computed(() => selectedOption.value?.parameterSchema ?? null)

@@ -205,7 +205,10 @@
     selectedOption,
     loading: modelLoading,
     load: loadModels
-  } = useModelOptions('molecular_dynamics', { defaultSlug: MD_TOOL_SLUG })
+  } = useModelOptions('molecular_dynamics', {
+    defaultSlug: MD_TOOL_SLUG,
+    initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
+  })
 
   const form = reactive<{
     projectId: string | undefined

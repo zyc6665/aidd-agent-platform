@@ -8,8 +8,10 @@
             <ToolDetailHeaderActions
               :tool="tool"
               :favorite-loading="favoriteLoading"
+              :can-open-workbench="canOpenWorkbench"
               @view-documentation="documentationOpen = true"
               @toggle-favorite="handleFavorite"
+              @open-workbench="openWorkbench"
             />
           </template>
         </AppPageHeader>
@@ -135,6 +137,7 @@
     SchemaProperty,
   } from '@/types/models'
   import { uploadFile, convertSdfToPdb } from '@/api/files'
+  import { resolveToolWorkspace } from '@/domain/design/toolWorkspaces'
   import { getAllProjectArtifacts } from '@/api/artifacts'
   import { applyToolExample, getToolExample, previewToolExampleFile } from '@/api/tools'
   import { useToolDetailExamples } from '@/composables/useToolDetailExamples'
@@ -158,6 +161,20 @@
   const loading = ref(false)
   const favoriteLoading = ref(false)
   const tool = computed(() => toolsStore.currentTool)
+  const workspaceTarget = computed(() => {
+    const current = tool.value
+    return current ? resolveToolWorkspace(current) : null
+  })
+  const canOpenWorkbench = computed(() => Boolean(workspaceTarget.value))
+
+  function openWorkbench() {
+    const target = workspaceTarget.value
+    if (!target) return
+    const projectId = route.query.project_id
+    const query = { ...target.query }
+    if (typeof projectId === 'string' && projectId) query.project_id = projectId
+    void router.push({ path: target.path, query })
+  }
   const documentationOpen = ref(false)
 
   function clearFieldValidation(key: string) {

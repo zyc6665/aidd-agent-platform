@@ -12,6 +12,7 @@ import { getTarget, listStructures, listTargets } from '@/api/targets'
 import ModelSelect from '@/components/design/ModelSelect.vue'
 import ModelParameterForm from '@/components/design/ModelParameterForm.vue'
 import Smiles2DCell from '@/components/tasks/Smiles2DCell.vue'
+import { resolveModelFamily } from '@/domain/design/modelFamilies'
 import { useModelOptions } from '@/composables/useModelOptions'
 import { useParameterMemory } from '@/composables/useParameterMemory'
 import { useRequestSequence } from '@/composables/useRequestSequence'
@@ -91,6 +92,19 @@ const EXAMPLE_SMILES = [
   'CC(C)c1c(C(=O)Nc2ccccc2)c(-c2ccccc2)c(-c2ccc(F)cc2)n1CCC(O)CC(O)CC(=O)O' // Atorvastatin
 ]
 
+// 工具页 / 项目单步工具通过 ?type=&tool= 进入时，预选对应能力族的模型。
+const routeTool = typeof route.query.tool === 'string' ? route.query.tool : undefined
+
+// 显式 type 优先；只带 ?tool=<affinity slug> 时按模型能力族兜底推断，
+// 避免亲和力工具落到 ADMET 表单。
+function resolvePredictType(type: unknown, tool?: string): 'admet' | 'affinity' {
+  if (props.initialType) return props.initialType
+  if (type === 'affinity') return 'affinity'
+  if (type === 'admet') return 'admet'
+  return tool && resolveModelFamily({ slug: tool }) === 'affinity' ? 'affinity' : 'admet'
+}
+const routePredictType = resolvePredictType(route.query.type, routeTool)
+
 // 同类 ADMET/性质预测模型可自由选择；默认 molp-pc。
 const {
   options: modelOptions,
@@ -98,16 +112,16 @@ const {
   selectedOption: admetSelected,
   loading: modelLoading,
   load: loadModels
-} = useModelOptions('admet_prediction', { defaultSlug: ADMET_TOOL_SLUG })
+} = useModelOptions('admet_prediction', {
+  defaultSlug: ADMET_TOOL_SLUG,
+  initialSlug: routePredictType === 'admet' ? routeTool : undefined
+})
 
 // 预测类型：ADMET 分子性质 / 结合亲和力（亲和力属于评估验证→性质预测环节）。
 // 宿主可以固定初始类型，避免"点了亲和力这一步却停在上传 SMILES 的表单上"。
-function resolvePredictType(type: unknown): 'admet' | 'affinity' {
-  return props.initialType ?? (type === 'affinity' ? 'affinity' : 'admet')
-}
-const predictType = ref(resolvePredictType(route.query.type))
-watch(() => route.query.type, type => {
-  predictType.value = resolvePredictType(type)
+const predictType = ref(routePredictType)
+watch([() => route.query.type, () => route.query.tool], ([type, tool]) => {
+  predictType.value = resolvePredictType(type, typeof tool === 'string' ? tool : undefined)
 })
 const {
   options: affinityOptions,
@@ -115,7 +129,10 @@ const {
   selectedOption: affinitySelected,
   loading: affinityLoading,
   load: loadAffinityModels
-} = useModelOptions('affinity', { defaultSlug: 'msign-affinity-prediction' })
+} = useModelOptions('affinity', {
+  defaultSlug: 'msign-affinity-prediction',
+  initialSlug: routePredictType === 'affinity' ? routeTool : undefined
+})
 
 const proteinPdbFile = ref<File | null>(null)
 const proteinPdbName = ref('')

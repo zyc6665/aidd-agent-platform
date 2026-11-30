@@ -199,6 +199,13 @@ describe('PropertyPredictSubmit', () => {
     expect(listTargetsMock).toHaveBeenCalledWith('p1', { page: 1, page_size: 100 })
   })
 
+  it('只带 ?tool=<亲和力 slug> 时也推断为亲和力类型', async () => {
+    route.query = { project_id: 'p1', tool: 'msign-affinity-prediction' }
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.findAllComponents(ARadioGroupStub)[0]?.props('value')).toBe('affinity')
+  })
+
   it('亲和力可按项目选靶点/结构/候选集，并按产物文件 id 提交', async () => {
     route.query = { project_id: 'p1', type: 'affinity' }
     const wrapper = mountPage()

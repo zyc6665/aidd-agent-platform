@@ -105,9 +105,9 @@
                 role="button"
                 tabindex="0"
                 :aria-label="tool.name"
-                @click="goToDetail(tool.id)"
-                @keydown.enter="goToDetail(tool.id)"
-                @keydown.space.prevent="goToDetail(tool.id)"
+                @click="goToDetail(tool)"
+                @keydown.enter="goToDetail(tool)"
+                @keydown.space.prevent="goToDetail(tool)"
               >
                 <div class="tool-header">
                   <div class="tool-icon">
@@ -163,7 +163,7 @@
                     type="primary"
                     size="small"
                     class="tool-use-button"
-                    @click.stop="goToDetail(tool.id)"
+                    @click.stop="goToWorkspace(tool)"
                   >
                     <PlayCircleOutlined />
                     {{ t('tools.useNow') }}
@@ -221,6 +221,7 @@ import LoadingBar from '@/components/common/LoadingBar.vue'
     getToolViewLabelKey
   } from '@/domain/tools'
   import { modelFamilyLabelKey } from '@/domain/tools/model-families'
+  import { resolveToolWorkspace } from '@/domain/design/toolWorkspaces'
   import {
     ToolOutlined,
     PlayCircleOutlined,
@@ -233,7 +234,7 @@ import LoadingBar from '@/components/common/LoadingBar.vue'
   } from '@ant-design/icons-vue'
   import { useToolsStore, useUserStore } from '@/stores'
   import { resolvePaginationChange } from '@/utils/pagination'
-  import type { ToolView } from '@/types/models'
+  import type { Tool, ToolView } from '@/types/models'
 
   const router = useRouter()
   const { t } = useI18n()
@@ -342,8 +343,15 @@ import LoadingBar from '@/components/common/LoadingBar.vue'
     fetchData()
   }
 
-  const goToDetail = (id: string) => {
-    router.push(`/tools/${id}`)
+  const goToDetail = (tool: Tool) => {
+    router.push(`/tools/${tool.id}`)
+  }
+
+  const goToWorkspace = (tool: Tool) => {
+    // 「立即使用」优先进入专用工作台（分子生成 / 多肽 / 虚拟筛选 / 性质预测 / MD）；
+    // 没有专用页的工具回落到通用 /tools/:id 表单。卡片主体始终进详情页。
+    const workspace = resolveToolWorkspace(tool)
+    router.push(workspace ?? `/tools/${tool.id}`)
   }
 
   onMounted(async () => {

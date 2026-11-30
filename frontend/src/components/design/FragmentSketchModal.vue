@@ -1,5 +1,5 @@
 <template>
-  <a-modal :open="open" :title="mode === 'fragment' ? label('fragmentTitle') : label('dockTitle')" :width="980"
+  <a-modal :open="open" :title="title" :width="980"
     @cancel="close">
     <div v-if="molecule" class="sketch-layout">
       <section v-for="panel in panels" :key="panel" :class="`sketch-${panel}`">
@@ -66,12 +66,15 @@
           <p class="sketch-count" data-testid="sketch-count" aria-live="polite">
             {{ label('selectionCount', { count: indices.length, total: molecule.atoms.length }) }}
           </p>
+          <p v-if="mode === 'linking'" class="sketch-count" data-testid="sketch-linker-components" aria-live="polite">
+            {{ label('linkerSelectionCount', { count: selectedComponentCount }) }}
+          </p>
           <div v-if="indices.length" class="sketch-tags">
             <a-button v-for="index in indices" :key="index" size="small" shape="round" :data-testid="`sketch-remove-${index}`"
               :aria-label="label('removeAtom', { index })" @click="toggleAtom(index)">{{ index }} ×</a-button>
             <a-button size="small" type="link" @click="clearSelection">{{ label('clear') }}</a-button>
           </div>
-          <p class="sketch-hint">{{ label(mode === 'fragment' ? 'fragmentHint' : 'dockHint') }}</p>
+          <p class="sketch-hint">{{ hint }}</p>
         </template>
         <p v-else class="sketch-hint">{{ label(tool === 'box' ? 'boxHint' : 'canvasHint') }}</p>
       </section>
@@ -80,7 +83,7 @@
     <p v-if="exportError" class="sketch-error" role="alert">{{ label('exportError', { reason: exportError }) }}</p>
     <template #footer>
       <a-button @click="close">{{ label('cancel') }}</a-button>
-      <a-button type="primary" data-testid="sketch-confirm" :disabled="!molecule || (mode === 'fragment' && !indices.length)" @click="confirm">
+      <a-button type="primary" data-testid="sketch-confirm" :disabled="confirmDisabled" @click="confirm">
         {{ label('confirm') }}
       </a-button>
     </template>
@@ -97,7 +100,7 @@ const props = defineProps<{
   open: boolean
   molecule: FragmentMolecule | null
   selectedIndices: number[]
-  mode: 'fragment' | 'dock'
+  mode: 'fragment' | 'linking' | 'dock'
 }>()
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -107,6 +110,7 @@ const emit = defineEmits<{
 const { te, t, locale } = useI18n()
 const copy = {
   fragmentTitle: ['选择保留片段', 'Select fragment to keep'],
+  linkingTitle: ['选择两个待连接片段', 'Select two fragments to link'],
   dockTitle: ['选择重新对接的原子', 'Select atoms to redock'],
   point: ['点选', 'Click'], box: ['框选', 'Box'], ring: ['按环选中', 'Select ring'],
   toolGroup: ['选择工具', 'Selection tool'], selectionGroup: ['选区操作', 'Selection actions'], viewGroup: ['视图操作', 'View actions'],
@@ -117,6 +121,8 @@ const copy = {
   atomLabel: ['{element} · 原子 {index}', '{element} · atom {index}'],
   removeAtom: ['移除原子 {index}', 'Remove atom {index}'],
   fragmentHint: ['选中原子将作为保留片段传入 LDDM，未全选时自动裁剪生成子结构 SDF。', 'LDDM keeps the selected atoms. Selecting a subset creates a cropped SDF.'],
+  linkingHint: ['选中两个互不连通的片段，LDDM 会固定它们并在中间生成连接子。', 'Select two disconnected fragments; LDDM keeps them fixed and grows a linker between them.'],
+  linkerSelectionCount: ['已选连通分量：{count}（需恰好 2 个）', 'Selected components: {count} (exactly 2 required)'],
   dockHint: ['选中原子将作为 atoms_to_dock 重新对接，未选部分固定。', 'Selected atoms are passed as atoms_to_dock. Unselected atoms stay fixed.'],
   canvasHint: ['原子编号从 0 开始。双击可选中该原子所在的最小环。', 'Atom indices start at 0. Double-click an atom to select its smallest ring.'],
   boxHint: ['拖动框选，将框内的原子加入选区。', 'Drag a box to add enclosed atoms to the selection.'],
@@ -138,6 +144,55 @@ type Tool = typeof tools[number]
 const tool = ref<Tool>('point')
 const selected = ref(new Set<number>())
 const indices = computed(() => [...selected.value].sort((a, b) => a - b))
+const title = computed(() =>
+  props.mode === 'fragment'
+    ? label('fragmentTitle')
+    : props.mode === 'linking'
+      ? label('linkingTitle')
+      : label('dockTitle')
+)
+const hint = computed(() =>
+  props.mode === 'fragment'
+    ? label('fragmentHint')
+    : props.mode === 'linking'
+      ? label('linkingHint')
+      : label('dockHint')
+)
+/** 选区内的连通分量数；linking 必须恰好 2 个。 */
+const selectedComponentCount = computed(() => {
+  const molecule = props.molecule
+  if (!molecule) return 0
+  const adjacency = new Map<number, number[]>()
+  for (const atom of molecule.atoms) adjacency.set(atom.index, [])
+  for (const bond of molecule.bonds) {
+    adjacency.get(bond.a)?.push(bond.b)
+    adjacency.get(bond.b)?.push(bond.a)
+  }
+  const allowed = new Set(indices.value)
+  const seen = new Set<number>()
+  let count = 0
+  for (const index of allowed) {
+    if (seen.has(index)) continue
+    count += 1
+    seen.add(index)
+    const stack = [index]
+    while (stack.length > 0) {
+      const current = stack.pop() as number
+      for (const next of adjacency.get(current) ?? []) {
+        if (!allowed.has(next) || seen.has(next)) continue
+        seen.add(next)
+        stack.push(next)
+      }
+    }
+  }
+  return count
+})
+const confirmDisabled = computed(() => {
+  if (!props.molecule) return true
+  if (props.mode === 'dock') return false
+  if (!indices.value.length) return true
+  return props.mode === 'linking' && selectedComponentCount.value !== 2
+})
 const exportError = ref('')
 const width = 440
 const height = 320
@@ -276,12 +331,14 @@ function cancelBox(event: PointerEvent) {
 function close() { emit('update:open', false) }
 
 function confirm() {
-  if (!props.molecule || (props.mode === 'fragment' && !indices.value.length)) return
+  if (confirmDisabled.value) return
+  const molecule = props.molecule
+  if (!molecule) return
   const selectedIndices = [...indices.value]
   let exportedFile: File | null = null
-  if (props.mode === 'fragment' && selectedIndices.length < props.molecule.atoms.length) {
+  if (props.mode !== 'dock' && selectedIndices.length < molecule.atoms.length) {
     try {
-      exportedFile = exportSelectedFragmentSdf(props.molecule, selectedIndices)
+      exportedFile = exportSelectedFragmentSdf(molecule, selectedIndices)
     } catch (error) {
       exportError.value = error instanceof Error ? error.message : String(error)
       return

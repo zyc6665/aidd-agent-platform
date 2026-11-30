@@ -51,7 +51,8 @@ const router = useRouter()
 const { t } = useI18n()
 const { selectedSlug, selectedOption, load: loadModels } = useModelOptions('docking', {
   defaultSlug: VINA_TOOL_SLUG,
-  includeSlugs: [LDDM_GENERATION_TOOL_SLUG]
+  includeSlugs: [LDDM_GENERATION_TOOL_SLUG],
+  initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
 })
 void loadModels()
 

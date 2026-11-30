@@ -148,7 +148,7 @@
 
       <section v-if="needsLigandFile" class="design-section fragment-section" data-testid="molecule-fragment-section">
         <h3 class="design-section__title">{{ t('design.molecule.fragmentTitle') }}</h3>
-        <p class="fragment-hint">{{ t('design.molecule.fragmentHint') }}</p>
+        <p class="fragment-hint">{{ t(generationMode === 'linking' ? 'design.molecule.fragmentHintLinking' : 'design.molecule.fragmentHint') }}</p>
         <div class="source-upload">
           <a-upload
             :show-upload-list="false"
@@ -167,25 +167,28 @@
               ? t('design.molecule.fragmentFileReady')
               : t('design.molecule.fragmentAtomCount', { count: fragmentCount, lastIndex: fragmentCount - 1 }) }}
           </span>
-          <span v-if="fragmentSubsetCropped && generationMode === 'fragment'" class="fragment-cropped-tag" data-testid="molecule-fragment-cropped">
+          <span v-if="fragmentSubsetCropped && (generationMode === 'fragment' || generationMode === 'linking')" class="fragment-cropped-tag" data-testid="molecule-fragment-cropped">
             {{ t('design.molecule.subsetCroppedTag') }}
+          </span>
+          <span v-if="generationMode === 'linking' && fragmentComponentCount !== null" class="fragment-cropped-tag" data-testid="molecule-linker-component-count">
+            {{ t('design.molecule.linkerComponentCount', { count: fragmentComponentCount }) }}
           </span>
         </div>
         <MoleculeInlineFragmentCard
-          v-if="fragmentMolecule && !fragmentParsing && generationMode === 'fragment'"
+          v-if="fragmentMolecule && !fragmentParsing && (generationMode === 'fragment' || generationMode === 'linking')"
           class="fragment-inline-card"
           :filename="fragmentFile?.name || fragmentMolecule.name"
           :atoms="fragmentMolecule.atoms"
           :bonds="fragmentMolecule.bonds"
           :selected-indices="activeSketchSelection"
-          mode="fragment"
+          :mode="generationMode === 'linking' ? 'linking' : 'fragment'"
           :disabled="submitting"
           @open-sketch="sketchModalOpen = true"
         />
         <a-alert
           v-if="fragmentIssue"
           class="fragment-alert"
-          :type="fragmentError ? 'error' : 'warning'"
+          :type="fragmentError || linkerComponentIssue ? 'error' : 'warning'"
           show-icon
           :message="t(fragmentIssue)"
           data-testid="molecule-fragment-required"
@@ -327,11 +330,11 @@
     </a-spin>
   </main>
   <FragmentSketchModal
-    v-if="generationMode === 'fragment'"
+    v-if="generationMode === 'fragment' || generationMode === 'linking'"
     v-model:open="sketchModalOpen"
     :molecule="fragmentMolecule"
     :selected-indices="activeSketchSelection"
-    mode="fragment"
+    :mode="generationMode === 'linking' ? 'linking' : 'fragment'"
     @confirm="handleSketchConfirm"
   />
   <TaskProgressCard
@@ -373,7 +376,7 @@
     parsePocketGeometry,
     type PocketGeometry
   } from '@/domain/pockets/pocket-geometry'
-  import { type FragmentMolecule } from '@/domain/molecules/fragment-graph'
+  import { type FragmentMolecule, parseFragmentMolecule } from '@/domain/molecules/fragment-graph'
   import { parseAndNormalizeLigandUpload } from '@/domain/molecules/ligand-upload'
   import { createSampleDesignFiles } from '@/domain/molecules/sample-inputs'
   import type { VisualizationScene } from '@/domain/tasks'
@@ -582,12 +585,16 @@
     selectedOption,
     loading: modelLoading,
     load: loadModels
-  } = useModelOptions('molecule_generation', { defaultSlug: MOLECULE_GENERATION_TOOL_SLUG })
+  } = useModelOptions('molecule_generation', {
+    defaultSlug: MOLECULE_GENERATION_TOOL_SLUG,
+    initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
+  })
 
   const form = reactive<{ params: ParameterValues }>({ params: {} })
   const modeTitles = {
     denovo: 'generationModeDenovo',
-    fragment: 'generationModeFragment'
+    fragment: 'generationModeFragment',
+    linking: 'generationModeLinking'
   } as const
   type GenerationMode = keyof typeof modeTitles
   const schema = computed(() => selectedOption.value?.parameterSchema ?? null)
@@ -612,7 +619,48 @@
   const fragmentError = ref('')
   const fragmentSequence = useRequestSequence()
   const needsLigandFile = computed(() => supportsGenerationMode.value && generationMode.value !== 'denovo')
-  const fragmentIssue = computed(() => fragmentError.value || (!fragmentFile.value ? 'design.molecule.fragmentRequired' : ''))
+
+  /** 数一条 SDF 记录里的连通分量：linking 模式必须恰好两个不连通片段。 */
+  function countConnectedComponents(molecule: FragmentMolecule): number {
+    const adjacency = new Map<number, number[]>()
+    molecule.atoms.forEach(atom => adjacency.set(atom.index, []))
+    molecule.bonds.forEach(bond => {
+      adjacency.get(bond.a)?.push(bond.b)
+      adjacency.get(bond.b)?.push(bond.a)
+    })
+    const seen = new Set<number>()
+    let components = 0
+    for (const atom of molecule.atoms) {
+      if (seen.has(atom.index)) continue
+      components += 1
+      seen.add(atom.index)
+      const stack = [atom.index]
+      while (stack.length > 0) {
+        const current = stack.pop() as number
+        for (const next of adjacency.get(current) ?? []) {
+          if (seen.has(next)) continue
+          seen.add(next)
+          stack.push(next)
+        }
+      }
+    }
+    return components
+  }
+
+  const fragmentComponentCount = computed<number | null>(() => {
+    if (generationMode.value !== 'linking' || !fragmentMolecule.value) return null
+    return countConnectedComponents(fragmentMolecule.value)
+  })
+  const linkerComponentIssue = computed(() =>
+    generationMode.value === 'linking' && fragmentComponentCount.value !== null && fragmentComponentCount.value !== 2
+      ? 'design.molecule.linkerNeedsTwoFragments'
+      : ''
+  )
+  const fragmentIssue = computed(() =>
+    fragmentError.value ||
+    linkerComponentIssue.value ||
+    (!fragmentFile.value ? 'design.molecule.fragmentRequired' : '')
+  )
   const activeSketchSelection = computed<number[]>(() => fragmentSelectedIndices.value)
   const moleculeSizePresets = [
     { id: 'auto', value: '' },
@@ -682,14 +730,30 @@
     return false
   }
 
-  function handleSketchConfirm(payload: { selectedIndices: number[]; exportedFile: File | null }): void {
+  async function handleSketchConfirm(payload: { selectedIndices: number[]; exportedFile: File | null }): Promise<void> {
     fragmentSelectedIndices.value = [...payload.selectedIndices]
-    if (payload.exportedFile) {
-      fragmentUpload.value = payload.exportedFile
-      fragmentSubsetCropped.value = true
-    } else if (originalFragmentUpload.value) {
-      fragmentUpload.value = originalFragmentUpload.value
-      fragmentSubsetCropped.value = false
+    const nextUpload = payload.exportedFile ?? originalFragmentUpload.value
+    if (!nextUpload) return
+    const seq = fragmentSequence.next()
+    fragmentUpload.value = nextUpload
+    fragmentSubsetCropped.value = Boolean(payload.exportedFile)
+    // 画板裁剪后会生成新的 SDF；必须重新解析，否则片段数/连通分量仍是裁剪前的值，
+    // linking 模式的「恰好两个片段」校验会失真。
+    try {
+      const text = await nextUpload.text()
+      if (!fragmentSequence.isCurrent(seq)) return
+      const parsed = parseFragmentMolecule(text, nextUpload.name)
+      if (!parsed) {
+        fragmentError.value = 'design.molecule.fragmentUnreadable'
+        return
+      }
+      fragmentMolecule.value = parsed
+      fragmentCount.value = parsed.atoms.length
+      // 导出的 SDF 会重新编号，原来选中的索引不再对应新分子；裁剪后全部保留。
+      fragmentSelectedIndices.value = parsed.atoms.map(atom => atom.index)
+      fragmentError.value = ''
+    } catch {
+      if (fragmentSequence.isCurrent(seq)) fragmentError.value = 'design.molecule.fragmentUnreadable'
     }
   }
 
@@ -897,7 +961,7 @@
           !resolving.value &&
           !pocketParsing.value &&
           !fragmentParsing.value &&
-          (!needsLigandFile.value || Boolean(fragmentUpload.value)) &&
+          (!needsLigandFile.value || Boolean(fragmentUpload.value && !fragmentIssue.value)) &&
           structureReady.value &&
           hasCenter.value &&
           parameterErrors.value.length === 0
@@ -955,7 +1019,10 @@
   }
 
   function validate(): string | null {
-    if (needsLigandFile.value && !fragmentUpload.value) return t(fragmentIssue.value || 'design.molecule.fragmentRequired')
+    if (needsLigandFile.value) {
+      if (!fragmentUpload.value) return t('design.molecule.fragmentRequired')
+      if (fragmentIssue.value) return t(fragmentIssue.value)
+    }
     if (!activeProjectId.value) {
       return t('design.molecule.needProject')
     }
@@ -1286,7 +1353,7 @@
       id: 'fragment-params',
       title: t('design.molecule.context.stepFragmentParams'),
       done: Boolean(resolvedTool.value && activeProjectId.value && structureReady.value && hasCenter.value) &&
-        (!needsLigandFile.value || Boolean(fragmentUpload.value)) && parameterErrors.value.length === 0
+        (!needsLigandFile.value || Boolean(fragmentUpload.value && !fragmentIssue.value)) && parameterErrors.value.length === 0
     }
   ])
 

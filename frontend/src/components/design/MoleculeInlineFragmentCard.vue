@@ -111,7 +111,7 @@ const props = withDefaults(
     atoms: InlineFragmentAtom[]
     bonds: InlineFragmentBond[]
     selectedIndices: number[]
-    mode: 'fragment' | 'dock'
+    mode: 'fragment' | 'linking' | 'dock'
     disabled?: boolean
   }>(),
   {
@@ -161,13 +161,15 @@ const atomCoords = computed(() => {
 const svgViewBox = computed(() => '0 0 100 100')
 
 const modeColor = computed(() => {
-  return props.mode === 'fragment' ? 'blue' : 'orange'
+  if (props.mode === 'fragment') return 'blue'
+  if (props.mode === 'linking') return 'purple'
+  return 'orange'
 })
 
 const modeLabel = computed(() => {
-  return props.mode === 'fragment'
-    ? safeT('modelParams.options.generationModeFragment', '保留片段')
-    : safeT('modelParams.options.generationModeDock', '待对接原子')
+  if (props.mode === 'fragment') return safeT('modelParams.options.generationModeFragment', '保留片段')
+  if (props.mode === 'linking') return safeT('modelParams.options.generationModeLinking', '片段连接')
+  return safeT('modelParams.options.generationModeDock', '待对接原子')
 })
 
 const atomCountLabel = computed(() => {
@@ -179,7 +181,7 @@ const atomCountLabel = computed(() => {
       ? t('design.molecule.dockWholeSummary', { total })
       : `全配体对接（${total} 个原子）`
   }
-  const key = props.mode === 'fragment' ? 'design.molecule.keptSummary' : 'design.molecule.dockSummary'
+  const key = props.mode === 'dock' ? 'design.molecule.dockSummary' : 'design.molecule.keptSummary'
   if (hasTe && te(key)) {
     return t(key, { selected, total })
   }
@@ -195,9 +197,9 @@ const selectedIndicesPreview = computed(() => {
 })
 
 const openButtonLabel = computed(() => {
-  return props.mode === 'fragment'
-    ? safeT('design.molecule.openSketchFragment', '在画板中选择保留片段')
-    : safeT('design.molecule.openSketchDock', '在画板中选择对接原子')
+  if (props.mode === 'fragment') return safeT('design.molecule.openSketchFragment', '在画板中选择保留片段')
+  if (props.mode === 'linking') return safeT('design.molecule.openSketchLinking', '在画板中选择两个片段')
+  return safeT('design.molecule.openSketchDock', '在画板中选择对接原子')
 })
 
 const handleCardClick = () => {

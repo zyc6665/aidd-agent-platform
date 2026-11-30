@@ -32,6 +32,23 @@ describe('useModelOptions', () => {
     expect(m.selectedSlug.value).toBe('b')
   })
 
+  it('prefers an initial slug from the route over the stored selection', async () => {
+    vi.mocked(getToolList).mockResolvedValue({ data: { items: [tool('a', 'molecule_generation'), tool('b', 'molecule_generation')] } } as never)
+    localStorage.setItem('design:model:molecule_generation', 'a')
+    const m = useModelOptions('molecule_generation', { defaultSlug: 'a', initialSlug: 'b' })
+    await m.load()
+    expect(m.selectedSlug.value).toBe('b')
+  })
+
+  it('does not overwrite the stored selection with a route-provided initial slug', async () => {
+    vi.mocked(getToolList).mockResolvedValue({ data: { items: [tool('a', 'molecule_generation'), tool('b', 'molecule_generation')] } } as never)
+    localStorage.setItem('design:model:molecule_generation', 'a')
+    const m = useModelOptions('molecule_generation', { defaultSlug: 'a', initialSlug: 'b' })
+    await m.load()
+    expect(m.selectedSlug.value).toBe('b')
+    expect(localStorage.getItem('design:model:molecule_generation')).toBe('a')
+  })
+
   it('falls back to the default slug when no tools are registered', async () => {
     vi.mocked(getToolList).mockResolvedValue({ data: { items: [] } } as never)
     const m = useModelOptions('molecule_generation', { defaultSlug: 'pocket2mol-pocket-ligand-generation' })

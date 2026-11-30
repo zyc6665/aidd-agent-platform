@@ -71,4 +71,17 @@ describe('ToolDetailHeaderActions', () => {
     expect(wrapper.emitted('view-documentation')).toEqual([[]])
     expect(wrapper.emitted('toggle-favorite')).toEqual([[]])
   })
+
+  it('shows the design workspace action only when enabled', async () => {
+    const wrapper = mount(ToolDetailHeaderActions, {
+      props: { tool: makeTool(), favoriteLoading: false, canOpenWorkbench: true },
+      global: { plugins: [i18n], stubs },
+    })
+
+    const buttons = wrapper.findAll('button')
+    expect(buttons).toHaveLength(3)
+    expect(buttons[0]!.text()).toContain('专业工作台')
+    await buttons[0]!.trigger('click')
+    expect(wrapper.emitted('open-workbench')).toEqual([[]])
+  })
 })

@@ -108,6 +108,13 @@ const molBlock = [
   '  1  2  1  0  0  0  0', 'M  END'
 ].join('\r\n')
 
+const twoFragmentBlock = [
+  'Two fragments', '  Test', '', '  2  0  0  0  0  0            999 V2000',
+  '    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+  '    5.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+  'M  END'
+].join('\r\n')
+
 function structureFile(name: string, text: string): File {
   const file = new File([text], name)
   // jsdom's File does not expose Blob.text() on all supported versions.
@@ -167,7 +174,7 @@ beforeEach(async () => {
   mocks.listTools.mockResolvedValue({ data: { items: [
     model(POCKET2MOL, { num_samples: { type: 'integer', default: 20 } }),
     model(LDDM, {
-      generation_mode: { type: 'string', enum: ['denovo', 'fragment', 'dock'], default: 'denovo' },
+      generation_mode: { type: 'string', enum: ['denovo', 'fragment', 'linking', 'dock'], default: 'denovo' },
       n_samples: { type: 'integer', default: 10 },
       n_steps: { type: 'integer', default: 100 },
       molecule_size: { type: 'string', default: '' },
@@ -592,6 +599,54 @@ describe('MoleculeGeneration', () => {
     await flushPromises()
 
     expect(hidden('params-restored-hint')).toBe(true)
+  })
+
+  it('submits linking mode only when the SDF record has exactly two disconnected fragments', async () => {
+    await selectModel(LDDM)
+    await get('molecule-mode-linking').trigger('click')
+    expect(hidden('molecule-fragment-section')).toBe(false)
+
+    await chooseFragment(structureFile('one.sdf', `${molBlock}\r\n$$$$\r\n`))
+    expect(get('molecule-fragment-required').text()).toBe('design.molecule.linkerNeedsTwoFragments')
+    expect(blocked()).toBe(true)
+    await submit().trigger('click')
+    expect(mocks.submit).not.toHaveBeenCalled()
+
+    const ligand = structureFile('two.sdf', `${twoFragmentBlock}\r\n$$$$\r\n`)
+    await chooseFragment(ligand)
+    expect(get('molecule-linker-component-count').text()).toContain('design.molecule.linkerComponentCount')
+    expect(hidden('open-fragment-sketch')).toBe(false)
+    await get('open-fragment-sketch').trigger('click')
+    expect(wrapper.findComponent({ name: 'FragmentSketchModal' }).props('mode')).toBe('linking')
+    expect(blocked()).toBe(false)
+    await submit().trigger('click')
+    await flushPromises()
+    expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({
+      toolId: LDDM,
+      params: expect.objectContaining({ generation_mode: 'linking' }),
+      standardInputUploads: { protein_pdb: 'protein', fragment_sdf: 'ligand' }
+    }))
+  })
+
+  it('preselects the model named by the tool query parameter', async () => {
+    wrapper.unmount()
+    mocks.query = { tool: LDDM }
+    wrapper = mountPage()
+    await flushPromises()
+    expect((get('model').element as HTMLSelectElement).value).toBe(LDDM)
+    expect(hidden('molecule-generation-modes')).toBe(false)
+  })
+
+  it('does not consume a pocket handoff when only the tool query is present', async () => {
+    wrapper.unmount()
+    mocks.query = { tool: LDDM }
+    wrapper = mountPage()
+    await flushPromises()
+    const picker = wrapper.getComponent(PocketPicker)
+    expect(picker.props('initialTargetId')).toBe('')
+    expect(picker.props('initialProteinId')).toBe('')
+    expect(picker.props('initialStructureId')).toBe('')
+    expect(picker.props('initialPocketId')).toBe('')
   })
 
   it('forwards pocket hierarchy query parameters to PocketPicker on handoff', async () => {

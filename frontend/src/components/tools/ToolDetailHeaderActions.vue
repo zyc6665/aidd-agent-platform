@@ -1,5 +1,8 @@
 <template>
   <a-space class="tool-detail-actions" wrap>
+    <a-button v-if="canOpenWorkbench" type="primary" @click="emit('open-workbench')">
+      {{ t('tools.openWorkbench') }}
+    </a-button>
     <a-button @click="emit('view-documentation')">
       <InfoCircleOutlined />
       {{ t('tools.viewIntroduction') }}
@@ -31,11 +34,13 @@
   defineProps<{
     tool: Tool
     favoriteLoading: boolean
+    canOpenWorkbench?: boolean
   }>()
 
   const emit = defineEmits<{
     'view-documentation': []
     'toggle-favorite': []
+    'open-workbench': []
   }>()
 
   const { t } = useI18n()
