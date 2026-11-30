@@ -42,6 +42,19 @@ GMX = os.environ.get("GMX_BIN", "gmx")
 # output_interval=10 on a 100M-step run), not the supported long-run default.
 MAX_EXPECTED_FRAMES = 250_000
 
+# mdp integer fields (nstxout-compressed, nstenergy) are parsed as 32-bit ints by
+# grompp; larger values wrap instead of being rejected, so the frame estimate
+# below would no longer describe the trajectory GROMACS actually writes.
+INT32_MAX = 2**31 - 1
+
+# DCD frame layout written by MDTraj: one float32 xyz triple per atom plus the
+# 4-byte record markers and the optional 6-double unit cell.  The constants are
+# deliberately generous so the disk check fails on a genuinely impossible run
+# rather than after hours of MD.
+DCD_HEADER_BYTES = 1024
+DCD_BYTES_PER_ATOM = 12
+DCD_FRAME_OVERHEAD_BYTES = 80
+
 _LIGAND_EXTS = (".sdf", ".mol", ".mol2", ".pdb")
 _PROTEIN_EXTS = (".pdb", ".cif")
 _CUSTOM_EXTS = (".zip", ".itp", ".gro", ".prm", ".rtp")
@@ -228,6 +241,11 @@ def sanitize_pdb(source: Path, target: Path) -> None:
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def energy_interval(output_interval: int) -> int:
+    """grompp rounds ``nstenergy`` up to a multiple of ``nstcalcenergy`` (100)."""
+    return max(100, ((int(output_interval) + 99) // 100) * 100)
+
+
 def mdp_text(kind: str, nsteps: int, dt: float, temperature: float, output_interval: int = 500) -> str:
     output_interval = max(1, int(output_interval))
     # grompp rounds nstenergy up to a multiple of nstcalcenergy (default 100),
@@ -235,13 +253,13 @@ def mdp_text(kind: str, nsteps: int, dt: float, temperature: float, output_inter
     # sampling interval than the XTC interval.  Write the rounded value
     # explicitly and keep nstcalcenergy at its default: the analysis CSV then
     # aligns energy and trajectory rows by nearest time instead of exact match.
-    energy_interval = max(100, ((output_interval + 99) // 100) * 100)
+    energy_interval_value = energy_interval(output_interval)
     common = f"""integrator  = md
 dt          = {dt}
 nsteps      = {nsteps}
 nstxout-compressed = {output_interval}
 nstcalcenergy = 100
-nstenergy   = {energy_interval}
+nstenergy   = {energy_interval_value}
 cutoff-scheme = Verlet
 coulombtype = PME
 rcoulomb    = 1.0
@@ -985,6 +1003,11 @@ def run_pipeline(
     _topology = _mdtraj.load_frame(
         str(xtc_path), index=0, top=str(gro_path)
     ).topology
+    check_disk_budget(
+        work,
+        estimate_dcd_bytes(_topology.natoms, nsteps // output_interval + 1),
+        "trajectory conversion",
+    )
     with DCDTrajectoryFile(str(work / "trajectory.dcd"), "w") as _dcd:
         for _chunk in _mdtraj.iterload(str(xtc_path), top=str(gro_path), chunk=100):
             # Trajectory coordinates are in nm, while the low-level DCD writer
@@ -1028,16 +1051,94 @@ def run_pipeline(
 
 
 def check_trajectory_frames(nsteps: int, output_interval: int) -> None:
-    """Reject output settings that would write an unbounded number of frames."""
+    """Reject output settings that would write an unbounded number of frames.
+
+    ``nsteps`` is validated here rather than only by the JSON schema: a negative
+    value is GROMACS' "run until stopped" setting, and ``-1 // interval + 1`` is
+    ``0``, so it would silently slip past the frame cap.  ``output_interval`` and
+    the rounded-up ``nstenergy`` must also fit GROMACS' 32-bit mdp integers,
+    otherwise grompp wraps them and the frame estimate stops matching reality.
+    """
+    if nsteps < 0:
+        raise SystemExit(f"nsteps must be >= 0, got {nsteps}")
+    if not 1 <= output_interval <= INT32_MAX:
+        raise SystemExit(
+            f"output_interval must be within 1..{INT32_MAX}, got {output_interval}"
+        )
+    rounded_energy_interval = energy_interval(output_interval)
+    if rounded_energy_interval > INT32_MAX:
+        raise SystemExit(
+            f"output_interval={output_interval} rounds nstenergy up to "
+            f"{rounded_energy_interval}, beyond the GROMACS 32-bit limit {INT32_MAX}"
+        )
     expected_frames = nsteps // output_interval + 1
     if expected_frames <= MAX_EXPECTED_FRAMES:
         return
-    minimum_interval = max(1, math.ceil(nsteps / (MAX_EXPECTED_FRAMES - 1)))
+    # floor(nsteps / limit) + 1 is the smallest interval that keeps
+    # floor(nsteps / interval) + 1 <= limit; ceil(nsteps / (limit - 1)) can
+    # overstate it (499999 steps need 2, not 3).
+    minimum_interval = nsteps // MAX_EXPECTED_FRAMES + 1
+    hint = (
+        f"increase output_interval to at least {minimum_interval}"
+        if minimum_interval <= INT32_MAX
+        else f"nsteps={nsteps} is too large for any valid output_interval"
+    )
     raise SystemExit(
         f"output_interval={output_interval} would write {expected_frames} trajectory "
-        f"frames (limit {MAX_EXPECTED_FRAMES}); increase output_interval to at least "
-        f"{minimum_interval}"
+        f"frames (limit {MAX_EXPECTED_FRAMES}); {hint}"
     )
+
+
+def estimate_dcd_bytes(atom_count: int, frames: int) -> int:
+    """Upper-bound the DCD size for the disk budget check."""
+    if atom_count <= 0 or frames <= 0:
+        return DCD_HEADER_BYTES
+    return DCD_HEADER_BYTES + frames * (DCD_BYTES_PER_ATOM * atom_count + DCD_FRAME_OVERHEAD_BYTES)
+
+
+def check_disk_budget(directory: Path, required_bytes: int, label: str) -> None:
+    """Fail before writing a trajectory that cannot fit on the volume.
+
+    A 200 ns complex can produce a ~100 GiB DCD; discovering that at 99% of the
+    conversion fills the node disk and can evict unrelated workloads, so this
+    checks the tool's own volume while the run is still cheap to fail.
+    """
+    try:
+        free_bytes = shutil.disk_usage(directory).free
+    except OSError as exc:
+        print(f"[gromacs] disk budget check skipped for {label}: {exc}", flush=True)
+        return
+    if required_bytes <= free_bytes:
+        return
+    raise SystemExit(
+        f"insufficient disk for {label}: need about {required_bytes} bytes, "
+        f"only {free_bytes} bytes free in {directory}"
+    )
+
+
+def publish_file(source: Path, target: Path) -> None:
+    """Move within one filesystem, otherwise copy after checking target space.
+
+    The work directory normally sits under the output directory, so ``os.replace``
+    avoids a second full copy of a long-run DCD; when they really are separate
+    mounts the copy is preceded by a free-space check.
+    """
+    try:
+        os.replace(source, target)
+        return
+    except OSError:
+        pass
+    check_disk_budget(target.parent, source.stat().st_size, f"copy of {source.name}")
+    shutil.copyfile(source, target)
+
+
+def _int_param(params: dict[str, Any], key: str, default: int) -> int:
+    """Only a missing/empty value falls back to the default, so an explicit 0
+    (``nsteps=0`` is a valid GROMACS run) is not silently replaced."""
+    raw = params.get(key)
+    if raw is None or raw == "":
+        return default
+    return int(raw)
 
 
 def main() -> int:
@@ -1063,10 +1164,10 @@ def main() -> int:
     force_field = str(run_params.get("force_field") or "amber99sb-ildn")
     water_model = str(run_params.get("water_model") or "tip3p")
     box_distance = float(run_params.get("box_distance") or 1.0)
-    nsteps = int(run_params.get("nsteps") or 2500)
+    nsteps = _int_param(run_params, "nsteps", 2500)
     dt = float(run_params.get("dt") or 0.002)
     temperature = float(run_params.get("temperature") or 300.0)
-    output_interval = max(1, int(run_params.get("output_interval") or 500))
+    output_interval = _int_param(run_params, "output_interval", 500)
     check_trajectory_frames(nsteps, output_interval)
     # GROMACS writes frame 0 and then one frame per output_interval steps.
     expected_frames = nsteps // output_interval + 1
@@ -1121,7 +1222,9 @@ def main() -> int:
 
     out = output_dir / "artifacts"
     shutil.copyfile(work / "topology.pdb", out / "topology.pdb")
-    shutil.copyfile(work / "trajectory.dcd", out / "trajectory.dcd")
+    # Long runs produce a DCD of tens of GiB; avoid a second full copy when the
+    # work and output directories share a filesystem.
+    publish_file(work / "trajectory.dcd", out / "trajectory.dcd")
     xtc_path = Path(info.get("trajectory_xtc") or (work / "md.xtc"))
     traj_rel_name = xtc_path.name if xtc_path.parent == work else "md.xtc"
     write_analysis_csv(work, out / "analysis.csv", trajectory_name=traj_rel_name)

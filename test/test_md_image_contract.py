@@ -786,3 +786,58 @@ def test_trajectory_frame_guard_allows_supported_long_runs() -> None:
 def test_trajectory_frame_guard_rejects_unbounded_output() -> None:
     with pytest.raises(SystemExit, match="at least 401"):
         gromacs.check_trajectory_frames(100_000_000, 10)
+
+
+def test_trajectory_frame_guard_rejects_negative_nsteps() -> None:
+    # GROMACS treats nsteps=-1 as "run until stopped"; -1 // interval + 1 == 0
+    # would otherwise slip past the frame cap.
+    with pytest.raises(SystemExit, match="nsteps must be >= 0"):
+        gromacs.check_trajectory_frames(-1, 500)
+
+
+def test_trajectory_frame_guard_boundary_and_minimum_interval() -> None:
+    # Frame 0 + 249999 intervals is exactly the cap.
+    assert gromacs.check_trajectory_frames(249_999, 1) is None
+    # One more frame is over the cap and the smallest valid interval is 2.
+    with pytest.raises(SystemExit, match="at least 2"):
+        gromacs.check_trajectory_frames(250_000, 1)
+    # ceil(nsteps / (limit - 1)) would overstate this as 3.
+    with pytest.raises(SystemExit, match="at least 2"):
+        gromacs.check_trajectory_frames(499_999, 1)
+
+
+def test_trajectory_frame_guard_rejects_interval_overflow() -> None:
+    with pytest.raises(SystemExit, match="within 1"):
+        gromacs.check_trajectory_frames(2_500, 0)
+    with pytest.raises(SystemExit, match="within 1"):
+        gromacs.check_trajectory_frames(2_500, gromacs.INT32_MAX + 1)
+    # nstenergy is rounded up to a multiple of 100 and must still fit int32.
+    with pytest.raises(SystemExit, match="rounds nstenergy"):
+        gromacs.check_trajectory_frames(2_500, gromacs.INT32_MAX - 6)
+
+
+def test_int_param_keeps_explicit_zero() -> None:
+    assert gromacs._int_param({}, "nsteps", 2500) == 2500
+    assert gromacs._int_param({"nsteps": None}, "nsteps", 2500) == 2500
+    assert gromacs._int_param({"nsteps": ""}, "nsteps", 2500) == 2500
+    assert gromacs._int_param({"nsteps": 0}, "nsteps", 2500) == 0
+    assert gromacs._int_param({"nsteps": -1}, "nsteps", 2500) == -1
+
+
+def test_estimate_dcd_bytes_grows_with_frames_and_atoms() -> None:
+    baseline = gromacs.estimate_dcd_bytes(50_000, 200_001)
+    assert baseline > 50_000 * 12 * 200_001
+    assert gromacs.estimate_dcd_bytes(100_000, 200_001) > baseline
+    assert gromacs.estimate_dcd_bytes(50_000, 100_000) < baseline
+    assert gromacs.estimate_dcd_bytes(0, 10) == gromacs.DCD_HEADER_BYTES
+
+
+def test_check_disk_budget_fails_only_when_space_is_insufficient(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        gromacs.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=10, used=1, free=9),
+    )
+    gromacs.check_disk_budget(tmp_path, 9, "trajectory conversion")
+    with pytest.raises(SystemExit, match="insufficient disk"):
+        gromacs.check_disk_budget(tmp_path, 10, "trajectory conversion")
