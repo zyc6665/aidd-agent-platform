@@ -86,6 +86,8 @@
 - `GET /api/v1/tasks/{taskId}` 轮询，或
 - `GET /api/v1/tasks/{taskId}/events`（SSE）订阅状态与进度
 
+> `gromacs-md` 自 1.1.0+（迁移 `20261130_02`）起 `nsteps.maximum=100000000`（模拟时长为 `nsteps × dt`，2 fs 下即 200 ns），并新增 `output_interval`（默认 500 步，长时程模拟可调大以控制轨迹体积）。
+
 ---
 
 ## 2. 认证与权限

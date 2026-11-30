@@ -380,6 +380,19 @@ def _load_head_models() -> dict[str, dict]:
     gromacs_md["version"] = gromacs_v11_mod.NEW_VERSION
     gromacs_md["changelog"] = gromacs_v11_mod.NEW_CHANGELOG
 
+    # 20261130_02：MD 步数上限提到 200 ns（100000000 步）并新增轨迹输出间隔。
+    # 必须在 20261127_01 的 NEW_SCHEMA 折叠之后执行，否则启动期同步会把上限写回 500000。
+    long_run_mod = _load_migration_module("20261130_02_gromacs_md_long_run_limits.py")
+    gromacs_md_cfg = models["gromacs-md"]["config"]
+    long_run_mod.patch_gromacs_long_run_schema(
+        gromacs_md_cfg.get("parameters_schema"), forward=True
+    )
+    gromacs_manifest = gromacs_md_cfg.get("tool_package_manifest")
+    if isinstance(gromacs_manifest, dict):
+        long_run_mod.patch_gromacs_long_run_schema(
+            gromacs_manifest.get("parameters_schema"), forward=True
+        )
+
     # Vina 1.1.0：真实筛选漏斗参数 + CSV/SDF 双配体输入 + 工具版本原地升级。
     # 必须在上面单工具工厂循环之后折叠，否则 models 里还没有 Vina。
     vina_v11_mod = _load_migration_module("20261106_01_vina_funnel_tool.py")
