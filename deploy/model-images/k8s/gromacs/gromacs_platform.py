@@ -37,6 +37,11 @@ from typing import Any, Iterator, Sequence
 
 GMX = os.environ.get("GMX_BIN", "gmx")
 
+# A 200 ns run at the default 500-step output interval writes ~200k frames.
+# The cap only blocks combinations that would explode storage (for example
+# output_interval=10 on a 100M-step run), not the supported long-run default.
+MAX_EXPECTED_FRAMES = 250_000
+
 _LIGAND_EXTS = (".sdf", ".mol", ".mol2", ".pdb")
 _PROTEIN_EXTS = (".pdb", ".cif")
 _CUSTOM_EXTS = (".zip", ".itp", ".gro", ".prm", ".rtp")
@@ -1022,6 +1027,19 @@ def run_pipeline(
     }
 
 
+def check_trajectory_frames(nsteps: int, output_interval: int) -> None:
+    """Reject output settings that would write an unbounded number of frames."""
+    expected_frames = nsteps // output_interval + 1
+    if expected_frames <= MAX_EXPECTED_FRAMES:
+        return
+    minimum_interval = max(1, math.ceil(nsteps / (MAX_EXPECTED_FRAMES - 1)))
+    raise SystemExit(
+        f"output_interval={output_interval} would write {expected_frames} trajectory "
+        f"frames (limit {MAX_EXPECTED_FRAMES}); increase output_interval to at least "
+        f"{minimum_interval}"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id", default="unknown")
@@ -1049,6 +1067,7 @@ def main() -> int:
     dt = float(run_params.get("dt") or 0.002)
     temperature = float(run_params.get("temperature") or 300.0)
     output_interval = max(1, int(run_params.get("output_interval") or 500))
+    check_trajectory_frames(nsteps, output_interval)
     # GROMACS writes frame 0 and then one frame per output_interval steps.
     expected_frames = nsteps // output_interval + 1
     effective_device = resolve_device(run_params.get("device"), args.device)

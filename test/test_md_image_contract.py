@@ -775,3 +775,14 @@ def test_main_keeps_stale_movie_warning_when_export_also_warns(tmp_path: Path, m
     assert "trajectory_movie_pdb" not in json.loads(
         (output_dir / "result.json").read_text(encoding="utf-8")
     )["artifacts"]["trajectory"]["files"]
+
+
+def test_trajectory_frame_guard_allows_supported_long_runs() -> None:
+    # 200 ns at 2 fs with the default 500-step interval stays inside the cap.
+    assert gromacs.check_trajectory_frames(100_000_000, 500) is None
+    assert gromacs.check_trajectory_frames(2_500, 1) is None
+
+
+def test_trajectory_frame_guard_rejects_unbounded_output() -> None:
+    with pytest.raises(SystemExit, match="at least 401"):
+        gromacs.check_trajectory_frames(100_000_000, 10)
