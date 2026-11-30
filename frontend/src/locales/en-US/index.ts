@@ -2206,7 +2206,8 @@ export default {
       builtInPresets: {
         quick: 'Quick exploration',
         standard: 'Standard generation',
-        fine: 'Fine sampling'
+        fine: 'Fine sampling',
+        druglike: 'Drug-like molecules'
       }
     },
     progressCard: {
@@ -3983,6 +3984,8 @@ export default {
       prediction_mode: 'Prediction mode',
       deduplicate: 'Deduplicate',
       batch_size: 'Batch size',
+      beam_size: 'Search width',
+      max_steps: 'Max growth steps',
       nsteps: 'Simulation steps',
       dt: 'Time step (ps)',
       temperature: 'Temperature (K)',
@@ -4014,6 +4017,8 @@ export default {
       prediction_mode: 'Choose joint, activity, or toxicity prediction.',
       deduplicate: 'Remove duplicate sequences automatically.',
       batch_size: 'Number of sequences per inference batch.',
+      beam_size: 'Candidate branches kept per step; with a fixed sample count, a smaller beam lets molecules grow larger.',
+      max_steps: 'Maximum growth steps per molecule, one heavy atom per step; this is the hard size limit.',
       nsteps: 'Simulation length = steps × time step.',
       dt: 'Duration of one simulation step, usually 0.002 ps.',
       temperature: 'Simulation temperature.',

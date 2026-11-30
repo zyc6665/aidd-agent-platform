@@ -2193,7 +2193,8 @@ export default {
       builtInPresets: {
         quick: '快速探索',
         standard: '标准生成',
-        fine: '精细采样'
+        fine: '精细采样',
+        druglike: '类药分子'
       }
     },
     progressCard: {
@@ -3958,6 +3959,8 @@ export default {
       prediction_mode: '预测模式',
       deduplicate: '结果去重',
       batch_size: '批大小',
+      beam_size: '搜索宽度',
+      max_steps: '最大生长步数',
       nsteps: '模拟步数',
       dt: '时间步长（ps）',
       temperature: '温度（K）',
@@ -3989,6 +3992,8 @@ export default {
       prediction_mode: '选择联合预测、活性预测或毒性预测。',
       deduplicate: '开启后自动去除重复序列。',
       batch_size: '单批推理的序列数量。',
+      beam_size: '每步保留的候选分支数；固定生成数量时，调小 beam 会让分子长得更大。',
+      max_steps: '每个分子最多生长多少步，每步只加一个重原子；这是分子大小的硬上限。',
       nsteps: '模拟总步数，计算时长 = 步数 × 时间步长。',
       dt: '单步模拟时长，常见为 0.002 ps。',
       temperature: '模拟体系温度。',

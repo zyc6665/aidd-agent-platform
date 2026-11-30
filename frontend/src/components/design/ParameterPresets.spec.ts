@@ -54,6 +54,17 @@ const schema: ToolSchema = {
   },
 }
 
+const pocket2molSchema: ToolSchema = {
+  type: 'object',
+  properties: {
+    num_samples: { type: 'integer', default: 100, minimum: 1, maximum: 1000 },
+    batch_size: { type: 'integer', default: 2, minimum: 1, maximum: 8 },
+    beam_size: { type: 'integer', default: 300, minimum: 10, maximum: 500 },
+    max_steps: { type: 'integer', default: 50, minimum: 1, maximum: 100 },
+    seed: { type: 'integer', default: 2020 },
+  },
+}
+
 const lddmSchema: ToolSchema = {
   type: 'object',
   properties: {
@@ -89,6 +100,22 @@ describe('ParameterPresets', () => {
 
     const [payload] = wrapper.emitted('load')?.[0] as [Record<string, number>]
     expect(payload).toEqual({ num_samples: 20 })
+  })
+
+  it('类药分子预设按 schema 写入采样参数', async () => {
+    const wrapper = mount(ParameterPresets, {
+      props: { schema: pocket2molSchema, values: {} },
+      global: { stubs },
+    })
+    await wrapper.get('select').setValue('druglike')
+
+    const [payload] = wrapper.emitted('load')?.[0] as [Record<string, number>]
+    expect(payload).toEqual({ num_samples: 20, batch_size: 1, beam_size: 20, max_steps: 50 })
+  })
+
+  it('schema 没有 beam_size 时不展示类药分子预设', () => {
+    const wrapper = mountPresets()
+    expect(wrapper.text()).not.toContain('design.presets.builtInPresets.druglike')
   })
 
   it('保存当前参数到 localStorage 并渲染为可删除标签', async () => {

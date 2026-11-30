@@ -62,6 +62,9 @@ interface BuiltInPreset {
   id: string
   nameKey: string
   params: ParameterValues
+  /** 仅当当前 schema 声明了 requiresKey 时才展示/生效。 */
+  requiresKey?: string
+  extraParams?: ParameterValues
 }
 
 interface StoredPreset {
@@ -96,6 +99,13 @@ const BUILT_IN_PRESETS: BuiltInPreset[] = [
   { id: 'quick', nameKey: 'design.presets.builtInPresets.quick', params: { num_samples: 20 } },
   { id: 'standard', nameKey: 'design.presets.builtInPresets.standard', params: { num_samples: 100 } },
   { id: 'fine', nameKey: 'design.presets.builtInPresets.fine', params: { num_samples: 300 } },
+  {
+    id: 'druglike',
+    nameKey: 'design.presets.builtInPresets.druglike',
+    params: { num_samples: 20 },
+    extraParams: { batch_size: 1, beam_size: 20, max_steps: 50 },
+    requiresKey: 'beam_size',
+  },
 ]
 
 /**
@@ -118,6 +128,19 @@ function resolveBuiltInPresetParams(preset: BuiltInPreset, schema: ToolSchema | 
     if (min !== undefined && clamped < min) clamped = min
     if (max !== undefined && clamped > max) clamped = max
     result[key] = clamped
+  }
+
+  for (const [key, value] of Object.entries(preset.extraParams ?? {})) {
+    if (!(key in schemaProps)) continue
+    const prop = schemaProps[key]
+    let next = value
+    if (typeof next === 'number') {
+      const min = typeof prop?.minimum === 'number' ? prop.minimum : undefined
+      const max = typeof prop?.maximum === 'number' ? prop.maximum : undefined
+      if (min !== undefined && next < min) next = min
+      if (max !== undefined && next > max) next = max
+    }
+    result[key] = next
   }
 
   return result
@@ -184,10 +207,11 @@ function persistCustomPresets(): boolean {
 }
 
 const presetOptions = computed(() => [
-  ...BUILT_IN_PRESETS.map(preset => ({
-    label: `${t(preset.nameKey)} · ${t('design.presets.builtIn')}`,
-    value: preset.id,
-  })),
+  ...BUILT_IN_PRESETS.filter(preset => !preset.requiresKey || preset.requiresKey in (props.schema?.properties ?? {}))
+    .map(preset => ({
+      label: `${t(preset.nameKey)} · ${t('design.presets.builtIn')}`,
+      value: preset.id,
+    })),
   ...customPresets.value.map(preset => ({
     label: `${preset.name} · ${t('design.presets.custom')}`,
     value: preset.id,
