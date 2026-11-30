@@ -25,12 +25,14 @@ def _load_migration_module(filename: str):
 
 
 def test_seeded_config_pins_rebuilt_adaptor_digest() -> None:
-    module = _load_migration_module("20261125_01_pocket2mol_adaptor_digest.py")
+    module = _load_migration_module("20261201_01_pocket2mol_taskset_digest.py")
     specs = {spec.slug: spec for spec in build_platform_tool_specs()}
 
     spec = specs[module.SLUG]
     config = spec.config
     assert config["image"].endswith(f"@{module.NEW_DIGEST}")
+    assert spec.version == module.NEW_VERSION
+    assert spec.changelog == module.NEW_CHANGELOG
     manifest = config["tool_package_manifest"]
     for slot in ("primary", "fallback"):
         entry = manifest["runtime"]["artifacts"][slot]
@@ -42,8 +44,8 @@ def test_seeded_config_pins_rebuilt_adaptor_digest() -> None:
 
 
 def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
-    prev_mod = _load_migration_module("20261112_01_pocket2mol_batch_and_tool_timeouts.py")
-    curr_mod = _load_migration_module("20261125_01_pocket2mol_adaptor_digest.py")
+    prev_mod = _load_migration_module("20261130_01_pocket2mol_sampling_params.py")
+    curr_mod = _load_migration_module("20261201_01_pocket2mol_taskset_digest.py")
 
     db_path = tmp_path / "p2m_mig.db"
     engine = sa.create_engine(f"sqlite:///{db_path}")
@@ -105,15 +107,21 @@ def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
         curr_mod.op = Operations(ctx)
         try:
             curr_mod.upgrade()
-            row_up = conn.execute(sa.text("SELECT config, changelog FROM tool_versions WHERE id='v1'")).one()
-            assert curr_mod.NEW_DIGEST in row_up[0]
-            assert curr_mod.OLD_DIGEST not in row_up[0]
+            row_up = conn.execute(
+                sa.text("SELECT version, changelog, config FROM tool_versions WHERE id='v1'")
+            ).one()
+            assert curr_mod.NEW_DIGEST in row_up[2]
+            assert curr_mod.OLD_DIGEST not in row_up[2]
+            assert row_up[0] == curr_mod.NEW_VERSION
             assert row_up[1] == curr_mod.NEW_CHANGELOG
 
             curr_mod.downgrade()
-            row_down = conn.execute(sa.text("SELECT config, changelog FROM tool_versions WHERE id='v1'")).one()
-            assert curr_mod.OLD_DIGEST in row_down[0]
-            assert curr_mod.NEW_DIGEST not in row_down[0]
+            row_down = conn.execute(
+                sa.text("SELECT version, changelog, config FROM tool_versions WHERE id='v1'")
+            ).one()
+            assert curr_mod.OLD_DIGEST in row_down[2]
+            assert curr_mod.NEW_DIGEST not in row_down[2]
+            assert row_down[0] == curr_mod.PREV_VERSION
             assert row_down[1] == curr_mod.OLD_CHANGELOG
         finally:
             curr_mod.op = orig_op

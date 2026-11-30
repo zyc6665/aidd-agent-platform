@@ -341,6 +341,15 @@ def _load_head_models() -> dict[str, dict]:
     pocket2mol["version"] = pocket2mol_sampling_mod.NEW_VERSION
     pocket2mol["changelog"] = pocket2mol_sampling_mod.NEW_CHANGELOG
 
+    # 适配层增量镜像 adaptor-bb5b1e5c：每批独立 taskset 绑核 + beam 概率兜底 + seed 钳位。
+    pocket2mol_taskset_mod = _load_migration_module("20261201_01_pocket2mol_taskset_digest.py")
+    pocket2mol["config"] = _apply_manifest_overrides(
+        pocket2mol["config"],
+        image_digest=pocket2mol_taskset_mod.NEW_DIGEST,
+    )
+    pocket2mol["version"] = pocket2mol_taskset_mod.NEW_VERSION
+    pocket2mol["changelog"] = pocket2mol_taskset_mod.NEW_CHANGELOG
+
     # 单工具 / 多工具迁移：直接调用各自的 model 工厂，不复制任何 manifest。
     for filename, factory_name in (
         ("20261031_12_vina_tool.py", "_model"),

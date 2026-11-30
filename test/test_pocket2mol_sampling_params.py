@@ -53,9 +53,6 @@ def test_seeded_pocket2mol_schema_exposes_sampling_params() -> None:
         assert props["max_steps"]["default"] == 50
         assert props["seed"]["default"] == 2020
 
-    assert specs[module.SLUG].version == module.NEW_VERSION
-    assert specs[module.SLUG].changelog == module.NEW_CHANGELOG
-
 
 def test_pocket2mol_sampling_params_migration_round_trip(tmp_path) -> None:
     prev_mod = _load_migration_module("20261125_02_pocket2mol_drop_pocket_radius.py")
