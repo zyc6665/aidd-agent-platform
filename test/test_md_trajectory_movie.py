@@ -590,6 +590,47 @@ def _fake_loader(trajectory):
     return loader, calls
 
 
+def test_load_movie_trajectory_appends_true_tail_with_mdtraj_index(monkeypatch, tmp_path: Path):
+    """MDTraj 1.10.3 is ``load_frame(filename, index, top=...)``.
+
+    The old call passed the topology path as the second positional argument and
+    the frame number as ``top``, so loading the final frame always raised and was
+    downgraded to a warning; the movie silently ended at the strided frame.
+    """
+    topology_file = tmp_path / "topology.pdb"
+    topology_file.write_text("END\n", encoding="utf-8")
+    trajectory_file = tmp_path / "md.xtc"
+    trajectory_file.write_bytes(b"xtc")
+
+    strided = FakeTrajectory(_xyz(10, 6), times=list(range(10)))
+    monkeypatch.setattr(movie, "_default_trajectory_loader", lambda *args, **kwargs: strided)
+
+    calls: list[tuple[str, int, str | None]] = []
+    tail = FakeTrajectory(_xyz(1, 6), times=[99.0])
+
+    def load_frame(filename, index, top=None):
+        calls.append((str(filename), index, top))
+        return tail
+
+    fake_mdtraj = types.SimpleNamespace(load_frame=load_frame, join=lambda items: items[0])
+    monkeypatch.setitem(sys.modules, "mdtraj", fake_mdtraj)
+
+    warnings: list[str] = []
+    _, stride, index_map = movie._load_movie_trajectory(
+        topology_file,
+        trajectory_file,
+        None,
+        source_total_frames=100,
+        max_load_frames=10,
+        warnings=warnings,
+    )
+
+    assert stride == 10
+    assert calls == [(str(trajectory_file), 99, str(topology_file))]
+    assert index_map is not None and index_map[-1] == 99
+    assert not any("could not load the final source frame" in warning for warning in warnings)
+
+
 def test_export_desolvated_movie_end_to_end(tmp_path: Path):
     topology = _complex_topology(tmp_path / "topology.pdb")
     trajectory_file = tmp_path / "md.xtc"

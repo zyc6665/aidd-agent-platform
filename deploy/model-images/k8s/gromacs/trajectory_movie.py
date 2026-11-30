@@ -108,6 +108,13 @@ MIN_MOVIE_MAX_BYTES = 1024
 _ATOM_LINE_BYTES = 82
 _MODEL_OVERHEAD_BYTES = 32       # per-frame MODEL / TER / ENDMDL lines
 _GLOBAL_OVERHEAD_BYTES = 512     # global REMARK + unique CONECT + END lines
+# A movie keeps only a few dozen frames, but uniform sampling still has to read
+# across the whole trajectory. Long runs (200 ns at 1 ps/frame) hold hundreds of
+# thousands of frames, so cap what the loader keeps in RAM: float32 xyz costs
+# 12 bytes per atom per frame. The read itself is strided; only the endpoint is
+# loaded a second time so the movie still covers the final frame.
+_MAX_MOVIE_LOAD_BYTES = 512 * 1024 * 1024
+_TRAJECTORY_BYTES_PER_ATOM = 12
 
 
 @dataclass(frozen=True)
@@ -187,9 +194,68 @@ def _apply_byte_budget(
     return reduced
 
 
-def _default_trajectory_loader(topology_pdb: Path, trajectory_path: Path, topology_gro: Path | None = None) -> Any:
+def _default_trajectory_loader(
+    topology_pdb: Path, trajectory_path: Path, topology_gro: Path | None = None, *,
+    stride: int | None = None,
+) -> Any:
     import mdtraj as md  # lazy: only needed in the model image
-    return md.load(str(trajectory_path), top=str(topology_gro or topology_pdb))
+    top = str(topology_gro or topology_pdb)
+    if stride is not None and int(stride) > 1:
+        return md.load(str(trajectory_path), top=top, stride=int(stride))
+    return md.load(str(trajectory_path), top=top)
+
+
+def _load_movie_trajectory(
+    topology_pdb: Path, trajectory_path: Path, topology_gro: Path | None, *,
+    source_total_frames: int | None, max_load_frames: int, warnings: list[str],
+) -> tuple[Any, int, list[int] | None]:
+    """Load at most ``max_load_frames`` frames and map loaded -> source indices.
+
+    Returns ``(trajectory, load_stride, source_index_map)``.  ``source_index_map``
+    is ``None`` when the read was not strided, so loaded indices are source indices.
+    A strided read stops on the stride grid; the true final frame is appended with
+    ``md.load_frame`` when it is missing, keeping the "never loses endpoints" rule.
+    """
+    source_total = int(source_total_frames or 0)
+    max_load_frames = max(1, int(max_load_frames))
+    if source_total <= 0 or source_total <= max_load_frames:
+        return _default_trajectory_loader(topology_pdb, trajectory_path, topology_gro), 1, None
+    load_stride = math.ceil(source_total / max_load_frames)
+    trajectory = _default_trajectory_loader(
+        topology_pdb, trajectory_path, topology_gro, stride=load_stride,
+    )
+    loaded = int(getattr(trajectory, "n_frames", 0) or 0)
+    if loaded <= 0:
+        return trajectory, load_stride, None
+    # The caller's frame count can lag the file by a frame or two; never map past
+    # the frames actually present, and keep the map monotonic.
+    last_source = max(source_total - 1, (loaded - 1) * load_stride)
+    source_index_map = [min(index * load_stride, last_source) for index in range(loaded)]
+    warnings.append(
+        f"trajectory read with stride {load_stride} to bound memory "
+        f"(source frames {source_total}, at most {max_load_frames} loaded)"
+    )
+    if source_index_map[-1] < last_source:
+        try:
+            import mdtraj as md  # lazy: only needed in the model image
+            # MDTraj 1.10.3 signature: load_frame(filename, index, top=None).
+            # Passing the topology path positionally makes it the frame index
+            # and the frame number the topology, so the tail load always failed.
+            tail = md.load_frame(
+                str(trajectory_path),
+                index=last_source,
+                top=str(topology_gro or topology_pdb),
+            )
+            joined = md.join([trajectory, tail])
+        except Exception:  # noqa: BLE001 - a missing endpoint must not kill the movie
+            warnings.append(
+                f"could not load the final source frame {last_source}; "
+                "movie ends at the last frame of the strided read"
+            )
+        else:
+            trajectory = joined
+            source_index_map.append(last_source)
+    return trajectory, load_stride, source_index_map
 
 
 def _frame_box_lengths(vectors_row: Any) -> list[float]:
@@ -1261,10 +1327,15 @@ def export_desolvated_pdb_movie(
     topology_pdb: Path, trajectory_path: Path, output_pdb: Path, *,
     config: TrajectoryMovieConfig | None = None, ligand_template_sdf: Path | None = None,
     ligand_itp: Path | None = None, topology_gro: Path | None = None,
+    source_total_frames: int | None = None,
     trajectory_loader: Callable[..., Any] | None = None, warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export a desolvated, PBC-fixed, optionally superposed PDB movie.
-    ``trajectory_loader`` is injectable so unit tests drive the path without MDTraj."""
+
+    ``source_total_frames`` is the trajectory's frame count from the run plan; when
+    it exceeds the in-memory budget the read is strided so a 200 ns run cannot load
+    hundreds of GB.  ``trajectory_loader`` is injectable so unit tests drive the
+    path without MDTraj."""
     cfg = config or TrajectoryMovieConfig()
     warnings = warnings if warnings is not None else []
     topology, trajectory_file, target = Path(topology_pdb), Path(trajectory_path), Path(output_pdb)
@@ -1288,13 +1359,37 @@ def export_desolvated_pdb_movie(
     if len(kept_templates) > PDB_MAX_ATOMS:
         warnings.append(f"movie has {len(kept_templates)} atoms (> {PDB_MAX_ATOMS}); movie not written (PDB serial limit)")
         return _skipped_movie(warnings, desolvated=desolvated)
-    loader = trajectory_loader or (lambda top, traj: _default_trajectory_loader(top, traj, topology_gro))
-    trajectory = loader(topology, trajectory_file)
+    cfg_max_frames = int(cfg.max_frames or DEFAULT_MOVIE_MAX_FRAMES)
+    byte_bound = max(2, _MAX_MOVIE_LOAD_BYTES // max(1, len(templates) * _TRAJECTORY_BYTES_PER_ATOM))
+    max_load_frames = max(2, min(cfg_max_frames * 2, byte_bound))
+    source_total = int(source_total_frames or 0)
+    if trajectory_loader is not None:
+        trajectory = trajectory_loader(topology, trajectory_file)
+        load_stride, source_index_map = 1, None
+    else:
+        trajectory, load_stride, source_index_map = _load_movie_trajectory(
+            topology, trajectory_file, topology_gro,
+            source_total_frames=source_total, max_load_frames=max_load_frames, warnings=warnings,
+        )
     total_frames = int(getattr(trajectory, "n_frames", 0) or 0)
     if total_frames <= 0:
         raise ValueError("trajectory contains no frames")
+    if source_index_map is not None:
+        source_total = max(source_total, source_index_map[-1] + 1)
+    source_total = max(source_total, total_frames)
+
+    def _source_indices(indices: Sequence[int]) -> list[int]:
+        if source_index_map is None:
+            return list(indices)
+        return [source_index_map[index] for index in indices]
+
     _validate_trajectory_topology(trajectory, templates, keep_indices, using_gro=bool(topology_gro))
-    frame_indices = select_frame_indices(total_frames, stride=cfg.stride, max_frames=cfg.max_frames)
+    selected_stride = cfg.stride
+    if selected_stride is not None and load_stride > 1:
+        # ``cfg.stride`` counts source frames; translate it into the strided read
+        # so the movie keeps sampling roughly the requested source spacing.
+        selected_stride = max(1, int(round(int(selected_stride) / load_stride)))
+    frame_indices = select_frame_indices(total_frames, stride=selected_stride, max_frames=cfg.max_frames)
     frame_indices = _apply_byte_budget(
         frame_indices, len(kept_templates), cfg.max_bytes, warnings,
         min_frames=2 if total_frames >= 2 else 1,
@@ -1311,7 +1406,7 @@ def export_desolvated_pdb_movie(
     layout = normalize_movie_templates(kept_templates, ligand_resname=ligand_resname or None)
     if layout is None:
         warnings.append("ligand atom names or chain ids exhausted; movie not written")
-        return _skipped_movie(warnings, total_frames=total_frames, desolvated=desolvated)
+        return _skipped_movie(warnings, total_frames=source_total, desolvated=desolvated)
     aligned = False
     align_indices = _alignment_indices(
         [entry.atom for entry in layout], ligand_resname=ligand_resname or None,
@@ -1335,7 +1430,7 @@ def export_desolvated_pdb_movie(
     frame_times = _strict_frame_times(times, frame_indices)
     if not _coords_valid(frames_angstrom):
         warnings.append("movie coordinates are non-finite or exceed the %8.3f column; movie not written")
-        return _skipped_movie(warnings, total_frames=total_frames, desolvated=desolvated)
+        return _skipped_movie(warnings, total_frames=source_total, desolvated=desolvated)
     conect_lines = build_ligand_conect_lines(
         kept_templates, ligand_resname=ligand_resname or None,
         ligand_template_sdf=ligand_template_sdf, ligand_itp=ligand_itp, warnings=warnings,
@@ -1350,7 +1445,7 @@ def export_desolvated_pdb_movie(
         frame_times = _strict_frame_times(times, frame_indices)
         movie_frames = len(frames_angstrom)
         stride, remark_lines = _movie_remarks(
-            total_frames, frame_indices, len(layout), desolvated, aligned,
+            source_total, _source_indices(frame_indices), len(layout), desolvated, aligned,
         )
         return stride, remark_lines, _render_movie(layout, frames_angstrom, remark_lines, conect_lines)
 
@@ -1374,11 +1469,11 @@ def export_desolvated_pdb_movie(
             warnings.append("byte budget cannot fit two frames; movie skipped")
         else:
             warnings.append(f"movie exceeds byte budget ({len(text.encode('utf-8'))} > {budget} bytes); movie not written")
-        return _skipped_movie(warnings, total_frames=total_frames, desolvated=desolvated)
+        return _skipped_movie(warnings, total_frames=source_total, desolvated=desolvated)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8", newline="\n")
-    return {"written": True, "movie_frames": movie_frames, "total_source_frames": total_frames,
-            "movie_stride": effective_stride, "frame_indices": list(frame_indices[:movie_frames]),
+    return {"written": True, "movie_frames": movie_frames, "total_source_frames": source_total,
+            "movie_stride": effective_stride, "frame_indices": _source_indices(frame_indices[:movie_frames]),
             "frame_times_ps": frame_times, "atom_count": len(layout), "desolvated": desolvated,
             "aligned": aligned, "conect_count": len(conect_lines), "size_bytes": target.stat().st_size,
             "warnings": list(warnings)}

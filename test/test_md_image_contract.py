@@ -71,6 +71,29 @@ def test_analysis_and_rmsf_columns_are_declared():
     assert '"interactions_json": file_ref(output_dir, "artifacts/interactions.json")' in source
 
 
+def test_mdp_text_writes_explicit_energy_interval_multiple_of_100():
+    text = gromacs.mdp_text("md", 100_000_000, 0.002, 300.0, output_interval=501)
+    assert "nstxout-compressed = 501" in text
+    assert "nstcalcenergy = 100" in text
+    # grompp would round 501 up to 600; write that explicitly so the mdp is honest.
+    assert "nstenergy   = 600" in text
+
+
+def test_analysis_csv_aligns_energy_and_trajectory_by_nearest_time():
+    assert gromacs._nearest_value([], 1.0) is None
+    points = [(0.0, 1.0), (1.002, 2.0), (2.004, 3.0)]
+    assert gromacs._nearest_value(points, 0.0) == 1.0
+    assert gromacs._nearest_value(points, 1.2) == 2.0
+    assert gromacs._nearest_value(points, 9.0) == 3.0
+
+
+def test_iter_xvg_streams_rows_and_skips_metadata(tmp_path: Path):
+    xvg = tmp_path / "energy.xvg"
+    xvg.write_text("# comment\n@ title \"x\"\n0.0 300.0\n1.0 301.5\n", encoding="utf-8")
+    assert list(gromacs.iter_xvg(xvg)) == [(0.0, 300.0), (1.0, 301.5)]
+    assert gromacs.parse_xvg(xvg) == [(0.0, 300.0), (1.0, 301.5)]
+
+
 def test_collect_input_slots_ignores_metadata_json_overwrites(tmp_path: Path):
     input_dir = tmp_path / "input"
     (input_dir / "protein_pdb").mkdir(parents=True)

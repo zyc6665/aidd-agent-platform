@@ -865,6 +865,18 @@ class FakeMdtrajTrajectory:
         return frame
 
 
+def _fake_mdtraj(load, compute_distances):
+    """Stand-in for the MDTraj 1.10.3 entry points used by the streaming fallback."""
+    def load_topology(path, *args, **kwargs):
+        return load(path, top=str(path), stride=1).topology
+
+    def iterload(path, top=None, stride=1, chunk=100):
+        return [load(path, top=top, stride=stride)]
+
+    return SimpleNamespace(load=load, compute_distances=compute_distances,
+                           load_topology=load_topology, iterload=iterload)
+
+
 def _four_atom_topology():
     chain_a = FakeChain("A")
     ligand_res = FakeResidue("LIG", is_protein=False, resseq=901, chain=chain_a)
@@ -897,7 +909,7 @@ def test_mdtraj_uses_heavy_atoms_periodic_and_real_frame_numbers(monkeypatch, tm
         calls.setdefault("periodic", []).append(periodic)
         return np.asarray([[0.40]])
 
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(load=fake_load, compute_distances=fake_distances))
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(load=fake_load, compute_distances=fake_distances))
     topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.xtc"
     trajectory.write_text("", encoding="utf-8")
     config = interactions.InteractionConfig(stride=2, contact_cutoff_nm=0.45)
@@ -914,6 +926,29 @@ def test_mdtraj_uses_heavy_atoms_periodic_and_real_frame_numbers(monkeypatch, tm
     assert warnings == []
 
 
+def test_mdtraj_iterload_streams_chunks_and_keeps_global_frame_numbers(monkeypatch, tmp_path):
+    calls = {}
+
+    def fake_iterload(path, top=None, stride=1, chunk=100):
+        calls["iterload"] = (path, top, stride, chunk)
+        topology = _four_atom_topology()
+        return [FakeMdtrajTrajectory(topology, 2, [0.40]), FakeMdtrajTrajectory(topology, 1, [0.40])]
+
+    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+        load_topology=lambda path: _four_atom_topology(),
+        iterload=fake_iterload,
+        compute_distances=lambda *a, **k: __import__("numpy").asarray([[0.40]])))
+    topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.xtc"
+    trajectory.write_text("", encoding="utf-8")
+    contacts, _times, warnings = interactions._extract_with_mdtraj_fallback(
+        topology, trajectory, interactions.InteractionConfig(stride=2))
+
+    # 分块读取必须显式传 chunk=50 限制峰值内存，且每块内局部帧号要加上已读帧数再乘步长
+    assert calls["iterload"] == (str(trajectory), str(topology), 2, 50)
+    assert [contact.frame for contact in contacts] == [0, 2, 4]
+    assert warnings == []
+
+
 def test_mdtraj_distinguishes_insertion_codes_from_real_pdb(monkeypatch, tmp_path):
     chain_a = FakeChain("A")
     ligand_res = FakeResidue("LIG", is_protein=False, resseq=901, chain=chain_a)
@@ -923,7 +958,7 @@ def test_mdtraj_distinguishes_insertion_codes_from_real_pdb(monkeypatch, tmp_pat
     topology_file = tmp_path / "t.pdb"
     topology_file.write_text("\n".join([_pdb_line(1, "C1", "LIG", "A", 901), _pdb_line(2, "CA", "ALA", "A", 42),
                                         _pdb_line(3, "CA", "ALA", "A", 42, "A")]) + "\n", encoding="utf-8")
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(FakeTopology(atoms), 1, [0.40, 0.44]),
         compute_distances=lambda *a, **k: __import__("numpy").asarray([[0.40, 0.44]])))
     contacts, _times, _warnings = interactions._extract_with_mdtraj_fallback(
@@ -943,7 +978,7 @@ def test_mdtraj_non_periodic_when_box_absent(monkeypatch, tmp_path):
         seen.append(periodic)
         return np.asarray([[0.50]])
 
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(load=fake_load, compute_distances=fake_distances))
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(load=fake_load, compute_distances=fake_distances))
     topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.xtc"
     trajectory.write_text("", encoding="utf-8")
     contacts, _times, _warnings = interactions._extract_with_mdtraj_fallback(
@@ -953,7 +988,7 @@ def test_mdtraj_non_periodic_when_box_absent(monkeypatch, tmp_path):
 
 
 def test_mdtraj_dcd_times_are_explicitly_approximate(monkeypatch, tmp_path):
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(_four_atom_topology(), 2, [0.40]),
         compute_distances=lambda *a, **k: __import__("numpy").asarray([[0.40]])))
     topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.dcd"
@@ -980,7 +1015,7 @@ def test_mdtraj_unwraps_a_one_element_time_array(monkeypatch, tmp_path):
         def __getitem__(self, index):
             return ArrayTimeFrame(self._distances, self._unitcell)
 
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: ArrayTimeTrajectory(_four_atom_topology(), 1, [0.40]),
         compute_distances=lambda *a, **k: np.asarray([[0.40]])))
     topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.xtc"
@@ -995,7 +1030,7 @@ def test_mdtraj_unwraps_a_one_element_time_array(monkeypatch, tmp_path):
 
 
 def test_mdtraj_interface_requires_two_protein_chains(monkeypatch, tmp_path):
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(_four_atom_topology(), 1, [0.40]),
         compute_distances=lambda *a, **k: __import__("numpy").asarray([[0.40]])))
     topology, trajectory = _mdtraj_pdb(tmp_path), tmp_path / "t.xtc"
@@ -1583,7 +1618,7 @@ def test_analyze_trajectory_mdtraj_fallback_matches_raw_pdb_resname_when_mdtraj_
     fake_top = FakeTopology([FakeAtom(0, "C", "C1", renamed_lig), FakeAtom(1, "C", "CA", protein_ala)])
 
     monkeypatch.setitem(sys.modules, "prolif", None)
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(fake_top, 1, [0.30]),
         compute_distances=lambda *a, **k: np.asarray([[0.30]])))
 
@@ -1625,7 +1660,7 @@ def test_analyze_trajectory_mdtraj_fallback_keeps_alignment_past_extended_resseq
         return np.asarray([[0.30 if tuple(p) in ((1, 0), (0, 1)) else 0.50 for p in pairs]])
 
     monkeypatch.setitem(sys.modules, "prolif", None)
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(fake_top, 1, [0.50, 0.50]),
         compute_distances=fake_distances))
 
@@ -1662,7 +1697,7 @@ def test_analyze_trajectory_mdtraj_fallback_hex_2710_after_9999_avoids_decimal_c
     ]
     fake_top = FakeTopology(atoms)
     monkeypatch.setitem(sys.modules, "prolif", None)
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(fake_top, 1, [0.50, 0.50, 0.50, 0.30]),
         compute_distances=lambda _f, pairs, periodic=False: np.asarray(
             [[0.30 if tuple(p) == (4, 3) else 0.50 for p in pairs]])))
@@ -1706,7 +1741,7 @@ def test_analyze_trajectory_mdtraj_fallback_overflow_stars_separates_residues(tm
     ]
     fake_top = FakeTopology(atoms)
     monkeypatch.setitem(sys.modules, "prolif", None)
-    monkeypatch.setitem(sys.modules, "mdtraj", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "mdtraj", _fake_mdtraj(
         load=lambda *a, **k: FakeMdtrajTrajectory(fake_top, 1, [0.50, 0.50, 0.30, 0.50]),
         compute_distances=lambda _f, pairs, periodic=False: np.asarray(
             [[0.30 if tuple(p) == (4, 2) else 0.50 for p in pairs]])))
