@@ -14,6 +14,25 @@
 `batch_size` 拆成多路并行采样进程、每路按 CPU 亲和性绑单核（上游 README 推荐）。
 补丁**不改**上游采样默认值——`beam_size` 保持 300、`max_steps` 保持 50。
 
+补丁还包含两处运行时兜底：
+
+- `sample_for_pdb.py` 的 beam 选择在 `average_logp` 为空/溢出、归一化概率出现
+  NaN/inf 时退化为均匀分布，避免 `ValueError: probabilities do not sum to 1`
+  让整个任务失败；正常路径的概率分布不变。
+- 多批采样的 `seed` 按 int32 上限钳位，`batch_size=8` 时最后一批也不会越界。
+
+采样参数由适配层从任务 `params` 直通读取，常用默认值：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `beam_size` | 300 | 搜索宽度；固定 `num_samples` 时调小会让分子更大、步数更多 |
+| `max_steps` | 50 | 分子大小硬上限（每步每个分支只加 1 个重原子） |
+| `seed` | 2020 | 多批时每批依次 +1 |
+| `num_samples` | 100 | 达到该数量即提前停止；小碎片会最先完成 |
+
+平台 schema 1.0.3 已暴露 `beam_size` / `max_steps` / `seed`，改这些参数**不需要**
+重建镜像；只有改补丁本身才需要重新构建适配层。
+
 ## 前置条件（在 4090 服务器上）
 
 - 已有完整镜像并推送到内网 registry，例如

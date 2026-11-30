@@ -15,6 +15,11 @@
 绑一个核，实测比多核调度更快。**不修改上游采样默认参数**（`beam_size` 保持
 300、`max_steps` 保持 50），避免模型输出分布被构建期悄悄改掉。
 
+另外给 `sample_for_pdb.py` 的 beam 选择加一层概率兜底：长时间采样后
+`average_logp` 可能为空或溢出，`logp_to_rank_prob` 归一化后出现 NaN/inf，
+`np.random.choice` 会抛 `ValueError: probabilities do not sum to 1` 让整个任务
+失败。兜底只在概率非法时退化为均匀分布，正常路径不变。
+
 用法（在模型目录下执行）：
 
     python3 patch_batch_size.py /opt/aidd/Pocket2Mol-main
@@ -29,6 +34,7 @@ from pathlib import Path
 
 PLATFORM_PY = "pocket2mol_platform.py"
 RUN_SH = "platform_run.sh"
+SAMPLE_PY = "sample_for_pdb.py"
 
 OLD_WRITE_SIGNATURE = '''def write_sample_config(path: Path, *, checkpoint: Path, params: dict[str, Any]) -> None:'''
 
@@ -59,8 +65,9 @@ NEW_WRITE_CALL = '''    metadata_json = work_dir / "pocket2mol_platform_metadata
     # 单进程再快也只能用满一个核的调度队列；多进程能真正把 GPU 填满。
     batch_size = int_param(params, "batch_size", 1, 1, 8)
     total_samples = int_param(params, "num_samples", 100, 1, 10000)
-    base_seed = int_param(params, "seed", 2020, 0)
     batch_count = max(1, min(batch_size, total_samples))
+    # schema 的 seed 上限是 int32；每批依次 +index，给 batch_count-1 留出余量。
+    base_seed = min(int_param(params, "seed", 2020, 0), 2147483647 - batch_count + 1)
     batch_configs: list[str] = []
     batch_outdirs: list[str] = []
     samples_per_batch: list[int] = []
@@ -82,6 +89,13 @@ NEW_WRITE_CALL = '''    metadata_json = work_dir / "pocket2mol_platform_metadata
         batch_configs.append(str(config_path))
         batch_outdirs.append(str(sample_outdir / f"batch{index}"))
         samples_per_batch.append(assigned)'''
+
+OLD_SEED_CLAMP = '''    base_seed = int_param(params, "seed", 2020, 0)
+    batch_count = max(1, min(batch_size, total_samples))'''
+
+NEW_SEED_CLAMP = '''    batch_count = max(1, min(batch_size, total_samples))
+    # schema 的 seed 上限是 int32；每批依次 +index，给 batch_count-1 留出余量。
+    base_seed = min(int_param(params, "seed", 2020, 0), 2147483647 - batch_count + 1)'''
 
 OLD_METADATA_TAIL = '''        "num_samples": int_param(params, "num_samples", 100, 1, 10000),'''
 
@@ -376,6 +390,34 @@ else
 fi'''
 
 
+OLD_BEAM_CHOICE = '''            prob = logp_to_rank_prob([p.average_logp[2:] for p in queue_tmp], queue_weight)  # (logp_focal, logpdf_pos), logp_element, logp_hasatom, logp_bond
+            n_tmp = len(queue_tmp)
+            next_idx = np.random.choice(np.arange(n_tmp), p=prob, size=min(config.sample.beam_size, n_tmp), replace=False)
+            pool.queue = [queue_tmp[idx] for idx in next_idx]'''
+
+NEW_BEAM_CHOICE = '''            # 极端情况下 average_logp 为空或 exp 溢出，归一化后会出现 NaN/inf
+            # 或全零，np.random.choice 会抛 "probabilities do not sum to 1"
+            # 并让整个任务失败。这里兜底为均匀分布；队列为空时直接结束采样。
+            n_tmp = len(queue_tmp)
+            if n_tmp == 0:
+                logger.warning('Empty beam queue; stopping sampling.')
+                break
+            prob = np.asarray(
+                logp_to_rank_prob([p.average_logp[2:] for p in queue_tmp], queue_weight),
+                dtype=np.float64,
+            ).reshape(-1)
+            if prob.shape[0] != n_tmp:
+                prob = np.ones(n_tmp, dtype=np.float64)
+            prob = np.maximum(np.where(np.isfinite(prob), prob, 0.0), 0.0)
+            total = float(prob.sum())
+            if total <= 0.0:
+                prob = np.ones(n_tmp, dtype=np.float64)
+                total = float(n_tmp)
+            prob = prob / total
+            next_idx = np.random.choice(np.arange(n_tmp), p=prob, size=min(config.sample.beam_size, n_tmp), replace=False)
+            pool.queue = [queue_tmp[idx] for idx in next_idx]'''
+
+
 def replace_once(text: str, old: str, new: str, label: str) -> str:
     if text.count(old) != 1:
         raise SystemExit(f"[patch] {label}: 期望命中 1 次，实际 {text.count(old)} 次")
@@ -386,7 +428,8 @@ def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     platform_py = root / PLATFORM_PY
     run_sh = root / RUN_SH
-    for path in (platform_py, run_sh):
+    sample_py = root / SAMPLE_PY
+    for path in (platform_py, run_sh, sample_py):
         if not path.is_file():
             raise SystemExit(f"[patch] 找不到 {path}")
 
@@ -422,7 +465,18 @@ def main() -> int:
         py_text = replace_once(py_text, OLD_PREPARE_METADATA_HEAD, NEW_PREPARE_METADATA_HEAD, "prepare taskset_cpus 计算")
         py_text = replace_once(py_text, OLD_METADATA_TASKSET, NEW_METADATA_TASKSET, "metadata taskset_cpus")
         py_text = replace_once(py_text, OLD_SHELL_TASKSET, NEW_SHELL_TASKSET, "shell env taskset_cpus")
+    # 已打过 batch 补丁的旧镜像（1.0.2 即如此）不会走上面的 NEW_WRITE_CALL，
+    # 这里单独把 seed 钳位补上。
+    if OLD_SEED_CLAMP in py_text:
+        py_text = replace_once(py_text, OLD_SEED_CLAMP, NEW_SEED_CLAMP, "seed 多批钳位")
     platform_py.write_text(py_text, encoding="utf-8")
+
+    sample_text = sample_py.read_text(encoding="utf-8")
+    if "Empty beam queue; stopping sampling." in sample_text:
+        print("[patch] sample_for_pdb.py 已含采样概率兜底")
+    else:
+        sample_text = replace_once(sample_text, OLD_BEAM_CHOICE, NEW_BEAM_CHOICE, "采样概率兜底")
+        sample_py.write_text(sample_text, encoding="utf-8")
 
     sh_text = run_sh.read_text(encoding="utf-8")
     if OLD_RUN_SH_BLOCK in sh_text:
@@ -433,7 +487,7 @@ def main() -> int:
         run_sh.write_text(sh_text, encoding="utf-8")
     elif "POCKET2MOL_TASKSET_CPUS" not in sh_text:
         raise SystemExit("[patch] platform_run.sh 既没有可升级的采样块也没有逐批绑核支持，请人工检查")
-    print("[patch] 完成：batch_size / 每路 taskset 单核绑定已接入 prepare / platform_run.sh / finalize")
+    print("[patch] 完成：batch_size / 每路 taskset 单核绑定 / 采样概率兜底已接入")
     return 0
 
 

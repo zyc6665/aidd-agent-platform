@@ -67,8 +67,20 @@ def _write_unpatched_tree(root: Path) -> None:
             "",
         ]
     )
+    sample_py = "\n".join(
+        [
+            "import numpy as np",
+            "",
+            "",
+            "def _sample_unused():",
+            "    while True:",
+            patch.OLD_BEAM_CHOICE,
+            "",
+        ]
+    )
     (root / "pocket2mol_platform.py").write_text(platform_py, encoding="utf-8")
     (root / "platform_run.sh").write_text(run_sh, encoding="utf-8")
+    (root / "sample_for_pdb.py").write_text(sample_py, encoding="utf-8")
 
 
 def _write_already_batched_tree(root: Path) -> None:
@@ -85,6 +97,8 @@ def _write_already_batched_tree(root: Path) -> None:
     py_text = py_text.replace(patch.OLD_SDF_BLOCK, patch.NEW_SDF_BLOCK)
     py_text = py_text.replace(patch.OLD_SMILES_COPY, patch.NEW_SMILES_COPY)
     py_text = py_text.replace(patch.OLD_ARTIFACT_LOG, patch.NEW_ARTIFACT_LOG)
+    # 模拟 1.0.2 这类「已 batch、但还没有 seed 钳位」的旧树。
+    py_text = py_text.replace(patch.NEW_SEED_CLAMP, patch.OLD_SEED_CLAMP)
     (root / "pocket2mol_platform.py").write_text(py_text, encoding="utf-8")
 
     sh_text = (root / "platform_run.sh").read_text(encoding="utf-8")
@@ -106,13 +120,20 @@ def test_patch_applies_cleanly_and_idempotently(tmp_path: Path, builder) -> None
 
     py_text = (tmp_path / "pocket2mol_platform.py").read_text(encoding="utf-8")
     sh_text = (tmp_path / "platform_run.sh").read_text(encoding="utf-8")
+    sample_text = (tmp_path / "sample_for_pdb.py").read_text(encoding="utf-8")
 
     # 补丁只做并行分批与绑核，不得改动上游采样默认值（beam_size 保持 300）。
     assert 'int_param(params, "beam_size", 300, 1, 100000)' in py_text
     assert 'int_param(params, "beam_size", 100, 1, 100000)' not in py_text
     assert "def resolve_taskset_cpus(" in py_text
     assert '"POCKET2MOL_TASKSET_CPUS": " ".join(taskset_cpus)' in py_text
+    assert "2147483647 - batch_count + 1" in py_text
     assert "POCKET2MOL_TASKSET_CPUS" in sh_text
+    # 采样概率兜底：队列为空/概率非法时不能拖垮整个任务。
+    assert "Empty beam queue; stopping sampling." in sample_text
+    assert "np.isfinite(prob)" in sample_text
+    assert "np.random.choice" in sample_text
+    compile(sample_text, "sample_for_pdb.py", "exec")
     assert "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1" in sh_text
 
     bash = shutil.which("bash")
