@@ -1207,6 +1207,40 @@ async def test_prepare_run_keeps_null_required_by_all_of_branch(
     assert prepared.params == {"label": None}
 
 
+@pytest.mark.asyncio
+async def test_prepare_run_keeps_explicit_null_for_boolean_property_schema(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="boolean-property-schema",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"anything": True},
+            },
+        },
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={"anything": None},
+    )
+
+    # ``properties.anything: true`` accepts every instance, null included; the
+    # explicit null must survive normalization exactly as a ``$ref`` to the
+    # same boolean schema would.
+    assert prepared.ready is True
+    assert prepared.params == {"anything": None}
+
+
 def _nested_manifest_config(schema: dict) -> dict:
     return {
         "type": "ssh_job",

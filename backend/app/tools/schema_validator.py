@@ -810,6 +810,9 @@ def _static_schema_allows_null(
     visited: set[str] | None = None,
 ) -> bool:
     """Fallback for installations without ``jsonschema`` (never used in CI)."""
+    if isinstance(schema, bool):
+        # ``true`` accepts every instance (null included), ``false`` none.
+        return schema
     if not isinstance(schema, dict):
         return False
     if root is None:
@@ -875,6 +878,12 @@ def schema_accepts_null(schema: Any, *, root: Dict[str, Any] | None = None) -> b
     from the field alone would raise ``Unresolvable`` and wrongly report that
     an optional null is rejected.
     """
+    if isinstance(schema, bool):
+        # Draft-07 boolean schemas: ``true`` accepts every instance (null
+        # included), ``false`` accepts none.  Without this, an inline
+        # ``properties.x: true`` dropped an explicit ``x=null`` while the same
+        # schema reached through ``$ref`` kept it.
+        return schema
     if not isinstance(schema, dict):
         return False
     if not HAS_JSONSCHEMA:

@@ -125,7 +125,13 @@ async def schedule_loop_node(
 
     scheduled = False
     body_states = state.setdefault("loop_body_states", {})
-    for body_node_id, sub_node_id, prepared, resolved_version_id, plan_tool in plans:
+    for plan_index, (
+        body_node_id,
+        sub_node_id,
+        prepared,
+        resolved_version_id,
+        plan_tool,
+    ) in enumerate(plans):
         node_params = prepared.params
         state["input_file_ids"] = prepared.file_ids
         state["input_bindings"] = prepared.input_bindings
@@ -160,12 +166,27 @@ async def schedule_loop_node(
                     standard_input_uploads=prepared.standard_input_uploads,
                 ),
             )
-        except QuotaExceededException:
+        except QuotaExceededException as exc:
             # As with map items: a mid-batch rejection must not discard the
-            # body tasks already submitted by this pass.
-            if scheduled or body_states:
-                break
-            raise
+            # body tasks already submitted by this pass.  The rejected body and
+            # the remaining ones cannot be retried under this attempt (the
+            # service already persisted a REJECTED row on the same workflow
+            # key), so record them as failed; reconciliation fails the loop
+            # once the live bodies reach a terminal state.
+            if not (scheduled or body_states):
+                raise
+            message = getattr(exc, "message", None) or str(exc)
+            for skipped_id, *_ in plans[plan_index:]:
+                body_states[skipped_id] = {
+                    "status": "failure",
+                    "error_message": (
+                        "Loop body submission aborted by quota rejection: "
+                        f"{message}"
+                    ),
+                }
+            state["loop_body_states"] = body_states
+            node_states[node_id] = state
+            break
 
         body_states[body_node_id] = {
             "task_id": task.id,
@@ -224,7 +245,13 @@ async def reconcile_loop_body(
 
         task_id = sub_state.get("task_id")
         if not task_id:
-            all_done = False
+            # The scheduler only enters a loop while it is pending, so a body
+            # that never received a task can no longer be dispatched.  Record
+            # it as failed instead of waiting for it forever.
+            sub_state["status"] = "failure"
+            sub_state["error_message"] = "Loop body task was not scheduled"
+            any_failed = True
+            body_states[body_node_id] = sub_state
             continue
 
         task_result = await db.execute(
@@ -273,6 +300,15 @@ async def reconcile_loop_body(
 
     state["loop_body_states"] = body_states
 
+    if not all_done:
+        # A body may already have failed while its siblings are still running.
+        # Close the loop only after every body reaches a terminal state: a
+        # failed loop lets the run converge, and retrying the node then would
+        # dispatch those live bodies a second time under a new attempt.
+        state["status"] = "waiting_task"
+        node_states[node_id] = state
+        return False
+
     if any_failed:
         state["status"] = "failure"
         state["error_message"] = (
@@ -281,11 +317,6 @@ async def reconcile_loop_body(
         state["finished_at"] = utcnow_iso()
         node_states[node_id] = state
         return True
-
-    if not all_done:
-        state["status"] = "waiting_task"
-        node_states[node_id] = state
-        return False
 
     iteration = state.get("loop_iteration", 1)
     max_iterations = state.get("loop_max_iterations", 10)

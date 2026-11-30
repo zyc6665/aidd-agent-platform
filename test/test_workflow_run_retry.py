@@ -260,3 +260,151 @@ def test_prepare_workflow_node_retry_preserves_pinned_tool_version():
     assert retried_state["tool_version"] == snapshot
     # The previous attempt's task id must not leak into the retry.
     assert "task_id" not in retried_state
+
+
+def test_prepare_workflow_node_retry_keeps_nested_inactive_branch_skipped():
+    definition = {
+        "nodes": [
+            {"id": "prepare", "kind": "tool", "tool_slug": "protein-prep"},
+            {"id": "choice", "kind": "condition"},
+            {"id": "gate", "kind": "condition"},
+            {"id": "nested", "kind": "tool", "tool_slug": "nested"},
+            {"id": "normal", "kind": "tool", "tool_slug": "normal"},
+        ],
+        "edges": [
+            {"source": "prepare", "target": "gate"},
+            {"source": "choice", "target": "gate", "branch": "true"},
+            {"source": "gate", "target": "nested", "branch": "true"},
+            {"source": "prepare", "target": "normal"},
+        ],
+    }
+    run = SimpleNamespace(
+        status="failure",
+        error_message="prepare failed",
+        finished_at="2026-11-30T00:00:00Z",
+        definition=definition,
+        execution_order=["prepare", "choice", "gate", "nested", "normal"],
+        node_states={
+            "prepare": {"status": "failure", "error_message": "prepare failed"},
+            "choice": {"status": "success", "active_branch": "false"},
+            "gate": {
+                "status": "skipped",
+                "skip_reason": "Upstream node prepare failed",
+            },
+            "nested": {
+                "status": "skipped",
+                "skip_reason": "Upstream node prepare failed",
+            },
+            "normal": {
+                "status": "skipped",
+                "skip_reason": "Upstream node prepare failed",
+            },
+        },
+        artifact_lineage={},
+    )
+
+    prepare_workflow_node_retry(run, node_id="prepare")
+
+    # ``gate`` sits behind ``choice``'s inactive branch; ``nested`` sits behind
+    # ``gate``'s branch edge.  Neither edge is a data dependency, so a
+    # data-only closure would restore ``nested`` to a ``pending`` state that
+    # nothing can ever schedule.
+    assert run.node_states["normal"]["status"] == "pending"
+    assert run.node_states["gate"]["status"] == "skipped"
+    assert run.node_states["gate"]["skip_reason"] == "Branch 'true' not active"
+    assert run.node_states["nested"]["status"] == "skipped"
+
+
+def test_prepare_workflow_node_retry_keeps_live_map_sub_tasks():
+    definition = {
+        "nodes": [{"id": "map", "kind": "map", "over": "prepare.items"}],
+        "edges": [],
+    }
+    live_item = {"task_id": "task-live", "status": "running", "map_index": 0}
+    run = SimpleNamespace(
+        status="failure",
+        error_message="map item failed",
+        finished_at="2026-11-30T00:00:00Z",
+        definition=definition,
+        execution_order=["map"],
+        node_states={
+            "map": {
+                "status": "failure",
+                "workflow_node_attempt": 1,
+                "map_items": [{"ligand": "a"}, {"ligand": "b"}],
+                "map_total": 2,
+                "sub_tasks": {
+                    "map[0]": dict(live_item),
+                    "map[1]": {"status": "failure", "map_index": 1},
+                },
+            }
+        },
+        artifact_lineage={},
+    )
+
+    prepare_workflow_node_retry(run, node_id="map")
+
+    retried = run.node_states["map"]
+    assert retried["status"] == "pending"
+    assert retried["workflow_node_attempt"] == 2
+    # The still-running item keeps its task id so the retry does not submit a
+    # duplicate; the failed item reruns under the new attempt.
+    assert retried["sub_tasks"] == {"map[0]": live_item}
+    # The item expansion must survive so live ids stay aligned with items.
+    assert retried["map_items"] == [{"ligand": "a"}, {"ligand": "b"}]
+    assert retried["map_total"] == 2
+
+
+def test_prepare_workflow_node_retry_keeps_live_loop_body_states():
+    history = [
+        {"iteration": 1, "outputs": {}},
+        {"iteration": 2, "outputs": {}},
+    ]
+    definition = {
+        "nodes": [
+            {
+                "id": "loop",
+                "kind": "loop",
+                "body": [
+                    {"id": "prep", "tool_slug": "protein-prep"},
+                    {"id": "md", "tool_slug": "gromacs-md"},
+                ],
+            },
+        ],
+        "edges": [],
+    }
+    run = SimpleNamespace(
+        status="failure",
+        error_message="loop body failed",
+        finished_at="2026-11-30T00:00:00Z",
+        definition=definition,
+        execution_order=["loop"],
+        node_states={
+            "loop": {
+                "status": "failure",
+                "workflow_node_attempt": 2,
+                "loop_iteration": 3,
+                "loop_max_iterations": 5,
+                "loop_history": list(history),
+                "loop_body_states": {
+                    "prep": {"task_id": "task-prep", "status": "running"},
+                    "md": {"status": "failure"},
+                },
+            }
+        },
+        artifact_lineage={},
+    )
+
+    prepare_workflow_node_retry(run, node_id="loop")
+
+    retried = run.node_states["loop"]
+    assert retried["status"] == "pending"
+    assert retried["workflow_node_attempt"] == 3
+    # Only the live sibling survives; the failed body reruns in the same
+    # iteration instead of resetting the loop under a task still running.
+    assert retried["loop_body_states"] == {
+        "prep": {"task_id": "task-prep", "status": "running"}
+    }
+    assert retried["loop_iteration"] == 3
+    assert retried["loop_max_iterations"] == 5
+    assert retried["loop_history"] == history

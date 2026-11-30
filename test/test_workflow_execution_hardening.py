@@ -21,9 +21,11 @@ import app.models  # noqa: F401,E402  (register every table on Base.metadata)
 import app.services.workflow_reconciliation as workflow_reconciliation_module  # noqa: E402
 from app.common.time import utcnow  # noqa: E402
 from app.database.base import Base  # noqa: E402
+from app.models.tasks import Task, TaskStatus  # noqa: E402
 from app.models.users import User  # noqa: E402
 from app.models.workflows import WorkflowRun  # noqa: E402
 from app.services.workflow_cancellation import mark_workflow_run_canceled  # noqa: E402
+from app.services.workflow_loop_scheduler import reconcile_loop_body  # noqa: E402
 from app.services.workflow_reconciliation import (  # noqa: E402
     reconcile_waiting_workflow_runs,
 )
@@ -502,3 +504,125 @@ def test_skip_propagation_does_not_override_blocked_node() -> None:
     mark_unreachable_nodes_skipped(node_states, "blocked_node", "unreachable branch")
 
     assert node_states["blocked_node"]["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_loop_failure_waits_for_live_body_before_converging(
+    db_session: AsyncSession,
+) -> None:
+    _, run = await _create_run(
+        db_session,
+        node_states={"loop": {"status": "waiting_task"}},
+        execution_order=["loop"],
+        nodes=[
+            {
+                "id": "loop",
+                "kind": "loop",
+                "body": [
+                    {"id": "a", "tool_slug": "a"},
+                    {"id": "b", "tool_slug": "b"},
+                ],
+            }
+        ],
+    )
+    db_session.add_all(
+        [
+            Task(
+                id="task-a",
+                tool_id="tool-1",
+                tool_version_id="version-1",
+                status=TaskStatus.FAILURE.value,
+                error_message="body a failed",
+            ),
+            Task(
+                id="task-b",
+                tool_id="tool-1",
+                tool_version_id="version-1",
+                status=TaskStatus.RUNNING.value,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    state = {
+        "status": "waiting_task",
+        "loop_iteration": 1,
+        "loop_body_states": {
+            "a": {"task_id": "task-a", "status": "waiting_task"},
+            "b": {"task_id": "task-b", "status": "waiting_task"},
+        },
+    }
+    node_states = {"loop": state}
+    node = run.definition["nodes"][0]
+
+    changed = await reconcile_loop_body(
+        db_session,
+        node_id="loop",
+        node=node,
+        state=state,
+        node_states=node_states,
+        run=run,
+    )
+
+    # ``a`` already failed, but ``b`` is still running: closing the loop now
+    # would let the run converge, and a retry could dispatch ``b`` a second
+    # time while the original task is still alive.
+    assert changed is False
+    assert node_states["loop"]["status"] == "waiting_task"
+
+    task_b = await db_session.get(Task, "task-b")
+    task_b.status = TaskStatus.SUCCESS.value
+    await db_session.commit()
+
+    changed = await reconcile_loop_body(
+        db_session,
+        node_id="loop",
+        node=node,
+        state=node_states["loop"],
+        node_states=node_states,
+        run=run,
+    )
+
+    assert changed is True
+    assert node_states["loop"]["status"] == "failure"
+
+
+@pytest.mark.asyncio
+async def test_loop_body_without_task_converges_to_failure(
+    db_session: AsyncSession,
+) -> None:
+    _, run = await _create_run(
+        db_session,
+        node_states={"loop": {"status": "waiting_task"}},
+        execution_order=["loop"],
+        nodes=[
+            {
+                "id": "loop",
+                "kind": "loop",
+                "body": [{"id": "a", "tool_slug": "a"}],
+            }
+        ],
+    )
+
+    state = {
+        "status": "waiting_task",
+        "loop_body_states": {"a": {"status": "pending"}},
+    }
+    node_states = {"loop": state}
+
+    changed = await reconcile_loop_body(
+        db_session,
+        node_id="loop",
+        node=run.definition["nodes"][0],
+        state=state,
+        node_states=node_states,
+        run=run,
+    )
+
+    # The scheduler only enters a loop while pending, so a body without a task
+    # can never be dispatched; waiting for it would stall until the 12h timeout.
+    assert changed is True
+    assert node_states["loop"]["status"] == "failure"
+    body_state = node_states["loop"]["loop_body_states"]["a"]
+    assert body_state["status"] == "failure"
+    assert body_state["error_message"] == "Loop body task was not scheduled"

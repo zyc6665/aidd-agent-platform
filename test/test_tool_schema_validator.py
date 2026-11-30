@@ -16,8 +16,20 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.tools.schema_validator import (  # noqa: E402
     SchemaValidationError,
     ToolSchemaValidator,
+    schema_accepts_null,
     validate_json_schema_definition,
 )
+
+
+def test_schema_accepts_null_for_boolean_schemas() -> None:
+    # Draft-07 boolean schemas: ``true`` accepts every instance (null
+    # included), ``false`` accepts none.  An inline boolean property must
+    # behave like the same schema reached through ``$ref``.
+    assert schema_accepts_null(True) is True
+    assert schema_accepts_null(False) is False
+    schema = {"type": "object", "properties": {"anything": True, "nothing": False}}
+    assert schema_accepts_null(schema["properties"]["anything"], root=schema) is True
+    assert schema_accepts_null(schema["properties"]["nothing"], root=schema) is False
 
 
 def test_definition_accepts_resolvable_local_reference() -> None:

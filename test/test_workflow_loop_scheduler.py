@@ -274,7 +274,38 @@ async def test_schedule_loop_node_keeps_partial_batch_on_quota_rejection(
         "task_id": "task-1",
         "status": "waiting_task",
     }
-    assert "md" not in node_states["loop"]["loop_body_states"]
+    rejected = node_states["loop"]["loop_body_states"]["md"]
+    # A REJECTED row was persisted for this (run, node, attempt) key; the body
+    # cannot be resubmitted under the same attempt, so it is recorded as
+    # failed and reconciliation closes the loop after the live body finishes.
+    assert rejected["status"] == "failure"
+    assert "task_id" not in rejected
+    assert "quota rejection" in rejected["error_message"]
+
+    # A later scheduler pass within the same attempt must not resubmit it.
+    again = await schedule_loop_node(
+        None,
+        current_user=SimpleNamespace(id="user-1"),
+        run=SimpleNamespace(
+            id="run-1",
+            name="run",
+            project_id="project-1",
+            workflow_definition_id="wf-1",
+        ),
+        node_id="loop",
+        node={
+            "id": "loop",
+            "kind": "loop",
+            "body": [
+                {"id": "prep", "tool_slug": "prep"},
+                {"id": "md", "tool_slug": "md"},
+            ],
+        },
+        node_states=node_states,
+        schedule_task_fn=fake_schedule,
+    )
+    assert again is False
+    assert len(submitted) == 1
 
 
 @pytest.mark.asyncio

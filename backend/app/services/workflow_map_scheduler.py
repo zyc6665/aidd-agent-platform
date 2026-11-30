@@ -191,7 +191,7 @@ async def schedule_map_node(
             running_count += 1
         scheduled = True
 
-    for sub_node_id, i, node_params in pending_plans:
+    for plan_index, (sub_node_id, i, node_params) in enumerate(pending_plans):
         if running_count >= max_parallelism:
             break
 
@@ -210,16 +210,33 @@ async def schedule_map_node(
                     standard_input_uploads=standard_input_uploads,
                 ),
             )
-        except QuotaExceededException:
+        except QuotaExceededException as exc:
             # Capacity rejection can arrive after an earlier item was already
             # submitted.  Failing the node now would leave that live task out
-            # of ``sub_tasks``; a retry would submit the same item again.  Keep
-            # the batch tracked and let a later pass retry the remaining items.
-            # With no sub-task at all, the deterministic fail-the-node behavior
+            # of ``sub_tasks``; a retry would submit the same item again.  With
+            # no sub-task at all, the deterministic fail-the-node behavior
             # still applies.
-            if scheduled or running_count > 0:
-                break
-            raise
+            if not (scheduled or running_count > 0):
+                raise
+            # The rejected item and everything behind it cannot be retried
+            # under this attempt: the submission service persisted a REJECTED
+            # row on the same (run, node, attempt) key, so another insert hits
+            # the unique index.  Record them as failed instead and let
+            # reconciliation close the node once the live sub-tasks finish; a
+            # user retry then starts a clean attempt.
+            message = getattr(exc, "message", None) or str(exc)
+            for skipped_id, skipped_index, _ in pending_plans[plan_index:]:
+                sub_tasks[skipped_id] = {
+                    "status": "failure",
+                    "map_index": skipped_index,
+                    "error_message": (
+                        "Map item submission aborted by quota rejection: "
+                        f"{message}"
+                    ),
+                }
+            state["sub_tasks"] = sub_tasks
+            node_states[node_id] = state
+            break
 
         sub_tasks[sub_node_id] = {
             "task_id": task.id,

@@ -320,7 +320,32 @@ async def test_schedule_map_node_keeps_partial_batch_on_quota_rejection(
     state = node_states["map"]
     assert state["status"] == "waiting_task"
     assert state["sub_tasks"]["map[0]"]["task_id"] == "task-1"
-    assert "map[1]" not in state["sub_tasks"]
+    rejected = state["sub_tasks"]["map[1]"]
+    # The submission service already persisted a REJECTED row for this
+    # (run, node, attempt) key.  Resubmitting the item under the same attempt
+    # would hit the unique index, so it is recorded as failed; reconciliation
+    # closes the node after the live sub-task finishes.
+    assert rejected["status"] == "failure"
+    assert "task_id" not in rejected
+    assert "quota rejection" in rejected["error_message"]
+
+    # A later scheduler pass within the same attempt must not resubmit it.
+    await schedule_map_node(
+        None,
+        current_user=SimpleNamespace(id="user-1"),
+        run=SimpleNamespace(
+            id="run-1",
+            name="run",
+            project_id="project-1",
+            workflow_definition_id="wf-1",
+        ),
+        node_id="map",
+        node={"id": "map", "kind": "map", "over": "upstream.items", "max_parallelism": 2},
+        node_states=node_states,
+        schedule_task_fn=fake_schedule,
+    )
+    assert len(submitted) == 1
+    assert node_states["map"]["sub_tasks"]["map[1]"]["status"] == "failure"
 
 
 @pytest.mark.asyncio

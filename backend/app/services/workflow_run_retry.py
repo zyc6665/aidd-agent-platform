@@ -8,10 +8,14 @@ from app.services.workflow_dependencies import workflow_downstream_dependencies
 from app.services.workflow_node_states import initial_node_states
 from app.services.workflow_validation import (
     is_condition_node,
+    is_loop_node,
+    is_map_node,
     nodes_by_id,
-    workflow_dependency_map,
     workflow_edges,
 )
+
+# Sub-tasks still occupying capacity when a composite node is retried.
+_LIVE_SUB_TASK_STATUSES = frozenset({"pending", "waiting_task", "running"})
 
 
 def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
@@ -43,6 +47,15 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
         value = current_state.get(key)
         if value:
             retry_state[key] = value
+    # A composite node may have sub-tasks from the previous attempt that are
+    # still queued or running.  The new attempt has fresh idempotency keys, so
+    # forgetting them would dispatch every item again while the old tasks keep
+    # running.  Keep only live entries; terminal ones rerun as usual.
+    _keep_live_sub_tasks(
+        node=indexed_nodes[node_id],
+        current_state=current_state,
+        retry_state=retry_state,
+    )
     node_states[node_id] = retry_state
 
     # Descendants skipped only because this node failed can run again once the
@@ -74,7 +87,11 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
         for candidate_id in candidates
         if _inactive_branch_reason(definition, node_states, candidate_id) is not None
     }
-    dependencies = workflow_dependency_map(definition)
+    # Use the union that also contains condition branch edges.  A node behind a
+    # skipped condition node's branch edge is unreachable even when that edge
+    # is not a data dependency (``gate --true-> nested``); a data-only map
+    # would restore ``nested`` to a ``pending`` state nothing can schedule.
+    dependencies = workflow_downstream_dependencies(definition)
     changed = True
     while changed:
         changed = False
@@ -110,6 +127,49 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
     run.finished_at = None
     run.node_states = node_states
     run.artifact_lineage = artifact_lineage
+
+
+def _keep_live_sub_tasks(
+    *, node: dict, current_state: dict, retry_state: dict
+) -> None:
+    """Carry in-flight composite sub-tasks into the retry state.
+
+    Map items and loop bodies are dispatched under the node's attempt key.
+    When only one child failed, its siblings may still be running.  Preserving
+    their ``task_id`` lets ``reconcile_*`` keep tracking them; otherwise the
+    retry submits duplicates that race the original tasks.
+    """
+    if is_map_node(node):
+        live = _live_sub_states(current_state.get("sub_tasks"))
+        if not live:
+            return
+        retry_state["sub_tasks"] = live
+        # Keep the same item expansion so live task ids stay aligned with the
+        # items the retry will plan for the failed ones.
+        for key in ("map_items", "map_total"):
+            if key in current_state:
+                retry_state[key] = current_state[key]
+        return
+    if is_loop_node(node):
+        live = _live_sub_states(current_state.get("loop_body_states"))
+        if not live:
+            return
+        retry_state["loop_body_states"] = live
+        # Live bodies belong to a specific iteration: rerunning the failed
+        # bodies must not reset the loop to iteration 1 under them.
+        for key in ("loop_iteration", "loop_max_iterations", "loop_history"):
+            if key in current_state:
+                retry_state[key] = current_state[key]
+
+
+def _live_sub_states(raw: object) -> dict[str, dict]:
+    entries = raw if isinstance(raw, dict) else {}
+    return {
+        str(key): dict(value)
+        for key, value in entries.items()
+        if isinstance(value, dict)
+        and value.get("status") in _LIVE_SUB_TASK_STATUSES
+    }
 
 
 def _next_attempt(current_state: dict) -> int:
