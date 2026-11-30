@@ -30,6 +30,8 @@ export function resolveToolWorkspace(tool: WorkspaceTool): ToolWorkspaceTarget |
       return { path: '/screen', query: { tool: slug } }
     case 'admet_prediction':
       return { path: '/predict', query: { type: 'admet', tool: slug } }
+    case 'property_prediction':
+      return { path: '/predict', query: { type: 'property', tool: slug } }
     case 'affinity':
       return { path: '/predict', query: { type: 'affinity', tool: slug } }
     case 'molecular_dynamics':

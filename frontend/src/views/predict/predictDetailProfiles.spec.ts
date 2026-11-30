@@ -3,6 +3,7 @@ import {
   ADMET_DETAIL_PROFILE,
   AFFINITY_DETAIL_PROFILE,
   GENERIC_DETAIL_PROFILE,
+  PROPERTY_DETAIL_PROFILE,
   resolvePredictDetailProfile
 } from './predictDetailProfiles'
 
@@ -20,6 +21,13 @@ describe('predictDetailProfiles', () => {
     expect(AFFINITY_DETAIL_PROFILE.sections.map(section => section.titleKey)).toContain(
       'predict.result.detailSectionAffinityPrediction'
     )
+  })
+
+  it('groups RDKit property tools under the property profile', () => {
+    expect(resolvePredictDetailProfile('property_prediction')).toBe(PROPERTY_DETAIL_PROFILE)
+    expect(PROPERTY_DETAIL_PROFILE.showSmiles).toBe(true)
+    expect(PROPERTY_DETAIL_PROFILE.showRadar).toBe(false)
+    expect(PROPERTY_DETAIL_PROFILE.basic?.defs.map(def => def.aliases[0])).toContain('lipinski_violations')
   })
 
   it('falls back to the generic profile for unknown/new model families', () => {

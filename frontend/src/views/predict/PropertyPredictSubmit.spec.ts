@@ -82,9 +82,9 @@ vi.mock('@/composables/useModelOptions', async () => {
     inputFields: ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
   }))
   return {
-    useModelOptions: () => ({
+    useModelOptions: (family?: string) => ({
       options: ref([]),
-      selectedSlug: ref('tool-slug'),
+      selectedSlug: ref(family === 'property_prediction' ? 'builtin-rdkit-properties' : 'tool-slug'),
       selectedOption,
       loading: ref(false),
       load: vi.fn()
@@ -267,6 +267,67 @@ describe('PropertyPredictSubmit', () => {
       expect.objectContaining({
         standardInputUploads: { smiles_csv: 'file-generated' }
       })
+    )
+  })
+
+  it('RDKit 描述符模式：提交 builtin-rdkit-properties 并走 molecules 标准输入槽', async () => {
+    route.query = {
+      project_id: 'p1',
+      file_id: 'file-generated',
+      filename: 'molecules.csv',
+      type: 'property',
+      tool: 'builtin-rdkit-properties'
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="predict-type-property"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('predict.submit.propertyHint')
+
+    await wrapper.find('[data-testid="predict-submit-button"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolSlug: 'builtin-rdkit-properties',
+        params: {},
+        standardInputUploads: { molecules: 'file-generated' }
+      })
+    )
+  })
+
+  it('切换预测类型后只提交当前类型的输入槽，不残留上一类型的键', async () => {
+    route.query = {
+      project_id: 'p1',
+      file_id: 'file-generated',
+      filename: 'molecules.csv',
+      type: 'property'
+    }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="predict-submit-button"]').trigger('click')
+    await flushPromises()
+    expect(submitToolTaskMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ standardInputUploads: { molecules: 'file-generated' } })
+    )
+
+    submitToolTaskMock.mockClear()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'admet')
+    await flushPromises()
+    await wrapper.find('[data-testid="predict-submit-button"]').trigger('click')
+    await flushPromises()
+    expect(submitToolTaskMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ standardInputUploads: { smiles_csv: 'file-generated' } })
+    )
+
+    submitToolTaskMock.mockClear()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'property')
+    await flushPromises()
+    await wrapper.find('[data-testid="predict-submit-button"]').trigger('click')
+    await flushPromises()
+    expect(submitToolTaskMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ standardInputUploads: { molecules: 'file-generated' } })
     )
   })
 

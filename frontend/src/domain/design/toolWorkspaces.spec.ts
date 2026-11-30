@@ -24,6 +24,10 @@ describe('resolveToolWorkspace', () => {
       path: '/predict',
       query: { type: 'affinity', tool: 'msign-affinity-prediction' }
     })
+    expect(resolveToolWorkspace({ slug: 'builtin-rdkit-properties' })).toEqual({
+      path: '/predict',
+      query: { type: 'property', tool: 'builtin-rdkit-properties' }
+    })
   })
 
   it('uses contract.model_family when the slug is not in the fallback map', () => {
@@ -34,7 +38,6 @@ describe('resolveToolWorkspace', () => {
   })
 
   it('leaves tools without a dedicated workbench on the generic detail page', () => {
-    expect(resolveToolWorkspace({ slug: 'builtin-rdkit-properties' })).toBeNull()
     expect(resolveToolWorkspace({ slug: 'gmx-mmpbsa' })).toBeNull()
     expect(resolveToolWorkspace({ slug: 'unknown-tool' })).toBeNull()
     expect(resolveToolWorkspace({})).toBeNull()

@@ -162,6 +162,31 @@ export const ADMET_DETAIL_PROFILE: PredictDetailProfile = {
   ]
 }
 
+const PROPERTY_BASIC: PredictDetailSection = {
+  titleKey: 'predict.result.detailSectionProperty',
+  defs: [
+    { label: 'Molecular Weight', aliases: ['molecular_weight', 'mol_weight', 'molecularweight', 'mw'], unit: 'g/mol' },
+    { label: 'LogP', aliases: ['logp', 'xlogp'] },
+    { label: 'TPSA', aliases: ['tpsa'], unit: 'Å²' },
+    { label: 'H-bond Donors', aliases: ['hbd', 'hbonddonors'] },
+    { label: 'H-bond Acceptors', aliases: ['hba', 'hbondacceptors'] },
+    { label: 'Rotatable Bonds', aliases: ['rotatable_bonds', 'rotb', 'rotatablebonds'] },
+    { label: 'Heavy Atoms', aliases: ['heavy_atoms', 'heavyatoms'] },
+    { label: 'QED', aliases: ['qed'] },
+    { label: 'Lipinski Violations', aliases: ['lipinski_violations', 'lipinskiviolations'], polarity: 'risk' }
+  ]
+}
+
+export const PROPERTY_DETAIL_PROFILE: PredictDetailProfile = {
+  key: 'property_prediction',
+  titleKey: 'predict.result.detailProfileProperty',
+  showSmiles: true,
+  showRadar: false,
+  basic: PROPERTY_BASIC,
+  sections: [],
+  radar: []
+}
+
 export const AFFINITY_DETAIL_PROFILE: PredictDetailProfile = {
   key: 'affinity',
   titleKey: 'predict.result.detailProfileAffinity',
@@ -217,6 +242,9 @@ export function resolvePredictDetailProfile(family: string | null | undefined): 
   }
   if (family === 'admet_prediction') {
     return ADMET_DETAIL_PROFILE
+  }
+  if (family === 'property_prediction') {
+    return PROPERTY_DETAIL_PROFILE
   }
   return { ...GENERIC_DETAIL_PROFILE, key: family || 'generic' }
 }

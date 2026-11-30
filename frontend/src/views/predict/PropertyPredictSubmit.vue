@@ -37,7 +37,7 @@ const props = withDefaults(
   defineProps<{
     projectIdOverride?: string
     /** 宿主直接指定初始预测类型（向导把亲和力单独做成一步时用）。 */
-    initialType?: 'admet' | 'affinity'
+    initialType?: 'admet' | 'affinity' | 'property'
     initialGroups?: PredictTaskGroup[]
   }>(),
   { projectIdOverride: '', initialType: undefined, initialGroups: undefined }
@@ -97,11 +97,15 @@ const routeTool = typeof route.query.tool === 'string' ? route.query.tool : unde
 
 // 显式 type 优先；只带 ?tool=<affinity slug> 时按模型能力族兜底推断，
 // 避免亲和力工具落到 ADMET 表单。
-function resolvePredictType(type: unknown, tool?: string): 'admet' | 'affinity' {
+function resolvePredictType(type: unknown, tool?: string): 'admet' | 'affinity' | 'property' {
   if (props.initialType) return props.initialType
   if (type === 'affinity') return 'affinity'
   if (type === 'admet') return 'admet'
-  return tool && resolveModelFamily({ slug: tool }) === 'affinity' ? 'affinity' : 'admet'
+  if (type === 'property') return 'property'
+  const family = tool ? resolveModelFamily({ slug: tool }) : null
+  if (family === 'affinity') return 'affinity'
+  if (family === 'property_prediction') return 'property'
+  return 'admet'
 }
 const routePredictType = resolvePredictType(route.query.type, routeTool)
 
@@ -134,6 +138,18 @@ const {
   initialSlug: routePredictType === 'affinity' ? routeTool : undefined
 })
 
+// 传统 CADD 描述符：内置 RDKit 工具，固定走 builtin-rdkit-properties。
+const {
+  options: propertyOptions,
+  selectedSlug: propertySlug,
+  selectedOption: propertySelected,
+  loading: propertyLoading,
+  load: loadPropertyModels
+} = useModelOptions('property_prediction', {
+  defaultSlug: 'builtin-rdkit-properties',
+  initialSlug: routePredictType === 'property' ? routeTool : undefined
+})
+
 const proteinPdbFile = ref<File | null>(null)
 const proteinPdbName = ref('')
 const ligandSdfFile = ref<File | null>(null)
@@ -141,6 +157,7 @@ const ligandSdfName = ref('')
 const ligandSmilesFile = ref<File | null>(null)
 const ligandSmilesName = ref('')
 const affinityParams = ref<ParameterValues>({})
+const propertyParams = ref<ParameterValues>({})
 
 // 亲和力的输入来源：本地上传 / 项目内已有资产（靶点结构 + 候选集）。
 const affinitySource = ref<'upload' | 'project'>('upload')
@@ -154,6 +171,7 @@ const affinityCandidateSetId = ref('')
 
 const admetSchema = computed(() => admetSelected.value?.parameterSchema ?? null)
 const affinitySchema = computed(() => affinitySelected.value?.parameterSchema ?? null)
+const propertySchema = computed(() => propertySelected.value?.parameterSchema ?? null)
 const admetMemory = useParameterMemory({
   scope: 'predict-admet',
   slug: selectedSlug,
@@ -164,6 +182,11 @@ const affinityMemory = useParameterMemory({
   slug: affinitySlug,
   schema: affinitySchema,
   omitKeys: ['sequence']
+})
+const propertyMemory = useParameterMemory({
+  scope: 'predict-property',
+  slug: propertySlug,
+  schema: propertySchema
 })
 const usesProjectSequence = computed(() => affinitySlug.value === 'boltz2-affinity-prediction' && affinitySource.value === 'project')
 const projectSequence = computed(() => proteins.value.find(item => item.id === selectedProteinId.value)?.sequence?.trim() ?? '')
@@ -229,6 +252,14 @@ watch(
   affinitySchema,
   schema => {
     affinityParams.value = affinityMemory.restore(schema).values
+  },
+  { immediate: true }
+)
+
+watch(
+  propertySchema,
+  schema => {
+    propertyParams.value = propertyMemory.restore(schema).values
   },
   { immediate: true }
 )
@@ -316,7 +347,7 @@ const previewMolecules = computed(() => {
 })
 const previewSlice = computed(() => previewMolecules.value.slice(0, 12))
 const showLivePreview = computed(() => {
-  if (predictType.value !== 'admet') return false
+  if (predictType.value !== 'admet' && predictType.value !== 'property') return false
   if (source.value === 'smiles') return true
   return source.value === 'upload' && !preuploadedFileId.value
 })
@@ -416,7 +447,9 @@ const canSubmit = computed(() => {
   if (submitting.value || !projectId.value) {
     return false
   }
-  if (validateParameters(admetSchema.value, admetParams.value).length > 0) {
+  const schema = predictType.value === 'property' ? propertySchema.value : admetSchema.value
+  const params = predictType.value === 'property' ? propertyParams.value : admetParams.value
+  if (validateParameters(schema, params).length > 0) {
     return false
   }
   if (source.value === 'upload') {
@@ -637,6 +670,7 @@ async function handleSubmit(): Promise<void> {
     await handleAffinitySubmit()
     return
   }
+  const isProperty = predictType.value === 'property'
   formError.value = ''
   const snapshot = {
     projectId: projectId.value,
@@ -645,9 +679,9 @@ async function handleSubmit(): Promise<void> {
     smilesFile: smilesFile.value,
     inlineRows: parseInlineSmiles(inlineSmiles.value).validRows,
     candidateSetId: candidateSetId.value,
-    toolSlug: selectedSlug.value,
-    schema: admetSchema.value,
-    params: { ...admetParams.value }
+    toolSlug: isProperty ? propertySlug.value : selectedSlug.value,
+    schema: isProperty ? propertySchema.value : admetSchema.value,
+    params: { ...(isProperty ? propertyParams.value : admetParams.value) }
   }
   if (!snapshot.projectId) {
     formError.value = t('predict.submit.needProjectSubmit')
@@ -670,14 +704,20 @@ async function handleSubmit(): Promise<void> {
   submitting.value = true
   try {
     const fileId = await resolveMoleculesFileId(snapshot)
-    const normalizedAdmet = normalizeParameters(snapshot.schema, snapshot.params)
-    admetMemory.persist(normalizedAdmet)
+    const normalizedParams = normalizeParameters(snapshot.schema, snapshot.params)
+    if (isProperty) {
+      propertyMemory.persist(normalizedParams)
+    } else {
+      admetMemory.persist(normalizedParams)
+    }
     const task = await submitToolTask({
       toolSlug: snapshot.toolSlug,
       projectId: snapshot.projectId,
-      name: `ADMET 性质预测 ${new Date().toISOString().slice(0, 10)}`,
-      params: normalizedAdmet,
-      standardInputUploads: { smiles_csv: fileId }
+      name: isProperty
+        ? `RDKit 分子描述符 ${new Date().toISOString().slice(0, 10)}`
+        : `ADMET 性质预测 ${new Date().toISOString().slice(0, 10)}`,
+      params: normalizedParams,
+      standardInputUploads: isProperty ? { molecules: fileId } : { smiles_csv: fileId }
     })
     message.success(t('predict.submit.success'))
     await router.push(`/tasks/${task.id}/predictions`)
@@ -694,6 +734,7 @@ onMounted(() => {
   void loadProjects()
   void loadModels()
   void loadAffinityModels()
+  void loadPropertyModels()
   void loadCandidateSets()
 })
 </script>
@@ -735,6 +776,9 @@ onMounted(() => {
         <a-radio-button value="admet" data-testid="predict-type-admet">
           {{ t('predict.submit.typeAdmet') }}
         </a-radio-button>
+        <a-radio-button value="property" data-testid="predict-type-property">
+          {{ t('predict.submit.typeProperty') }}
+        </a-radio-button>
         <a-radio-button value="affinity" data-testid="predict-type-affinity">
           {{ t('predict.submit.typeAffinity') }}
         </a-radio-button>
@@ -750,6 +794,16 @@ onMounted(() => {
         :disabled="submitting"
       />
     </a-card>
+    <a-card v-else-if="predictType === 'property'" class="predict-submit__card" :title="t('design.modelSelect.label')">
+      <ModelSelect v-model="propertySlug" :options="propertyOptions" :loading="propertyLoading" />
+      <ModelParameterForm
+        v-if="propertySchema"
+        v-model="propertyParams"
+        :schema="propertySchema"
+        :disabled="submitting"
+      />
+      <p class="predict-submit__hint">{{ t('predict.submit.propertyHint') }}</p>
+    </a-card>
     <a-card v-else class="predict-submit__card" :title="t('design.modelSelect.label')">
       <ModelSelect v-model="affinitySlug" :options="affinityOptions" :loading="affinityLoading" />
       <ModelParameterForm
@@ -761,7 +815,7 @@ onMounted(() => {
       />
     </a-card>
 
-    <a-card v-if="predictType === 'admet'" class="predict-submit__card" :title="t('predict.submit.source')">
+    <a-card v-if="predictType === 'admet' || predictType === 'property'" class="predict-submit__card" :title="t('predict.submit.source')">
       <a-radio-group v-model:value="source" button-style="solid">
         <a-radio-button value="upload" data-testid="predict-submit-source-upload">
           {{ t('predict.submit.sourceUpload') }}
