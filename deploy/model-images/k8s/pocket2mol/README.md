@@ -5,17 +5,21 @@
 | 文件 | 用途 | 耗时 |
 |---|---|---|
 | `Dockerfile` | 完整镜像：conda 环境 + 模型代码 + 权重 | 十几分钟 |
-| `Dockerfile.adaptor` | 只替换 `platform_adaptor/`（后处理脚本） | 几秒 |
+| `Dockerfile.adaptor` | 替换 `platform_adaptor/` 并同步模型补丁（并行分批 + 每路绑核） | 几秒 |
 
-`Dockerfile` 没有改动，仍按原方式构建。日常只改「结果后处理」时用增量方式，
+`Dockerfile` 没有改动，仍按原方式构建。日常只改「结果后处理」或模型补丁时用增量方式，
 避免为了一个脚本重建整包。
+
+增量构建会自动执行 `model-images/pocket2mol/patches/patch_batch_size.py`：把
+`batch_size` 拆成多路并行采样进程、每路按 CPU 亲和性绑单核（上游 README 推荐）。
+补丁**不改**上游采样默认值——`beam_size` 保持 300、`max_steps` 保持 50。
 
 ## 前置条件（在 4090 服务器上）
 
 - 已有完整镜像并推送到内网 registry，例如
   `127.0.0.1:30500/aidd/compute-pocket2mol@sha256:82481106...`。
 - 能访问该 registry（`docker login 127.0.0.1:30500`，如需要）。
-- 构建上下文是 `deploy/kubernetes/model-image-template/`，因为适配层目录就在它下面。
+- 构建上下文是 `deploy/`（包含 `kubernetes/model-image-template/platform_adaptor/` 与 `model-images/pocket2mol/patches/`）。
 
 ## 增量构建
 
@@ -26,7 +30,7 @@ docker build \
   -f deploy/model-images/k8s/pocket2mol/Dockerfile.adaptor \
   --build-arg BASE_IMAGE=127.0.0.1:30500/aidd/compute-pocket2mol@sha256:<base-digest> \
   -t 127.0.0.1:30500/aidd/compute-pocket2mol:adaptor-$(git rev-parse --short HEAD) \
-  deploy/kubernetes/model-image-template
+  deploy
 ```
 
 默认 `BASE_IMAGE` 已写死在 `Dockerfile.adaptor` 里，不传 `--build-arg` 也能构建。

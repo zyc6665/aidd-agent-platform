@@ -10,6 +10,11 @@
 `ceil(num_samples / batch_size)` 个分子、种子依次偏移，最后合并结果。
 本补丁实现的就是这件事，并把它作为参数 `batch_size` 暴露出去。
 
+采样阶段本身不做多线程：每一路进程再按 `taskset_cpus`（未配置时按任务 ID
+从可用 CPU 里自动分配）绑定单核——上游 README 明确推荐采样时用 `taskset -c`
+绑一个核，实测比多核调度更快。**不修改上游采样默认参数**（`beam_size` 保持
+300、`max_steps` 保持 50），避免模型输出分布被构建期悄悄改掉。
+
 用法（在模型目录下执行）：
 
     python3 patch_batch_size.py /opt/aidd/Pocket2Mol-main
@@ -93,6 +98,81 @@ NEW_ENV_TAIL = '''            "POCKET2MOL_CONFIG": config_out,
             "POCKET2MOL_BATCH_COUNT": batch_count,
             "POCKET2MOL_BATCH_CONFIGS": " ".join(batch_configs),
             "POCKET2MOL_BATCH_OUTDIRS": " ".join(batch_outdirs),'''
+
+OLD_PREPARE_METADATA_HEAD = '''    metadata = {'''
+NEW_PREPARE_METADATA_HEAD = '''    taskset_cpus = resolve_taskset_cpus(taskset_cpu, batch_count, seed_key=str(getattr(args, "task_id", "") or ""))
+    effective_taskset_cpu = (
+        "off"
+        if taskset_cpu.lower() in {"off", "none", "false", "disabled"}
+        else ",".join(dict.fromkeys(taskset_cpus))
+    )
+
+    metadata = {'''
+
+OLD_METADATA_TASKSET = '''        "taskset_cpu": taskset_cpu,'''
+NEW_METADATA_TASKSET = '''        "taskset_cpu": effective_taskset_cpu,
+        "taskset_cpus": taskset_cpus,'''
+
+OLD_SHELL_TASKSET = '''            "POCKET2MOL_TASKSET_CPU": taskset_cpu,'''
+NEW_SHELL_TASKSET = '''            "POCKET2MOL_TASKSET_CPU": "" if effective_taskset_cpu == "off" else effective_taskset_cpu,
+            "POCKET2MOL_TASKSET_CPUS": " ".join(taskset_cpus),'''
+
+TASKSET_HELPERS = '''def _parse_cpu_list(spec: str) -> list[str]:
+    """解析逗号/区间 CPU 列表（如 ``0,2-3`` -> ``['0', '2', '3']``），去重保序。"""
+    cpus: list[str] = []
+    seen: set[int] = set()
+    for chunk in spec.split(","):
+        part = chunk.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_str, end_str = part.split("-", 1)
+            start_cpu, end_cpu = int(start_str), int(end_str)
+            if start_cpu < 0 or end_cpu < start_cpu:
+                raise ValueError(f"invalid CPU range: {part!r}")
+            items = range(start_cpu, end_cpu + 1)
+        else:
+            cpu_id = int(part)
+            if cpu_id < 0:
+                raise ValueError(f"invalid CPU id: {part!r}")
+            items = (cpu_id,)
+        for cpu_id in items:
+            if cpu_id not in seen:
+                seen.add(cpu_id)
+                cpus.append(str(cpu_id))
+    if not cpus:
+        raise ValueError(f"empty CPU spec: {spec!r}")
+    return cpus
+
+
+def _allowed_cpus() -> list[str]:
+    """返回当前容器/cgroup 实际允许使用的 CPU 列表。"""
+    if hasattr(os, "sched_getaffinity"):
+        allowed = sorted(os.sched_getaffinity(0))
+        if allowed:
+            return [str(cpu_id) for cpu_id in allowed]
+    count = os.cpu_count() or 1
+    return [str(cpu_id) for cpu_id in range(count)]
+
+
+def resolve_taskset_cpus(raw_spec: str, batch_count: int, seed_key: str = "") -> list[str]:
+    """为每路并行采样进程分配一个独立 CPU 核；``off/none/false/disabled`` 显式关闭。"""
+    spec = str(raw_spec or "").strip()
+    if spec.lower() in {"off", "none", "false", "disabled"}:
+        return []
+    if spec:
+        pool = _parse_cpu_list(spec)
+        return [pool[index % len(pool)] for index in range(batch_count)]
+    pool = _allowed_cpus()
+    offset = 0
+    if seed_key and len(pool) > 1:
+        import hashlib
+
+        offset = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+    return [pool[(offset + index) % len(pool)] for index in range(batch_count)]
+
+
+def batch_run_dirs(sample_outdir: Path) -> list[Path]:'''
 
 OLD_FINALIZE_HEAD = '''    run_dir = newest_run_dir(sample_outdir)
     sdf_dir = run_dir / "SDF"
@@ -241,6 +321,60 @@ else
   fi
 fi'''
 
+FINAL_RUN_SH_BLOCK = '''BATCH_COUNT="${POCKET2MOL_BATCH_COUNT:-1}"
+read -r -a BATCH_CONFIGS <<< "${POCKET2MOL_BATCH_CONFIGS:-${POCKET2MOL_CONFIG}}"
+read -r -a BATCH_OUTDIRS <<< "${POCKET2MOL_BATCH_OUTDIRS:-${POCKET2MOL_SAMPLE_OUTDIR}}"
+read -r -a BATCH_TASKSET_CPUS <<< "${POCKET2MOL_TASKSET_CPUS:-}"
+
+echo "[platform_run] batch_count=${BATCH_COUNT} taskset_cpus=${POCKET2MOL_TASKSET_CPUS:-auto}"
+
+run_batch() {
+  local index="$1"
+  local config="${BATCH_CONFIGS[$index]}"
+  local outdir="${BATCH_OUTDIRS[$index]}"
+  local taskset_cpu="${BATCH_TASKSET_CPUS[$index]:-${POCKET2MOL_TASKSET_CPU:-}}"
+  mkdir -p "${outdir}"
+  echo "[platform_run] batch ${index}: config=${config} outdir=${outdir}"
+  export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+  local cmd=(
+    "${MODEL_PYTHON}"
+    "${MODEL_ROOT}/sample_for_pdb.py"
+    --pdb_path "${POCKET2MOL_PDB_PATH}"
+    --center "${POCKET2MOL_CENTER}"
+    --bbox_size "${POCKET2MOL_BBOX_SIZE}"
+    --config "${config}"
+    --device "${POCKET2MOL_RUNTIME_DEVICE}"
+    --outdir "${outdir}"
+  )
+  if [[ -n "${taskset_cpu}" ]] && command -v taskset >/dev/null 2>&1; then
+    echo "[platform_run] batch ${index} taskset_cpu=${taskset_cpu}"
+    taskset -c "${taskset_cpu}" "${cmd[@]}"
+  else
+    "${cmd[@]}"
+  fi
+}
+
+if [[ "${BATCH_COUNT}" -le 1 ]]; then
+  run_batch 0
+else
+  # 多批并行：任一失败都要让整个任务失败，否则会拿到「少了几批」的结果却显示成功。
+  pids=()
+  for ((i = 0; i < BATCH_COUNT; i++)); do
+    run_batch "${i}" &
+    pids+=("$!")
+  done
+  failed=0
+  for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
+      failed=1
+    fi
+  done
+  if [[ "${failed}" -ne 0 ]]; then
+    echo "One or more sampling batches failed" >&2
+    exit 1
+  fi
+fi'''
+
 
 def replace_once(text: str, old: str, new: str, label: str) -> str:
     if text.count(old) != 1:
@@ -278,15 +412,28 @@ def main() -> int:
         raise SystemExit("[patch] 合并 SMILES 段缺失且无法识别，请人工检查")
     if OLD_ARTIFACT_LOG in py_text:
         py_text = replace_once(py_text, OLD_ARTIFACT_LOG, NEW_ARTIFACT_LOG, "逐批 log artifact")
+    if "def resolve_taskset_cpus(" not in py_text:
+        py_text = replace_once(
+            py_text,
+            "def batch_run_dirs(sample_outdir: Path) -> list[Path]:",
+            TASKSET_HELPERS,
+            "taskset CPU 分配辅助函数",
+        )
+        py_text = replace_once(py_text, OLD_PREPARE_METADATA_HEAD, NEW_PREPARE_METADATA_HEAD, "prepare taskset_cpus 计算")
+        py_text = replace_once(py_text, OLD_METADATA_TASKSET, NEW_METADATA_TASKSET, "metadata taskset_cpus")
+        py_text = replace_once(py_text, OLD_SHELL_TASKSET, NEW_SHELL_TASKSET, "shell env taskset_cpus")
     platform_py.write_text(py_text, encoding="utf-8")
 
     sh_text = run_sh.read_text(encoding="utf-8")
     if OLD_RUN_SH_BLOCK in sh_text:
-        sh_text = replace_once(sh_text, OLD_RUN_SH_BLOCK, NEW_RUN_SH_BLOCK, "platform_run.sh 并行采样")
+        sh_text = replace_once(sh_text, OLD_RUN_SH_BLOCK, FINAL_RUN_SH_BLOCK, "platform_run.sh 并行采样与单核绑定")
         run_sh.write_text(sh_text, encoding="utf-8")
-    elif "POCKET2MOL_BATCH_COUNT" not in sh_text:
-        raise SystemExit("[patch] platform_run.sh 既没有旧采样块也没有 batch 支持，请人工检查")
-    print("[patch] 完成：batch_size（并行采样批数）已接入 prepare / platform_run.sh / finalize")
+    elif NEW_RUN_SH_BLOCK in sh_text:
+        sh_text = replace_once(sh_text, NEW_RUN_SH_BLOCK, FINAL_RUN_SH_BLOCK, "platform_run.sh 升级逐批绑核")
+        run_sh.write_text(sh_text, encoding="utf-8")
+    elif "POCKET2MOL_TASKSET_CPUS" not in sh_text:
+        raise SystemExit("[patch] platform_run.sh 既没有可升级的采样块也没有逐批绑核支持，请人工检查")
+    print("[patch] 完成：batch_size / 每路 taskset 单核绑定已接入 prepare / platform_run.sh / finalize")
     return 0
 
 
