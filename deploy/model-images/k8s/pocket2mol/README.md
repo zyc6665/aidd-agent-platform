@@ -101,3 +101,23 @@ docker image inspect 127.0.0.1:30500/aidd/compute-pocket2mol:adaptor-<rev> \
 把输出的 `@sha256:...` 记下来。`backend/app/execution/adapters/kubernetes_manifest.py`
 要求镜像以 digest 引用（`docs/07 §3.6`）：更新平台里的 pocket2mol 镜像引用属于
 **契约/部署层改动**，需要由 P1 单独提迁移 PR，不要混进本目录的适配层改动。
+
+### 独立复核 registry 里的 digest
+
+私有 registry 的 digest 不能只信构建日志，可以在 4090 上直接向 registry 要
+manifest 头（registry 是 HTTP，注意用 `127.0.0.1` 绕开 HTTPS 重定向）：
+
+```bash
+curl -sSI \
+  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  http://127.0.0.1:30500/v2/aidd/compute-pocket2mol/manifests/adaptor-<rev> \
+  | grep -i docker-content-digest
+```
+
+输出的 `Docker-Content-Digest` 应与 `docker image inspect ... --format '{{index .RepoDigests 0}}'`
+以及迁移里写的 `NEW_DIGEST` 逐字一致。装了 buildx 的机器也可以：
+
+```bash
+docker buildx imagetools inspect \
+  127.0.0.1:30500/aidd/compute-pocket2mol:adaptor-<rev>
+```

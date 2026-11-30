@@ -24,23 +24,27 @@ def _load_migration_module(filename: str):
     return module
 
 
+def _assert_image_digest(config: dict, digest: str) -> None:
+    """断言所有镜像引用点（顶层、primary/fallback、variants）都指向 digest。"""
+    assert config["image"].endswith(f"@{digest}")
+    manifest = config["tool_package_manifest"]
+    for slot in ("primary", "fallback"):
+        entry = manifest["runtime"]["artifacts"][slot]
+        assert entry["image_digest"] == digest
+        assert entry["image"].endswith(f"@{digest}")
+    for variant in manifest["variants"]:
+        if variant.get("image"):
+            assert variant["image"].endswith(f"@{digest}")
+
+
 def test_seeded_config_pins_rebuilt_adaptor_digest() -> None:
     module = _load_migration_module("20261201_01_pocket2mol_taskset_digest.py")
     specs = {spec.slug: spec for spec in build_platform_tool_specs()}
 
     spec = specs[module.SLUG]
-    config = spec.config
-    assert config["image"].endswith(f"@{module.NEW_DIGEST}")
+    _assert_image_digest(spec.config, module.NEW_DIGEST)
     assert spec.version == module.NEW_VERSION
     assert spec.changelog == module.NEW_CHANGELOG
-    manifest = config["tool_package_manifest"]
-    for slot in ("primary", "fallback"):
-        entry = manifest["runtime"]["artifacts"][slot]
-        assert entry["image_digest"] == module.NEW_DIGEST
-        assert entry["image"].endswith(f"@{module.NEW_DIGEST}")
-    for variant in manifest["variants"]:
-        if variant.get("image"):
-            assert variant["image"].endswith(f"@{module.NEW_DIGEST}")
 
 
 def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
@@ -52,6 +56,7 @@ def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     seeded_config = {
         "image": f"10.202.2.228:30500/aidd/compute-pocket2mol@{curr_mod.OLD_DIGEST}",
+        "description": f"built from {curr_mod.OLD_DIGEST}",
         "tool_package_manifest": {
             "runtime": {
                 "artifacts": {
@@ -110,8 +115,10 @@ def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
             row_up = conn.execute(
                 sa.text("SELECT version, changelog, config FROM tool_versions WHERE id='v1'")
             ).one()
-            assert curr_mod.NEW_DIGEST in row_up[2]
-            assert curr_mod.OLD_DIGEST not in row_up[2]
+            config_up = json.loads(row_up[2])
+            _assert_image_digest(config_up, curr_mod.NEW_DIGEST)
+            # 自由文本里出现的旧 digest 不应被替换，证明改写是按字段而不是整串。
+            assert config_up["description"] == f"built from {curr_mod.OLD_DIGEST}"
             assert row_up[0] == curr_mod.NEW_VERSION
             assert row_up[1] == curr_mod.NEW_CHANGELOG
 
@@ -119,8 +126,9 @@ def test_migration_upgrade_and_downgrade_round_trip(tmp_path) -> None:
             row_down = conn.execute(
                 sa.text("SELECT version, changelog, config FROM tool_versions WHERE id='v1'")
             ).one()
-            assert curr_mod.OLD_DIGEST in row_down[2]
-            assert curr_mod.NEW_DIGEST not in row_down[2]
+            config_down = json.loads(row_down[2])
+            _assert_image_digest(config_down, curr_mod.OLD_DIGEST)
+            assert config_down["description"] == f"built from {curr_mod.OLD_DIGEST}"
             assert row_down[0] == curr_mod.PREV_VERSION
             assert row_down[1] == curr_mod.OLD_CHANGELOG
         finally:

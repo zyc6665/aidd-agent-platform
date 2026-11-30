@@ -57,6 +57,55 @@ def _has_tables(bind) -> bool:
     return {"tools", "tool_versions"}.issubset(names)
 
 
+def _replace_digest_in_config(config_text: str, source: str, target: str) -> tuple[str, bool]:
+    """只替换镜像引用字段里的 digest，不碰描述等自由文本。
+
+    早期实现对整个 config JSON 做 ``str.replace``；一旦有人在 changelog、description
+    或参数说明里写了旧 digest，也会被顺带替换。这里按已知字段逐个改写，返回
+    ``(新 JSON 文本, 是否有改动)``，字段布局与顺序保持不变。
+    """
+    try:
+        config = json.loads(config_text)
+    except (TypeError, ValueError):
+        return config_text, False
+    if not isinstance(config, dict):
+        return config_text, False
+
+    changed = False
+
+    def swap(value):
+        nonlocal changed
+        if isinstance(value, str) and source in value:
+            changed = True
+            return value.replace(source, target)
+        return value
+
+    if "image" in config:
+        config["image"] = swap(config["image"])
+
+    manifest = config.get("tool_package_manifest")
+    if isinstance(manifest, dict):
+        runtime = manifest.get("runtime")
+        if isinstance(runtime, dict):
+            artifacts = runtime.get("artifacts")
+            if isinstance(artifacts, dict):
+                for slot in ("primary", "fallback"):
+                    entry = artifacts.get(slot)
+                    if isinstance(entry, dict):
+                        for key in ("image", "image_digest"):
+                            if key in entry:
+                                entry[key] = swap(entry[key])
+        variants = manifest.get("variants")
+        if isinstance(variants, list):
+            for variant in variants:
+                if isinstance(variant, dict) and "image" in variant:
+                    variant["image"] = swap(variant["image"])
+
+    if not changed:
+        return config_text, False
+    return json.dumps(config, ensure_ascii=False), True
+
+
 def _rewrite(bind, *, forward: bool) -> None:
     row = bind.execute(
         sa.text(
@@ -70,9 +119,9 @@ def _rewrite(bind, *, forward: bool) -> None:
         return
 
     version_id = str(row[0])
-    config = _as_json_text(row[1])
     source, target = (OLD_DIGEST, NEW_DIGEST) if forward else (NEW_DIGEST, OLD_DIGEST)
-    if source not in config:
+    config, changed = _replace_digest_in_config(_as_json_text(row[1]), source, target)
+    if not changed:
         return
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -86,7 +135,7 @@ def _rewrite(bind, *, forward: bool) -> None:
             "id": version_id,
             "version": NEW_VERSION if forward else PREV_VERSION,
             "changelog": NEW_CHANGELOG if forward else OLD_CHANGELOG,
-            "config": config.replace(source, target),
+            "config": config,
             "now": now,
         },
     )
