@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
@@ -35,7 +36,12 @@ from app.services.workflow_run_input_sources import (
     resolve_workflow_input_sources,
 )
 from app.tool_packages.config_resolver import tool_package_manifest_data
-from app.tools.schema_validator import SchemaValidationError, ToolSchemaValidator
+from app.tools.schema_validator import (
+    SchemaValidationError,
+    ToolSchemaValidator,
+    resolve_local_schema_ref,
+    schema_accepts_null,
+)
 
 
 RunSurface = Literal["tool_detail", "standalone_node", "workflow_node", "agent_plan"]
@@ -206,26 +212,143 @@ async def prepare_run(db: AsyncSession, *, input: RunPreparationInput) -> Prepar
 
 
 def _parameters_schema(tool_version: Any) -> dict[str, Any] | None:
-    """Return the run-time parameter schema for the exact tool version, if any."""
+    """Return the run-time parameter schema for the exact tool version, if any.
+
+    The version config is authoritative whenever it carries a schema—including
+    an intentionally strict empty one (``{properties: {}, additionalProperties:
+    false}``).  The tool-package manifest is only a fallback for legacy versions
+    that never copied the schema into ``config``.
+    """
     if tool_version is None:
         return None
     config = tool_version_config(tool_version)
+    schema = config.get("parameters_schema")
+    if isinstance(schema, dict):
+        return schema
     manifest = tool_package_manifest_data(config) or {}
-    candidates: list[Any] = [
-        config.get("parameters_schema"),
-        manifest.get("parameters_schema"),
-    ]
-    fallback: dict[str, Any] | None = None
-    for schema in candidates:
-        if not isinstance(schema, dict):
-            continue
-        properties = schema.get("properties")
-        if isinstance(properties, dict) and properties:
-            return schema
-        # 空 properties 也是有效契约（例如 additionalProperties: false 的
-        # “不接受任何参数”），不能因为没字段就跳过校验。
-        fallback = fallback or schema
-    return fallback
+    manifest_schema = manifest.get("parameters_schema")
+    return manifest_schema if isinstance(manifest_schema, dict) else None
+
+
+def parameters_schema_for_version(tool_version: Any) -> dict[str, Any] | None:
+    """Public accessor for the schema a task created with this version validates against."""
+    return _parameters_schema(tool_version)
+
+
+def _schema_declares_parameter(
+    schema: Any,
+    key: str,
+    *,
+    root: dict[str, Any] | None = None,
+    visited: set[str] | None = None,
+) -> bool:
+    """Return whether a schema declares ``key`` anywhere it constrains instances.
+
+    Platform-injected keys must only be exempt from validation when the tool
+    contract does not mention them.  A schema may declare a colliding name
+    through ``$ref``, ``allOf``/``anyOf``/``oneOf`` branches, or
+    ``patternProperties``; missing those forms silently strips a value the
+    contract requires.
+    """
+    if not isinstance(schema, dict):
+        return False
+    if root is None:
+        root = schema
+    if visited is None:
+        visited = set()
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#") and ref != "#" and ref not in visited:
+        visited.add(ref)
+        try:
+            target = resolve_local_schema_ref(root, ref)
+        except (KeyError, ValueError, IndexError):
+            target = None
+        if isinstance(target, dict) and _schema_declares_parameter(
+            target,
+            key,
+            root=root,
+            visited=visited,
+        ):
+            return True
+    properties = schema.get("properties")
+    if isinstance(properties, dict) and key in properties:
+        return True
+    pattern_properties = schema.get("patternProperties")
+    if isinstance(pattern_properties, dict):
+        for pattern in pattern_properties:
+            try:
+                if re.search(str(pattern), key):
+                    return True
+            except re.error:
+                continue
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list) and any(
+            _schema_declares_parameter(branch, key, root=root, visited=visited)
+            for branch in branches
+            if isinstance(branch, dict)
+        ):
+            return True
+    return False
+
+
+def schema_declares_parameter(schema: Any, key: str) -> bool:
+    """Public accessor for surfaces deciding whether a key belongs to the contract."""
+    return _schema_declares_parameter(schema, key)
+
+
+def _schema_allows_null(schema: Any, *, root: dict[str, Any] | None = None) -> bool:
+    """Return whether ``null`` is a valid instance for this schema.
+
+    Delegated to the same offline Draft-07 validator used to enforce the
+    contract, so ``$ref`` targets, ``oneOf`` exclusivity, and ``allOf``
+    intersections are evaluated exactly instead of approximated.  ``root`` is
+    required for field schemas that reference the document's ``definitions``.
+    """
+    return schema_accepts_null(schema, root=root)
+
+
+def _unconditionally_required_names(
+    schema: Any,
+    *,
+    root: dict[str, Any] | None = None,
+    visited: set[str] | None = None,
+) -> set[str]:
+    """Collect ``required`` names that apply to every valid instance.
+
+    ``allOf`` combines schemas with AND, so a ``required`` declared in any
+    branch (or behind a local ``$ref``) is unconditional.  ``anyOf``/``oneOf``
+    requirements are conditional and deliberately ignored: treating them as
+    unconditional would reject valid instances.
+    """
+    if not isinstance(schema, dict):
+        return set()
+    if root is None:
+        root = schema
+    if visited is None:
+        visited = set()
+    names: set[str] = set()
+    required = schema.get("required")
+    if isinstance(required, list):
+        names.update(str(name) for name in required)
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#") and ref != "#" and ref not in visited:
+        visited.add(ref)
+        try:
+            target = resolve_local_schema_ref(root, ref)
+        except (KeyError, ValueError, IndexError):
+            target = None
+        if isinstance(target, dict):
+            names.update(
+                _unconditionally_required_names(target, root=root, visited=visited)
+            )
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for branch in all_of:
+            names.update(
+                _unconditionally_required_names(branch, root=root, visited=visited)
+            )
+    return names
 
 
 def _platform_parameter_keys(
@@ -238,12 +361,11 @@ def _platform_parameter_keys(
     validated like any other parameter, even if its name collides with a
     platform-injected routing/loop/map key.
     """
-    properties = schema.get("properties")
-    declared = properties if isinstance(properties, dict) else {}
     return {
         key
         for key in params
-        if key in _PLATFORM_INJECTED_PARAM_KEYS and key not in declared
+        if key in _PLATFORM_INJECTED_PARAM_KEYS
+        and not _schema_declares_parameter(schema, key)
     }
 
 
@@ -252,27 +374,43 @@ def _normalized_parameters(schema: dict[str, Any], params: dict[str, Any]) -> di
 
     - Platform-injected routing/loop/map keys are never user parameters unless
       the schema declares them.
-    - ``null`` is dropped only for declared optional properties: optional form
-      fields submit null when cleared, but a required null must still fail and
-      an unknown null key must still trip ``additionalProperties``.
+    - ``null`` is dropped only for top-level optional properties whose schema
+      does not accept null: optional form fields submit null when cleared, but
+      a required null must still fail, a null the schema explicitly allows
+      (``type: [..., "null"]``) must be preserved, and an unknown null key must
+      still trip ``additionalProperties``.  Nested object values are validated
+      as-is.
     - Declared defaults are applied for absent keys, matching the UI form and
-      allowing schemas that mark a defaulted field as required.
+      allowing schemas that mark a defaulted field as required.  A ``null``
+      default is only materialized when the field schema accepts null;
+      otherwise it would validate the same absent value twice.
     """
     properties = schema.get("properties")
     properties = properties if isinstance(properties, dict) else {}
-    required = schema.get("required")
-    required_names = set(required) if isinstance(required, list) else set()
+    required_names = _unconditionally_required_names(schema)
     platform_keys = _platform_parameter_keys(schema, params)
     instance: dict[str, Any] = {}
     for key, value in params.items():
         if key in platform_keys:
             continue
-        if value is None and key in properties and key not in required_names:
+        field_schema = properties.get(key)
+        if (
+            value is None
+            and key in properties
+            and key not in required_names
+            and not _schema_allows_null(field_schema, root=schema)
+        ):
             continue
         instance[key] = value
     for key, field_schema in properties.items():
-        if key not in instance and isinstance(field_schema, dict) and "default" in field_schema:
-            instance[key] = copy.deepcopy(field_schema["default"])
+        if key in instance or not isinstance(field_schema, dict):
+            continue
+        if "default" not in field_schema:
+            continue
+        default = field_schema["default"]
+        if default is None and not _schema_allows_null(field_schema, root=schema):
+            continue
+        instance[key] = copy.deepcopy(default)
     return instance
 
 
@@ -301,6 +439,16 @@ def _validate_parameters_schema(tool_version: Any, params: dict[str, Any]) -> No
     params.clear()
     params.update(platform_params)
     params.update(instance)
+
+
+def validate_parameters_schema(tool_version: Any, params: dict[str, Any]) -> None:
+    """Validate and normalize ``params`` in place against ``tool_version``'s schema.
+
+    Workflow map/loop schedulers assemble per-item parameters after the shared
+    preparation pass; they must re-validate those exact parameters (not only the
+    placeholder used for the shared pass) before scheduling any sub-task.
+    """
+    _validate_parameters_schema(tool_version, params)
 
 
 async def _include_legacy_input_files(

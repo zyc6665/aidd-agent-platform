@@ -297,7 +297,10 @@ async def test_waiting_node_task_rejected_marks_node_failed(
     assert task is None
     assert state["status"] == "failure"
     assert state["error_message"] == "并发 DCU 已达上限 2"
-    assert run.status == "failure"
+    # Node failure is recorded here; the scheduler converges the run (skipping
+    # downstream nodes) once every node is terminal, so the run stays active
+    # in case another branch still has tasks in flight.
+    assert run.status == "waiting_task"
 
 
 @pytest.mark.asyncio

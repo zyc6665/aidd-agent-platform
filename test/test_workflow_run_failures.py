@@ -35,6 +35,8 @@ def test_mark_workflow_node_failed_updates_state_and_run():
     assert state["missing_outputs"] == missing_outputs
     assert "finished_at" in state
     assert node_states["score"] is state
-    assert run.status == "failure"
-    assert run.error_message == "missing output"
-    assert run.finished_at is not None
+    # The run may still have tasks in flight on other branches; only the
+    # scheduler converges run status once every node is terminal.
+    assert run.status == "waiting_task"
+    assert run.error_message is None
+    assert run.finished_at is None

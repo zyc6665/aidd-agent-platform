@@ -116,6 +116,69 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
     assert node_states["score"]["tool_version"]["version"] == "1.0.0"
 
 
+@pytest.mark.asyncio
+async def test_schedule_workflow_node_records_actually_loaded_version(monkeypatch):
+    """仅有旧版 tool_version_id、没有快照时，节点状态要记录实际加载版本的标签。"""
+    tool = SimpleNamespace(id="tool-1", slug="score", current_version_id=None)
+
+    async def fake_load(db, *, node):
+        return tool
+
+    loaded = SimpleNamespace(id="version-1", version="1.0.0", config={})
+
+    async def fake_load_version(db, *, tool, resolved_version_id):
+        assert resolved_version_id == "version-1"
+        return loaded
+
+    async def fake_prepare(db, **kwargs):
+        return SimpleNamespace(
+            binding_decisions={},
+            ready=True,
+            file_ids=[],
+            input_bindings={},
+            params=kwargs["params"],
+            standard_input_uploads={},
+        )
+
+    async def fake_find(db, **kwargs):
+        return None
+
+    captured: dict = {}
+
+    async def fake_schedule_task(**kwargs):
+        captured["task_data"] = kwargs["task_data"]
+        return SimpleNamespace(id="task-actual")
+
+    monkeypatch.setattr(scheduler_mod, "load_available_workflow_tool", fake_load)
+    monkeypatch.setattr(scheduler_mod, "load_resolved_tool_version", fake_load_version)
+    monkeypatch.setattr(scheduler_mod, "prepare_workflow_node_run", fake_prepare)
+    monkeypatch.setattr(scheduler_mod, "find_existing_workflow_node_task", fake_find)
+
+    node_states = {"score": {"status": "pending", "tool_version_id": "version-1"}}
+    created = await schedule_workflow_node(
+        None,
+        current_user=None,
+        run=SimpleNamespace(
+            id="run-1",
+            name="Legacy Snapshot Run",
+            workflow_definition_id="workflow-1",
+            project_id=None,
+            input_files={},
+        ),
+        node_id="score",
+        node={"id": "score", "kind": "tool", "tool_id": "tool-1", "tool_slug": "score"},
+        node_states=node_states,
+        schedule_task_fn=fake_schedule_task,
+    )
+
+    assert created is True
+    # The legacy id carried no label; the state must show the version that was
+    # actually loaded and validated, not a null label.
+    assert node_states["score"]["tool_version_id"] == "version-1"
+    assert node_states["score"]["tool_version"] == {"id": "version-1", "version": "1.0.0"}
+    assert captured["task_data"].tool_version_id == "version-1"
+
+
 def _stub_prepare():
     async def fake_prepare(db, **kwargs):
         return SimpleNamespace(

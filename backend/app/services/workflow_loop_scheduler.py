@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.common.exceptions import QuotaExceededException
 from app.common.time import utcnow_iso
 from app.models.tasks import Task, TaskStatus
 from app.models.users import User
@@ -52,15 +53,24 @@ async def schedule_loop_node(
         state["loop_history"] = []
 
     iteration = state["loop_iteration"]
+    attempt = _workflow_node_attempt(state)
 
-    scheduled = False
+    # Validate and prepare every body node that still needs scheduling BEFORE
+    # submitting any task.  A bad parameter contract on the second body node
+    # used to fail the loop after the first task was already queued, leaving
+    # sub-tasks that the (never-persisted) loop state did not track.
+    #
+    # Each plan carries its own tool: a loop body may contain several different
+    # tools, and using the last iterated body's tool for every submission
+    # silently ran the wrong tool for all but the final node.
+    plans: list[tuple[str, str, Any, Any, Any]] = []
     for body_node in body:
         body_node_id = body_node.get("id")
         sub_node_id = f"{node_id}/{body_node_id}[{iteration}]"
         body_states: dict[str, Any] = state.setdefault("loop_body_states", {})
         existing = body_states.get(body_node_id, {})
 
-        if existing.get("status") in ("waiting_task", "running", "success", "failure"):
+        if existing.get("status") in ("pending", "waiting_task", "running", "success", "failure"):
             continue
 
         tool = await load_available_workflow_tool(db, node=body_node)
@@ -76,6 +86,7 @@ async def schedule_loop_node(
             "workflow_node_id": str(sub_node_id),
             "workflow_definition_id": str(run.workflow_definition_id),
             "workflow_node_type": "loop_body",
+            "workflow_node_attempt": attempt,
             "loop_iteration": iteration,
         }
 
@@ -110,14 +121,20 @@ async def schedule_loop_node(
             )
             node_states[node_id] = state
             return False
+        plans.append((body_node_id, sub_node_id, prepared, resolved_version_id, tool))
+
+    scheduled = False
+    body_states = state.setdefault("loop_body_states", {})
+    for body_node_id, sub_node_id, prepared, resolved_version_id, plan_tool in plans:
+        node_params = prepared.params
         state["input_file_ids"] = prepared.file_ids
         state["input_bindings"] = prepared.input_bindings
-        node_params = prepared.params
 
         existing_task = await find_existing_workflow_node_task(
             db,
             run_id=str(run.id),
             node_id=str(sub_node_id),
+            attempt=attempt,
         )
 
         if existing_task:
@@ -128,25 +145,34 @@ async def schedule_loop_node(
             scheduled = True
             continue
 
-        task = await schedule_task_fn(
-            db=db,
-            current_user=current_user,
-            task_data=TaskCreate(
-                name=f"Workflow {run.name} - {sub_node_id}",
-                project_id=run.project_id,
-                tool_id=tool.id,
-                tool_version_id=resolved_version_id,
-                params=node_params,
-                file_ids=list(prepared.file_ids),
-                input_bindings=prepared.input_bindings,
-                standard_input_uploads=prepared.standard_input_uploads,
-            ),
-        )
+        try:
+            task = await schedule_task_fn(
+                db=db,
+                current_user=current_user,
+                task_data=TaskCreate(
+                    name=f"Workflow {run.name} - {sub_node_id}",
+                    project_id=run.project_id,
+                    tool_id=plan_tool.id,
+                    tool_version_id=resolved_version_id,
+                    params=node_params,
+                    file_ids=list(prepared.file_ids),
+                    input_bindings=prepared.input_bindings,
+                    standard_input_uploads=prepared.standard_input_uploads,
+                ),
+            )
+        except QuotaExceededException:
+            # As with map items: a mid-batch rejection must not discard the
+            # body tasks already submitted by this pass.
+            if scheduled or body_states:
+                break
+            raise
 
         body_states[body_node_id] = {
             "task_id": task.id,
             "status": "waiting_task",
         }
+        state["loop_body_states"] = body_states
+        node_states[node_id] = state
         scheduled = True
 
     state["loop_body_states"] = body_states
@@ -158,6 +184,14 @@ async def schedule_loop_node(
 
     node_states[node_id] = state
     return scheduled
+
+
+def _workflow_node_attempt(state: dict[str, Any]) -> int:
+    """Return the retry attempt the loop node is currently on."""
+    try:
+        return max(1, int(state.get("workflow_node_attempt") or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 async def reconcile_loop_body(

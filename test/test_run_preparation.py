@@ -972,6 +972,241 @@ async def test_prepare_run_enforces_empty_parameters_schema(
     assert exc_info.value.detail["schema_path"] == "additionalProperties"
 
 
+@pytest.mark.asyncio
+async def test_prepare_run_prefers_strict_empty_config_schema_over_manifest(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    config = _nested_manifest_config(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"nsteps": {"type": "integer"}},
+        }
+    )
+    # The version config's schema is authoritative even when it is intentionally
+    # strict and the manifest carries a more permissive one.
+    config["parameters_schema"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {},
+    }
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="config-wins-over-manifest",
+        config=config,
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"nsteps": 1},
+        )
+
+    assert exc_info.value.detail["schema_path"] == "additionalProperties"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_validates_platform_named_field_declared_in_all_of(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="allof-platform-key",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "allOf": [
+                    {"properties": {"workflow_node_type": {"type": "integer"}}},
+                ],
+            },
+        },
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"workflow_node_type": "tool"},
+        )
+
+    assert exc_info.value.detail["field"] == "workflow_node_type"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_validates_platform_named_field_declared_by_ref(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="ref-platform-key",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "workflow_node_type": {"$ref": "#/definitions/platform_field"},
+                },
+                "definitions": {"platform_field": {"type": "integer"}},
+            },
+        },
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"workflow_node_type": "tool"},
+        )
+
+    # A platform-named field declared behind ``$ref`` is still part of the
+    # contract; stripping it would hide the type error.
+    assert exc_info.value.detail["field"] == "workflow_node_type"
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_validates_platform_named_field_declared_by_pattern(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="pattern-platform-key",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "patternProperties": {"^workflow_": {"type": "integer"}},
+                "additionalProperties": False,
+            },
+        },
+    )
+
+    with pytest.raises(ValidationException, match="参数校验失败") as exc_info:
+        await _prepare_params(
+            db_session,
+            owner=owner,
+            tool=tool,
+            version=version,
+            params={"workflow_node_type": "tool"},
+        )
+
+    assert exc_info.value.detail["field"] == "workflow_node_type"
+
+
+def _nullable_schema_config() -> dict:
+    return {
+        "type": "ssh_job",
+        "parameters_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["device"],
+            "properties": {
+                "device": {"type": ["string", "null"], "default": None},
+                "label": {"type": ["string", "null"]},
+                "mode": {"type": "string", "default": None},
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_materializes_null_default_only_when_schema_allows_it(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="nullable-default-schema",
+        config=_nullable_schema_config(),
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={},
+    )
+
+    # ``device`` has ``default: null`` and accepts null, so it is materialized;
+    # ``mode`` also defaults to null but does not accept null, so it stays absent.
+    assert prepared.params == {"device": None}
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_keeps_explicit_null_for_nullable_optional_field(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="nullable-optional-schema",
+        config=_nullable_schema_config(),
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={"device": "gpu", "label": None},
+    )
+
+    assert prepared.params == {"device": "gpu", "label": None}
+
+
+@pytest.mark.asyncio
+async def test_prepare_run_keeps_null_required_by_all_of_branch(
+    db_session: AsyncSession,
+) -> None:
+    owner = await _create_owner(db_session)
+    tool, version = await _create_tool(
+        db_session,
+        owner,
+        slug="allof-required-nullable",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"label": {"type": ["string", "null"]}},
+                # ``allOf`` applies unconditionally, so ``label`` is required
+                # even though the root object does not name it in ``required``.
+                "allOf": [{"required": ["label"]}],
+            },
+        },
+    )
+
+    prepared = await _prepare_params(
+        db_session,
+        owner=owner,
+        tool=tool,
+        version=version,
+        params={"label": None},
+    )
+
+    # Dropping the explicit null as an "optional" value would then fail the
+    # schema's unconditional required check.
+    assert prepared.params == {"label": None}
+
+
 def _nested_manifest_config(schema: dict) -> dict:
     return {
         "type": "ssh_job",

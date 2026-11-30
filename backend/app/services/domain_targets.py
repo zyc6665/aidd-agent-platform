@@ -40,7 +40,12 @@ from app.schemas.tasks import TaskCreate
 from app.schemas.targets import PocketCreate, StructurePredict, StructurePrepareRequest
 from app.services.pocket_residue_scoring import tier_for
 from app.services.project_access import load_project_membership, require_project_role
+from app.services.run_preparation import (
+    parameters_schema_for_version,
+    schema_declares_parameter,
+)
 from app.services.standard_input_slots import tool_accepts_standard_input_bindings
+from app.services.workflow_tool_version import load_resolved_tool_version
 from app.tasks.service import create_and_schedule_tool_task
 
 WRITE_ROLES = ("owner", "editor")
@@ -639,7 +644,17 @@ async def submit_pocket_prediction(
     # LVpocket's parameters_schema does not declare ``top_k`` and its runner
     # never reads it.  Older clients still send it; drop it here rather than
     # letting ``additionalProperties: false`` reject the whole request.
-    params.pop("top_k", None)
+    # A custom tool selected through ``model_ref`` may declare ``top_k`` as a
+    # real parameter, so only strip it when the contract does not own the key.
+    resolved_version = await load_resolved_tool_version(
+        db,
+        tool=tool,
+        resolved_version_id=tool.current_version_id,
+    )
+    if not schema_declares_parameter(
+        parameters_schema_for_version(resolved_version), "top_k"
+    ):
+        params.pop("top_k", None)
     task_input = await structure_task_input(db, tool=tool, file_id=str(source.id))
     return await create_and_schedule_tool_task(
         db=db,

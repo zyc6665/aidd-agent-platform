@@ -928,3 +928,67 @@ async def test_standard_upload_materialization_is_idempotent(
         )
     ).scalars().all()
     assert sorted(item.role for item in links) == first_roles
+
+
+@pytest.mark.asyncio
+async def test_prepare_preview_builds_resource_snapshot_from_normalized_params(
+    db_session: AsyncSession,
+):
+    owner = UserModel(
+        email="preview-resource@example.com",
+        password_hash="hashed-password",
+        role=UserRole.USER.value,
+        status=UserStatus.ACTIVE.value,
+    )
+    db_session.add(owner)
+    await db_session.flush()
+
+    tool = ToolModel(
+        owner_id=owner.id,
+        name="Resource Preview",
+        slug="resource-preview",
+        status=ToolStatus.PUBLISHED.value,
+        is_public=True,
+        provider_type=ToolProviderType.PLATFORM.value,
+        gpu_required=True,
+        gpu_memory_mb=8192,
+    )
+    db_session.add(tool)
+    await db_session.flush()
+    version = ToolVersionModel(
+        tool_id=tool.id,
+        version="1.0.0",
+        config={
+            "type": "ssh_job",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "device": {
+                        "type": "string",
+                        "enum": ["cpu", "gpu"],
+                        "default": "cpu",
+                    },
+                },
+            },
+        },
+        is_active=True,
+        deprecated=False,
+    )
+    db_session.add(version)
+    await db_session.flush()
+    tool.current_version_id = version.id
+    tool.current_version = version
+    await db_session.flush()
+
+    preview = await prepare_tool_task_preview(
+        db=db_session,
+        current_user=owner,
+        task_data=TaskCreate(tool_id=tool.id),
+    )
+
+    # The applied schema default makes this a CPU run; admission must see the
+    # same parameters the runner will receive, not the raw empty request.
+    assert preview["params"]["device"] == "cpu"
+    assert preview["resource_snapshot"]["gpu_required"] is False
+    assert preview["resource_snapshot"]["gpu_memory_mb"] == 0

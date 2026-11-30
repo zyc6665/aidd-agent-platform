@@ -135,8 +135,11 @@ async def sync_workflow_run(
                 node_states=node_states,
                 run=run,
             )
-            if state.get("status") not in ("waiting_task",):
-                continue
+            # A composite node's task_id belongs to its children.  Falling
+            # through to ``load_finished_workflow_node_task`` would read the
+            # *map node* state (no task_id while children run) and fail the
+            # parent in the middle of its own sub-tasks.
+            continue
 
         # Loop nodes have body sub-tasks; delegate to reconcile_loop_body
         if is_loop_node(node) and state.get("loop_body_states"):
@@ -148,8 +151,7 @@ async def sync_workflow_run(
                 node_states=node_states,
                 run=run,
             )
-            if state.get("status") not in ("waiting_task",):
-                continue
+            continue
 
         task = await load_finished_workflow_node_task(
             db,

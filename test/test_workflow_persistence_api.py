@@ -1480,8 +1480,12 @@ async def test_sync_workflow_run_failure_stops_downstream_scheduling(
     synced = sync_response.json()["data"]
     assert synced["status"] == "failure"
     assert synced["node_states"]["pocket_prediction"]["status"] == "failure"
-    assert synced["node_states"]["molecule_generation"]["status"] == "pending"
-    assert synced["node_states"]["molecule_generation"].get("task_id") is None
+    # The downstream node can never become runnable; it must converge as
+    # skipped (with the failure recorded) instead of waiting forever.
+    downstream_state = synced["node_states"]["molecule_generation"]
+    assert downstream_state["status"] == "skipped"
+    assert downstream_state["skip_reason"] == "Upstream node pocket_prediction failed"
+    assert downstream_state.get("task_id") is None
 
     task_count_result = await db_session.execute(select(func.count()).select_from(Task))
     assert task_count_result.scalar_one() == 1

@@ -94,11 +94,11 @@
 
 - **schema 来源**：`tool_version.config.parameters_schema`，缺省时回退 `config.tool_package.manifest.parameters_schema`（兼容旧字段 `tool_package_manifest`）；两者都没有时视为该工具未声明参数契约，跳过校验。
 - **平台注入键**：`workflow_run_id`、`workflow_node_id`、`workflow_definition_id`、`workflow_node_type`、`workflow_node_attempt`、`loop_iteration`、`map_item`、`map_index`、`input_files`、`builtin_inputs` 不参与校验；若 schema 显式声明了同名字段，则该键按普通用户参数校验（例如 `map_item` 作为工具入参时）。
-- **空值**：schema 声明为可选（不在 `required` 中）的字段传 `null` 视为「未填写」，校验前移除，执行参数中不会出现该键的 `null`；`required` 字段传 `null` 仍然失败；schema 未声明的键传 `null` 仍然触发 `additionalProperties`。
-- **默认值**：校验通过后按 schema 的 `default` 补齐缺省字段，执行器收到的就是校验通过的实例（含默认值、不含可选空值）。
+- **空值**：`null` 是否合法由字段 schema 决定（`type` 含 `"null"`、`const: null`、`enum` 含 `null`、或 `anyOf`/`oneOf` 存在接受 `null` 的分支）。schema 接受 `null` 时原样保留；不接受时，**可选**字段（不在 `required` 中）的 `null` 视为「未填写」并在校验前移除，**`required`** 字段的 `null` 仍然校验失败；schema 未声明的键传 `null` 仍然触发 `additionalProperties`。可选字段的判定只发生在顶层，嵌套对象值按原样校验。
+- **默认值**：校验通过后按 schema 的 `default` 补齐缺省字段，执行器收到的就是校验通过的实例（含默认值、不含可选空值）；`default: null` 仅在字段 schema 接受 `null` 时补齐，否则跳过。
 - **失败响应**：HTTP `422`（响应 `code=422`），`detail` 固定包含 `field`（点分路径，根级为 `null`）与 `schema_path`（如 `properties.nsteps.maximum`）。
-- **`$ref` 限制**：离线部署只允许本地 `#/...` 引用；外部引用、不可解析引用与整文档自引用 `#` 在工具注册时即被拒绝，运行时校验器也不会发起任何网络解析。
-- **工作流**：节点参数校验失败只把该节点置为 `failure`（错误写入节点状态），同一运行的其它分支继续调度；节点重试沿用运行时快照的工具版本，不会回落到工具当前版本。
+- **`$ref` 限制**：离线部署只允许本地 `#/...` 引用（JSON Pointer 支持 `~0`/`~1`/百分号编码）；外部引用、不可解析引用、指向非 schema 对象（如 `#/type`）、`$ref` 链成环、`$id` 声明与整文档自引用 `#` 在工具注册时即被拒绝，运行时校验器也不会发起任何网络解析。
+- **工作流**：节点参数校验失败只把该节点置为 `failure`（错误写入节点状态），其下游节点标记 `skipped`，同一运行的其它分支继续调度；全部节点终结后运行才收敛为 `success`/`failure`（有失败节点即 `failure`）。节点重试沿用运行时快照的工具版本，并恢复因该节点失败而跳过的下游，不会回落到工具当前版本。
 
 ---
 

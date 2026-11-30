@@ -1612,3 +1612,40 @@ async def test_allocator_stamps_allocated_dcu_count_once(
     assert cost_from_task(task).dcu_minutes >= 0.0
     assert task.extra_data["allocatedDcuCount"] == 1
 
+
+@pytest.mark.asyncio
+async def test_quota_admission_uses_resolved_snapshot_gpu_requirement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """配额准入必须使用执行器看到的 resolved GPU 标记，而不是模板静态值。"""
+    from app.tasks import service as task_service
+
+    calls: list[dict] = []
+
+    async def fake_check_submission_allowed(db, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(
+        task_service, "check_submission_allowed", fake_check_submission_allowed
+    )
+
+    tool = SimpleNamespace(gpu_required=True)
+    prepared = SimpleNamespace(project_id="project-1")
+
+    await task_service._enforce_project_quota(
+        None,
+        prepared=prepared,
+        tool=tool,
+        extra_data={"resource_snapshot": {"gpu_required": False}},
+    )
+    await task_service._enforce_project_quota(
+        None,
+        prepared=prepared,
+        tool=tool,
+        extra_data={},
+    )
+
+    # The snapshot says the resolved version runs on CPU; without a snapshot,
+    # the template flag remains the fallback.
+    assert [call["requires_dcu"] for call in calls] == [False, True]
+

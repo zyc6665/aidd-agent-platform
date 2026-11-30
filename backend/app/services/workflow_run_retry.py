@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from app.common.exceptions import NotFoundException, ValidationException
 from app.models.workflows import WorkflowRun
+from app.services.workflow_dependencies import workflow_downstream_dependencies
 from app.services.workflow_node_states import initial_node_states
-from app.services.workflow_validation import nodes_by_id
+from app.services.workflow_validation import (
+    is_condition_node,
+    nodes_by_id,
+    workflow_dependency_map,
+    workflow_edges,
+)
 
 
 def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
@@ -24,6 +30,11 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
 
     initial_states = initial_node_states(definition, list(run.execution_order or []))
     retry_state = dict(initial_states.get(node_id) or {"status": "pending"})
+    # A retry is a new (run, node, attempt) key.  Without the increment the
+    # scheduler's idempotency lookup finds the failed attempt's row (or the
+    # database unique index rejects the new one), so the node never actually
+    # runs again.
+    retry_state["workflow_node_attempt"] = _next_attempt(current_state)
     # Runs created before version snapshots were written into the definition
     # still carry the version on the first attempt's node state.  Resetting to
     # the initial state must not drop it, or the retry would silently resolve
@@ -34,6 +45,63 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
             retry_state[key] = value
     node_states[node_id] = retry_state
 
+    # Descendants skipped only because this node failed can run again once the
+    # retry succeeds.  Nodes that are unreachable for another permanent reason
+    # must stay skipped: a node behind a condition branch that already selected
+    # the other side would otherwise be restored to ``pending`` forever
+    # (scheduling rejects its inactive branch edge and nothing ever skips it
+    # again).  The same applies to descendants that depend on such a node.
+    retry_reason = f"Upstream node {node_id} failed"
+    candidates = [
+        descendant_id
+        for descendant_id in _downstream_node_ids(definition, node_id)
+        if (node_states.get(descendant_id) or {}).get("status") == "skipped"
+        and (node_states.get(descendant_id) or {}).get("skip_reason") == retry_reason
+    ]
+    # Skips rooted in an upstream failure carry ``Upstream node <id> failed``
+    # and become restorable when that node is retried; only skips with another
+    # reason (an inactive condition branch, for example) are permanent.
+    permanently_skipped = {
+        candidate_id
+        for candidate_id, state in node_states.items()
+        if (state or {}).get("status") == "skipped"
+        and not str((state or {}).get("skip_reason") or "").startswith(
+            "Upstream node "
+        )
+    }
+    blocked = {
+        candidate_id
+        for candidate_id in candidates
+        if _inactive_branch_reason(definition, node_states, candidate_id) is not None
+    }
+    dependencies = workflow_dependency_map(definition)
+    changed = True
+    while changed:
+        changed = False
+        for candidate_id in candidates:
+            if candidate_id in blocked:
+                continue
+            if any(
+                dependency_id in blocked or dependency_id in permanently_skipped
+                for dependency_id in dependencies.get(candidate_id, set())
+            ):
+                blocked.add(candidate_id)
+                changed = True
+
+    for descendant_id in candidates:
+        descendant_state = dict(node_states.get(descendant_id) or {})
+        if descendant_id in blocked:
+            inactive_reason = _inactive_branch_reason(
+                definition, node_states, descendant_id
+            )
+            if inactive_reason is not None:
+                descendant_state.update({"skip_reason": inactive_reason})
+                node_states[descendant_id] = descendant_state
+            continue
+        node_states[descendant_id] = dict(
+            initial_states.get(descendant_id) or {"status": "pending"}
+        )
+
     artifact_lineage = dict(run.artifact_lineage or {})
     artifact_lineage.pop(node_id, None)
 
@@ -42,3 +110,59 @@ def prepare_workflow_node_retry(run: WorkflowRun, *, node_id: str) -> None:
     run.finished_at = None
     run.node_states = node_states
     run.artifact_lineage = artifact_lineage
+
+
+def _next_attempt(current_state: dict) -> int:
+    try:
+        return max(1, int(current_state.get("workflow_node_attempt") or 1)) + 1
+    except (TypeError, ValueError):
+        return 2
+
+
+def _inactive_branch_reason(
+    definition: dict, node_states: dict, node_id: str
+) -> str | None:
+    """Return the branch skip reason when ``node_id`` is behind a dead branch.
+
+    A condition node that already succeeded keeps ``active_branch`` in its
+    state.  Every target of the other branch is permanently unreachable, even
+    when an unrelated upstream failure previously wrote a retryable skip reason
+    onto it.
+    """
+    indexed_nodes = nodes_by_id(definition)
+    for edge in workflow_edges(definition):
+        if str(edge.get("target") or "") != node_id:
+            continue
+        branch = edge.get("branch")
+        source_id = str(edge.get("source") or "")
+        if not branch or not is_condition_node(indexed_nodes.get(source_id)):
+            continue
+        source_state = node_states.get(source_id) or {}
+        if source_state.get("status") != "success":
+            continue
+        active_branch = source_state.get("active_branch")
+        if active_branch and branch != active_branch:
+            return f"Branch '{branch}' not active"
+    return None
+
+
+def _downstream_node_ids(definition: dict, node_id: str) -> list[str]:
+    """Return every node that depends on ``node_id``, directly or transitively.
+
+    Uses the same dependency graph as scheduling and failure propagation
+    (including semantic/artifact inputs and condition branch edges): a target
+    connected only by a branch edge must be restored by a retry too.
+    """
+    dependencies = workflow_downstream_dependencies(definition)
+    downstream: list[str] = []
+    seen = {node_id}
+    changed = True
+    while changed:
+        changed = False
+        for candidate_id, dependency_ids in sorted(dependencies.items()):
+            if candidate_id in seen or not (dependency_ids & seen):
+                continue
+            seen.add(candidate_id)
+            downstream.append(candidate_id)
+            changed = True
+    return downstream

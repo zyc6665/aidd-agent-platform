@@ -27,6 +27,9 @@ from app.services.workflow_cancellation import mark_workflow_run_canceled  # noq
 from app.services.workflow_reconciliation import (  # noqa: E402
     reconcile_waiting_workflow_runs,
 )
+from app.services.workflow_run_retry import (  # noqa: E402
+    prepare_workflow_node_retry,
+)
 from app.services.workflow_scheduler import start_ready_workflow_nodes  # noqa: E402
 from app.services.workflow_skip import mark_unreachable_nodes_skipped  # noqa: E402
 
@@ -213,9 +216,166 @@ async def test_invalid_node_fails_without_aborting_other_nodes(
     assert run.node_states["broken"]["finished_at"] is not None
     assert run.node_states["branch"]["status"] == "success"
     assert run.status == "waiting_task"
-    # The failed node marks the run finished while scheduling continues; the
-    # still-active run must not keep that timestamp.
+    # Another branch is still making progress; the run may not be closed while
+    # that work is in flight.
     assert run.finished_at is None
+
+
+@pytest.mark.asyncio
+async def test_failed_branch_does_not_close_run_with_task_in_flight(
+    db_session: AsyncSession,
+) -> None:
+    owner, run = await _create_run(
+        db_session,
+        node_states={
+            "broken": {"status": "pending"},
+            "slow": {"status": "waiting_task", "task_id": "task-1"},
+        },
+        execution_order=["broken", "slow"],
+        nodes=[
+            {"id": "broken", "kind": "tool", "tool_slug": "missing-tool"},
+            {"id": "slow", "kind": "tool", "tool_slug": "slow-tool"},
+        ],
+    )
+
+    scheduled = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=_noop_schedule,
+    )
+
+    # The broken branch fails, but the sibling task is still running: closing
+    # the run now would strand that task's result.
+    assert scheduled == 0
+    assert run.node_states["broken"]["status"] == "failure"
+    assert run.node_states["slow"]["status"] == "waiting_task"
+    assert run.status == "waiting_task"
+    assert run.finished_at is None
+    assert run.error_message is None
+
+
+@pytest.mark.asyncio
+async def test_active_pass_clears_stale_terminal_error(
+    db_session: AsyncSession,
+) -> None:
+    owner, run = await _create_run(
+        db_session,
+        status="failure",
+        node_states={
+            "broken": {"status": "failure", "error_message": "boom"},
+            "branch": {"status": "pending"},
+        },
+        execution_order=["broken", "branch"],
+        nodes=[
+            {"id": "broken", "kind": "tool", "tool_slug": "missing-tool"},
+            {
+                "id": "branch",
+                "kind": "condition",
+                "expression": {"op": "==", "left": "a", "right": "a"},
+            },
+        ],
+    )
+    run.error_message = "boom"
+    run.finished_at = utcnow()
+    await db_session.commit()
+
+    scheduled = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=_noop_schedule,
+    )
+
+    # A later branch made progress, so the run is active again; the previous
+    # terminal error must not survive next to a cleared ``finished_at``.
+    assert scheduled == 1
+    assert run.node_states["branch"]["status"] == "success"
+    assert run.status == "waiting_task"
+    assert run.finished_at is None
+    assert run.error_message is None
+
+
+@pytest.mark.asyncio
+async def test_retry_schedules_downstream_and_keeps_inactive_branch_skipped(
+    db_session: AsyncSession,
+) -> None:
+    owner, run = await _create_run(
+        db_session,
+        status="failure",
+        node_states={
+            "prepare": {"status": "failure", "error_message": "prepare failed"},
+            "branch": {"status": "success", "active_branch": "false"},
+            "followup": {
+                "status": "skipped",
+                "skip_reason": "Upstream node prepare failed",
+            },
+            "optional": {
+                "status": "skipped",
+                "skip_reason": "Upstream node prepare failed",
+            },
+        },
+        execution_order=["prepare", "branch", "followup", "optional"],
+        nodes=[
+            {"id": "prepare", "kind": "tool", "tool_slug": "missing-tool"},
+            {
+                "id": "branch",
+                "kind": "condition",
+                "expression": {"op": "==", "left": "a", "right": "a"},
+            },
+            {
+                "id": "followup",
+                "kind": "condition",
+                "expression": {"op": "==", "left": "a", "right": "a"},
+            },
+            {"id": "optional", "kind": "tool", "tool_slug": "optional-tool"},
+        ],
+    )
+    run.definition = {
+        **run.definition,
+        "edges": [
+            {"source": "prepare", "target": "followup"},
+            {"source": "prepare", "target": "optional"},
+            {"source": "branch", "target": "optional", "branch": "true"},
+        ],
+    }
+    await db_session.commit()
+
+    prepare_workflow_node_retry(run, node_id="prepare")
+    # The retry itself restores the ordinary downstream, but a node behind the
+    # inactive branch must stay skipped instead of becoming unschedulable
+    # ``pending``.
+    assert run.node_states["followup"]["status"] == "pending"
+    assert run.node_states["optional"]["status"] == "skipped"
+    assert run.node_states["optional"]["skip_reason"] == "Branch 'true' not active"
+
+    # Simulate the retried task finishing successfully, then sync the run.
+    run.node_states = {
+        **run.node_states,
+        "prepare": {**run.node_states["prepare"], "status": "success"},
+    }
+    await db_session.commit()
+
+    scheduled = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=_noop_schedule,
+    )
+    assert scheduled == 1
+    assert run.node_states["followup"]["status"] == "success"
+    assert run.node_states["optional"]["status"] == "skipped"
+
+    await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=_noop_schedule,
+    )
+    # Without keeping the inactive-branch node skipped, the run would wait
+    # forever for a ``pending`` node that scheduling can never accept.
+    assert run.status == "success"
+    assert run.finished_at is not None
 
 
 @pytest.mark.asyncio
@@ -238,6 +398,41 @@ async def test_invalid_node_converges_run_to_failure(db_session: AsyncSession) -
     assert run.status == "failure"
     assert run.finished_at is not None
     assert "not configured" in (run.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_failed_node_skips_downstream_and_converges_run(
+    db_session: AsyncSession,
+) -> None:
+    owner, run = await _create_run(
+        db_session,
+        node_states={"broken": {"status": "pending"}, "after": {"status": "pending"}},
+        execution_order=["broken", "after"],
+        nodes=[
+            {"id": "broken", "kind": "tool", "tool_slug": "missing-tool"},
+            {"id": "after", "kind": "tool", "tool_slug": "never-runs"},
+        ],
+    )
+    run.definition = {
+        **run.definition,
+        "edges": [{"source": "broken", "target": "after"}],
+    }
+
+    scheduled = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=_noop_schedule,
+    )
+
+    assert scheduled == 0
+    assert run.node_states["broken"]["status"] == "failure"
+    # A node whose only upstream failed can never run; it must be recorded as
+    # skipped so the run can converge instead of waiting for the 12h timeout.
+    assert run.node_states["after"]["status"] == "skipped"
+    assert "broken" in run.node_states["after"]["skip_reason"]
+    assert run.status == "failure"
+    assert run.finished_at is not None
 
 
 @pytest.mark.asyncio
@@ -264,6 +459,10 @@ async def test_reconcile_continues_after_one_run_raises(
     async def fake_sync(db, *, current_user, run_id, schedule_task_fn):
         visited.append(str(run_id))
         if str(run_id) == broken_id:
+            # Mimic a downstream failure that rolled the session back before
+            # raising: the run object is expired and reading attributes would
+            # raise MissingGreenlet in the async session.
+            await db.rollback()
             raise RuntimeError("invalid node contract")
 
     monkeypatch.setattr(workflow_reconciliation_module, "sync_workflow_run", fake_sync)

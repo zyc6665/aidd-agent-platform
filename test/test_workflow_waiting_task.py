@@ -62,7 +62,9 @@ async def test_load_finished_workflow_node_task_marks_missing_task_id_failed(
     )
 
     assert task is None
-    assert run.status == "failure"
+    # Node-level failure only; run convergence belongs to the scheduler, which
+    # must still reconcile tasks in flight on independent branches.
+    assert run.status == "waiting_task"
     assert state["status"] == "failure"
     assert state["error_message"] == "Workflow node is waiting without a task id"
 

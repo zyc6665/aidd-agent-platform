@@ -740,7 +740,13 @@ async def submitted_tasks(monkeypatch: pytest.MonkeyPatch) -> list[SimpleNamespa
     return captured
 
 
-async def _register_tool(db: AsyncSession, *, slug: str, owner_id: str) -> Tool:
+async def _register_tool(
+    db: AsyncSession,
+    *,
+    slug: str,
+    owner_id: str,
+    config: dict | None = None,
+) -> Tool:
     tool = Tool(
         owner_id=owner_id,
         name=slug,
@@ -751,7 +757,10 @@ async def _register_tool(db: AsyncSession, *, slug: str, owner_id: str) -> Tool:
     db.add(tool)
     await db.flush()
     version = ToolVersion(
-        tool_id=tool.id, version="1.0.0", config={"type": "python_script"}, is_active=True
+        tool_id=tool.id,
+        version="1.0.0",
+        config=config or {"type": "python_script"},
+        is_active=True,
     )
     db.add(version)
     await db.flush()
@@ -850,6 +859,44 @@ async def test_pocket_prediction_uses_registered_lvpocket_tool(
     assert submitted.file_ids == []
     assert submitted.standard_input_uploads == {"protein": structure["structure_file_id"]}
     assert submitted.extra_data["domain"]["kind"] == "pocket_prediction"
+
+
+@pytest.mark.asyncio
+async def test_pocket_prediction_keeps_top_k_when_selected_tool_declares_it(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project: Project,
+    users: dict[str, User],
+    submitted_tasks: list[SimpleNamespace],
+):
+    await _register_tool(
+        db_session,
+        slug="custom-pocket",
+        owner_id=users[OWNER].id,
+        config={
+            "type": "python_script",
+            "parameters_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {"top_k": {"type": "integer", "minimum": 1}},
+            },
+        },
+    )
+    target = await _create_target(api_client, project.id)
+    protein = await _create_protein(api_client, target["id"])
+    structure = await _create_structure(
+        api_client, db_session, protein["id"], project.id, users[OWNER].id
+    )
+
+    response = await api_client.post(
+        f"/api/v1/structures/{structure['id']}/pockets:predict",
+        headers=_headers(OWNER),
+        json={"model_ref": {"name": "custom-pocket"}, "params": {"top_k": 5}},
+    )
+
+    assert response.status_code == 200, response.text
+    # Only tools whose contract lacks ``top_k`` get the compatibility strip.
+    assert submitted_tasks[0].params["top_k"] == 5
 
 
 # ---------------------------------------------------------------------------

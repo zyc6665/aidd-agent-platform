@@ -19,6 +19,14 @@ from app.services.workflow_tool_version import load_resolved_tool_version, resol
 ScheduleTaskFn = Callable[..., Awaitable[Any]]
 
 
+def _workflow_node_attempt(state: dict[str, Any]) -> int:
+    """Return the retry attempt the node is currently on."""
+    try:
+        return max(1, int(state.get("workflow_node_attempt") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 async def schedule_workflow_node(
     db: AsyncSession,
     *,
@@ -36,17 +44,25 @@ async def schedule_workflow_node(
         node_states[node_id] = state
         return False
 
+    attempt = _workflow_node_attempt(state)
     tool = await load_available_workflow_tool(db, node=node)
     resolved_version_id, resolved_version_label = resolve_tool_version(state, node, tool)
     resolved_version = await load_resolved_tool_version(
         db, tool=tool, resolved_version_id=resolved_version_id
     )
+    # Record the version that was actually loaded and validated.  The label
+    # returned by ``resolve_tool_version`` is None for a legacy snapshot that
+    # carried only an id; persisting it would leave the node state claiming
+    # the wrong (or no) version while the task ran under another one.
+    actual_version_id = getattr(resolved_version, "id", None) or resolved_version_id
+    actual_version_label = getattr(resolved_version, "version", None) or resolved_version_label
     node_params = {
         **dict(node.get("params") or {}),
         "workflow_run_id": str(run.id),
         "workflow_node_id": str(node_id),
         "workflow_definition_id": str(run.workflow_definition_id),
         "workflow_node_type": str(node.get("kind") or node.get("type") or "tool"),
+        "workflow_node_attempt": attempt,
     }
     prepared = await prepare_workflow_node_run(
         db,
@@ -82,6 +98,7 @@ async def schedule_workflow_node(
         db,
         run_id=str(run.id),
         node_id=str(node_id),
+        attempt=attempt,
     )
     if existing_task:
         state.update(
@@ -89,10 +106,10 @@ async def schedule_workflow_node(
                 "status": "waiting_task",
                 "tool_id": tool.id,
                 "tool_slug": tool.slug,
-                "tool_version_id": resolved_version_id,
+                "tool_version_id": actual_version_id,
                 "tool_version": {
-                    "id": resolved_version_id,
-                    "version": resolved_version_label,
+                    "id": actual_version_id,
+                    "version": actual_version_label,
                 },
                 "task_id": existing_task.id,
                 "input_file_ids": input_file_ids,
@@ -111,7 +128,7 @@ async def schedule_workflow_node(
             name=f"Workflow {run.name} - {node_id}",
             project_id=run.project_id,
             tool_id=tool.id,
-            tool_version_id=resolved_version_id,
+            tool_version_id=actual_version_id,
             params=node_params,
             file_ids=input_file_ids,
             input_bindings=task_input_bindings,
@@ -125,10 +142,10 @@ async def schedule_workflow_node(
             "status": "waiting_task",
             "tool_id": tool.id,
             "tool_slug": tool.slug,
-            "tool_version_id": resolved_version_id,
+            "tool_version_id": actual_version_id,
             "tool_version": {
-                "id": resolved_version_id,
-                "version": resolved_version_label,
+                "id": actual_version_id,
+                "version": actual_version_label,
             },
             "task_id": task.id,
             "input_file_ids": input_file_ids,

@@ -12,6 +12,7 @@ from app.services.semantic_types import normalize_semantic_type
 NODE_KIND_CONDITION = "condition"
 NODE_KIND_MAP = "map"
 NODE_KIND_LOOP = "loop"
+NODE_KIND_INPUT = "input"
 
 
 _ALLOWED_CONDITION_OPERATORS = {"==", "!=", ">", "<", ">=", "<=", "in", "contains"}
@@ -62,6 +63,16 @@ def is_map_node(node: dict[str, Any] | None) -> bool:
 
 def is_loop_node(node: dict[str, Any] | None) -> bool:
     return _node_kind(node) == NODE_KIND_LOOP
+
+
+def is_input_node(node: dict[str, Any] | None) -> bool:
+    """Input nodes are virtual: their values come from the run's input files.
+
+    They carry no executable state (``execution_order`` only contains tool and
+    control-flow nodes), so scheduling must not require them to reach
+    ``success`` before their dependents can run.
+    """
+    return _node_kind(node) == NODE_KIND_INPUT
 
 
 def is_control_flow_node(node: dict[str, Any] | None) -> bool:

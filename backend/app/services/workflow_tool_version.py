@@ -58,14 +58,14 @@ async def load_resolved_tool_version(
     """
     tool_id = getattr(tool, "id", None)
     current_version = getattr(tool, "current_version", None)
-    current_version_id = getattr(tool, "current_version_id", None) or getattr(
-        current_version, "id", None
-    )
     if not resolved_version_id:
         return current_version
+    # Fast path only when the loaded object is the exact pinned version.  The
+    # relationship can lag behind ``Tool.current_version_id``; returning it
+    # blindly would validate and schedule under a different version's contract.
     if (
         current_version is not None
-        and str(resolved_version_id) == str(current_version_id or "")
+        and str(resolved_version_id) == str(getattr(current_version, "id", "") or "")
         and (
             tool_id is None
             or str(getattr(current_version, "tool_id", tool_id)) == str(tool_id)

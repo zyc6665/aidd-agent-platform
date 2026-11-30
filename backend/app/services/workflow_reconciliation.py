@@ -81,19 +81,24 @@ async def reconcile_waiting_workflow_runs(
         run = result.scalar_one_or_none()
         if run is None:
             break
-        processed_run_ids.add(str(run.id))
+        # Capture scalar identity before any downstream call: a failure path may
+        # roll the session back, and reading an expired ORM attribute afterwards
+        # raises MissingGreenlet in the async session.
+        run_id = str(run.id)
+        owner_id = str(run.owner_id)
+        processed_run_ids.add(run_id)
 
         if _expire_timed_out_run(run):
             logger.warning(
-                "Mark workflow run %s as failure: %s", run.id, run.error_message
+                "Mark workflow run %s as failure: %s", run_id, run.error_message
             )
             await db.commit()
             processed += 1
             continue
 
-        owner = await db.get(User, run.owner_id)
+        owner = await db.get(User, owner_id)
         if not owner:
-            logger.warning("Skip workflow run %s because owner %s is missing", run.id, run.owner_id)
+            logger.warning("Skip workflow run %s because owner %s is missing", run_id, owner_id)
             await db.commit()
             continue
 
@@ -101,14 +106,14 @@ async def reconcile_waiting_workflow_runs(
             await sync_workflow_run(
                 db,
                 current_user=owner,
-                run_id=run.id,
+                run_id=run_id,
                 schedule_task_fn=schedule_task_fn,
             )
         except Exception:
             # One broken run must not stall reconciliation for every run behind
             # it: log, release the claim, count it as visited, and retry on the
             # next interval.
-            logger.exception("Failed to reconcile workflow run %s", run.id)
+            logger.exception("Failed to reconcile workflow run %s", run_id)
             await db.rollback()
         processed += 1
 

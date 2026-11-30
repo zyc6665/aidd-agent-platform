@@ -77,6 +77,28 @@ async def test_load_resolved_tool_version_loads_pinned_snapshot():
 
 
 @pytest.mark.asyncio
+async def test_load_resolved_tool_version_does_not_trust_stale_relationship():
+    # ``current_version_id`` says version-2 but the eagerly loaded relationship
+    # still points at version-1.  Handing the stale object back would validate
+    # and schedule under the wrong contract.
+    stale = SimpleNamespace(id="version-1", tool_id="tool-1", version="1.0.0")
+    tool = SimpleNamespace(
+        id="tool-1",
+        current_version_id="version-2",
+        current_version=stale,
+    )
+    pinned = SimpleNamespace(id="version-2", tool_id="tool-1", version="2.0.0")
+    db = _FakeDb(pinned)
+
+    resolved = await load_resolved_tool_version(
+        db, tool=tool, resolved_version_id="version-2"
+    )
+
+    assert resolved is pinned
+    assert db.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_load_resolved_tool_version_rejects_missing_pinned_snapshot():
     tool = SimpleNamespace(
         current_version_id="version-2",
