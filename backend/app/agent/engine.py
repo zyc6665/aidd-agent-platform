@@ -49,6 +49,24 @@ STAGE_OUTPUT_KIND = {
 _active_sessions: set[str] = set()
 
 
+def _stage_of(step: dict[str, Any]) -> str:
+    """按工具 slug 推断步骤所属阶段（计划不再固定四段，key 由模型自拟）。"""
+    slug = str(step.get("tool_slug") or "")
+    if slug.startswith("boltz2-structure"):
+        return "structure"
+    if slug.startswith("boltz2-affinity") or slug.startswith("msign"):
+        return "affinity"
+    if "pocket-prediction" in slug:
+        return "pocket"
+    if "ligand-generation" in slug:
+        return "generation"
+    if slug.startswith("molp-pc"):
+        return "admet"
+    if "docking" in slug:
+        return "docking"
+    return "other"
+
+
 def _task_status(task: Task) -> str:
     raw = getattr(task.status, "value", task.status)
     return str(raw or "").upper()
@@ -259,7 +277,8 @@ def _localize(label: str) -> str:
 async def summarize_step_outputs(db: AsyncSession, task: Task, step: dict[str, Any]) -> dict[str, Any]:
     """从任务结果里抽取给前端展示的摘要（指标 / 表格 / 深链）。"""
     outputs = await artifact_outputs_for_task(db, task_id=str(task.id))
-    kind = STAGE_OUTPUT_KIND.get(step["key"], "none")
+    stage = _stage_of(step)
+    kind = STAGE_OUTPUT_KIND.get(stage, "none")
     summary: dict[str, Any] = {"kind": kind}
     metrics: list[dict[str, str]] = []
 
@@ -281,7 +300,7 @@ async def summarize_step_outputs(db: AsyncSession, task: Task, step: dict[str, A
         raw.extend(_flatten_metrics(output.summary_json or {}))
 
     # 每类步骤只展示有意义的指标；duration / 原子计数这类技术细节不进演示面板。
-    allowed = STAGE_METRICS.get(step["key"], {})
+    allowed = STAGE_METRICS.get(stage, {})
     collected: dict[str, str] = {}
     for key, value in raw:
         short = key.rsplit(".", 1)[-1]
@@ -346,7 +365,7 @@ async def advance_once(db: AsyncSession, session_id: str) -> bool:
     row = (
         await db.execute(select(AgentSession).where(AgentSession.id == session_id).with_for_update())
     ).scalars().first()
-    if row is None or row.status in SESSION_TERMINAL:
+    if row is None or row.status in SESSION_TERMINAL or row.status == "awaiting_approval":
         return False
 
     # 深拷贝：JSON 列若共享嵌套对象，SQLAlchemy 会认为值没变而跳过 UPDATE，

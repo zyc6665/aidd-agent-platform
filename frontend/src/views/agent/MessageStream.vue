@@ -14,7 +14,15 @@
       <a-avatar v-if="item.role === 'assistant'" :size="32" class="message__avatar">
         <template #icon><RobotOutlined /></template>
       </a-avatar>
-      <div class="message__content">{{ item.content }}</div>
+      <div class="message__content">
+        <span>{{ item.content }}</span>
+        <span
+          v-if="item.streaming"
+          class="message__caret"
+          data-testid="agent-streaming-caret"
+          aria-label="正在生成"
+        />
+      </div>
     </div>
   </div>
 </template>
@@ -98,5 +106,22 @@ defineProps<{
   max-width: 88%;
   padding-top: 4px;
   color: @text-primary;
+}
+
+/* 流式输出光标：跟着最后一段文字走，不额外占行。 */
+.message__caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  background: @accent-color;
+  vertical-align: -0.15em;
+  animation: message-caret-blink 1s steps(2, start) infinite;
+}
+
+@keyframes message-caret-blink {
+  to {
+    visibility: hidden;
+  }
 }
 </style>

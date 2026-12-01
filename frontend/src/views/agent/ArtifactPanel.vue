@@ -41,10 +41,21 @@
           </div>
         </div>
 
-        <div v-if="section.previewUrl" class="artifact-step__actions">
-          <a-button size="small" type="primary" ghost @click="openPreview(section.previewUrl)">
+        <!-- 结构步骤直接在右栏渲染三维视图：演示时不用跳页也能看到预测结构。 -->
+        <div v-if="section.scene" class="artifact-step__viewer">
+          <MoleculeViewer :scene="section.scene" variant="compact" :allow-native-fullscreen="true" />
+        </div>
+
+        <div v-if="section.previewUrl || section.scene" class="artifact-step__actions">
+          <a-button
+            v-if="section.previewUrl"
+            size="small"
+            type="primary"
+            ghost
+            @click="openPreview(section.previewUrl)"
+          >
             <template #icon><EyeOutlined /></template>
-            查看三维结构
+            在结果页打开
           </a-button>
         </div>
 
@@ -82,6 +93,8 @@
 import { computed } from 'vue'
 import { EyeOutlined, InboxOutlined } from '@ant-design/icons-vue'
 import type { AgentMetric, AgentSession, AgentStep } from '@/api/agent'
+import type { VisualizationScene, VisualizationSceneEntry } from '@/domain/tasks'
+import MoleculeViewer from '@/components/tasks/MoleculeViewer.vue'
 import { describeStepStatus, sessionStatusMeta, stepStatusMeta } from './status'
 
 const props = defineProps<{
@@ -124,6 +137,8 @@ interface ArtifactSection {
   step: AgentStep
   index: number
   metrics: AgentMetric[]
+  /** 结构类产物的内嵌三维场景（无结构产物时为 null）。 */
+  scene: VisualizationScene | null
   previewUrl: string | null
   tableColumns: ArtifactColumn[]
   tableRows: TableRow[]
@@ -158,6 +173,35 @@ function buildTableRows(step: AgentStep, columns: string[]): TableRow[] {
   })
 }
 
+/**
+ * 结构步骤的下载地址指向平台真实产物（protein_structure@1，filename 形如 structure.pdb），
+ * 直接交给平台既有的 molstar 组件渲染，避免在智能体页复制一套三维查看逻辑。
+ */
+function buildStructureScene(step: AgentStep): VisualizationScene | null {
+  const url = step.outputs?.download_url
+  if (!url) {
+    return null
+  }
+  const entry: VisualizationSceneEntry = {
+    key: `${step.key}-structure`,
+    url,
+    label: '预测结构',
+    source: 'output',
+    role: 'structure',
+    format: 'pdb',
+    extension: 'pdb'
+  }
+  return {
+    entries: [entry],
+    inputEntries: [],
+    outputEntries: [entry],
+    supportedOutputFiles: [entry],
+    unsupportedOutputFiles: [],
+    hasRenderableOutput: true,
+    selectedOutputKey: entry.key
+  }
+}
+
 function buildSection(step: AgentStep, index: number): ArtifactSection {
   const outputs = step.outputs
   const columns = outputs?.columns ?? []
@@ -168,6 +212,7 @@ function buildSection(step: AgentStep, index: number): ArtifactSection {
     step,
     index: index + 1,
     metrics: outputs?.metrics ?? [],
+    scene: kind === 'structure' ? buildStructureScene(step) : null,
     previewUrl: kind === 'structure' ? outputs?.preview_url ?? null : null,
     tableColumns: tableEnabled
       ? columns.map((column) => ({
@@ -189,6 +234,7 @@ const sections = computed<ArtifactSection[]>(() =>
     .filter(
       (section) =>
         section.metrics.length > 0 ||
+        Boolean(section.scene) ||
         Boolean(section.previewUrl) ||
         section.tableColumns.length > 0 ||
         Boolean(section.resultPage) ||
@@ -371,6 +417,20 @@ function openPreview(url: string) {
   flex-wrap: wrap;
   gap: @spacing-sm;
   margin-top: @spacing-sm;
+}
+
+/* 内嵌三维视图：固定高度，避免 molstar 在流式布局里被压成 0。 */
+.artifact-step__viewer {
+  height: 240px;
+  margin-top: @spacing-sm;
+  overflow: hidden;
+  border: 1px solid @border-color;
+  border-radius: @border-radius-md;
+  background: @bg-body;
+
+  :deep(.molecule-viewer) {
+    height: 100%;
+  }
 }
 
 .artifact-link {

@@ -8,7 +8,15 @@ const AGENT_BASE = '/agent'
 
 export type AgentStepStatus = 'pending' | 'waiting' | 'running' | 'success' | 'failed' | 'skipped'
 
-export type AgentSessionStatus = 'idle' | 'planning' | 'running' | 'success' | 'failed' | 'canceled'
+export type AgentSessionStatus =
+  | 'idle'
+  | 'planning'
+  /** 方案已生成，等人工确认；未确认不会提交任何任务。 */
+  | 'awaiting_approval'
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'canceled'
 
 export type AgentOutputKind = 'structure' | 'pocket' | 'molecules' | 'properties' | 'none'
 
@@ -39,6 +47,8 @@ export interface AgentStep {
   task_id?: string
   progress?: number
   message?: string
+  /** 该步骤提交任务时使用的最终参数（人工确认后原样下发）。 */
+  params?: Record<string, unknown>
   outputs?: AgentStepOutputs
   started_at?: string
   finished_at?: string
@@ -50,6 +60,10 @@ export interface AgentMessage {
   role: AgentMessageRole
   content: string
   created_at: string
+  /** 助手消息仍在流式生成中（后端边生成边落库）。 */
+  streaming?: boolean
+  /** 'chat' 为普通对话，'plan' 为方案卡片前的说明。 */
+  kind?: string
 }
 
 export interface AgentPlan {
@@ -64,6 +78,8 @@ export interface AgentSession {
   status: AgentSessionStatus
   messages: AgentMessage[]
   plan: AgentPlan | null
+  /** 计划是否已人工确认；未确认为 false，后端不会提交任何任务。 */
+  approved?: boolean
   created_at: string
   updated_at: string
 }
@@ -94,8 +110,12 @@ export interface CreateAgentSessionParams {
 }
 
 export interface AgentSendMessageResult {
-  message_id: string
-  assistant_message_id: string
+  /** chat = 普通对话（助手回复后台流式写入）；plan = 已产出待确认方案。 */
+  mode: 'chat' | 'plan'
+  session: AgentSession
+}
+
+export interface AgentApproveResult {
   session: AgentSession
 }
 
@@ -161,6 +181,31 @@ export function sendAgentMessage(id: string, content: string, config?: RequestOp
 /** POST /agent/sessions/{id}/cancel —— 取消正在规划/执行的任务。 */
 export function cancelAgentSession(id: string, config?: RequestOptions) {
   return post<AgentCancelResult>(`${AGENT_BASE}/sessions/${encodeURIComponent(id)}/cancel`, undefined, config)
+}
+
+/**
+ * POST /agent/sessions/{id}/approve —— 人工确认（或驳回）待执行方案。
+ * 确认前后端不会提交任何计算任务，这是「先给方案、后跑任务」的闸门。
+ */
+export function approveAgentPlan(
+  id: string,
+  action: 'approve' | 'reject',
+  config?: RequestOptions
+) {
+  return post<AgentApproveResult>(
+    `${AGENT_BASE}/sessions/${encodeURIComponent(id)}/approve`,
+    { action },
+    config
+  )
+}
+
+/**
+ * GET /agent/sessions/{id}/events —— 会话状态 SSE 推送（1.2s 节流）。
+ * 与任务事件流同一套约定：同源 Cookie 鉴权，浏览器自动重连。
+ */
+export function agentSessionEventsUrl(id: string): string {
+  const base = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+  return `${base}${AGENT_BASE}/sessions/${encodeURIComponent(id)}/events`
 }
 
 /** GET /agent/context —— 调试上下文。 */

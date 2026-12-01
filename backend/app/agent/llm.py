@@ -66,6 +66,54 @@ async def chat(
     return str(content)
 
 
+async def chat_stream(
+    messages: list[dict[str, str]],
+    *,
+    model: str | None = None,
+    temperature: float = 0.3,
+    max_tokens: int = 2048,
+):
+    """流式对话：按 SSE 逐段 yield 文本增量（异步生成器）。失败时直接抛异常。"""
+    cfg = llm_settings()
+    payload = {
+        "model": model or cfg["model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+        async with client.stream(
+            "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if not chunk or chunk == "[DONE]":
+                    if chunk == "[DONE]":
+                        break
+                    continue
+                try:
+                    obj = json.loads(chunk)
+                except (ValueError, TypeError):
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                text = delta.get("content")
+                if isinstance(text, list):
+                    text = "".join(part.get("text", "") for part in text if isinstance(part, dict))
+                if text:
+                    yield str(text)
+
+
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 
 

@@ -1,10 +1,10 @@
 import type { AgentSessionStatus, AgentStep, AgentStepStatus } from '@/api/agent'
 
 /** 状态点 / 标签共用色系：灰、蓝、绿、红。 */
-export type StatusTone = 'gray' | 'blue' | 'green' | 'red'
+export type StatusTone = 'gray' | 'blue' | 'amber' | 'green' | 'red'
 
 /** `a-tag` 的预设状态色，语义与 antd 的 default/processing/success/error 对齐。 */
-export type TagTone = 'default' | 'processing' | 'success' | 'error'
+export type TagTone = 'default' | 'processing' | 'warning' | 'success' | 'error'
 
 export interface StatusMeta {
   label: string
@@ -15,6 +15,7 @@ export interface StatusMeta {
 export const sessionStatusMeta: Record<AgentSessionStatus, StatusMeta> = {
   idle: { label: '待开始', tone: 'gray', tag: 'default' },
   planning: { label: '规划中', tone: 'blue', tag: 'processing' },
+  awaiting_approval: { label: '待确认', tone: 'amber', tag: 'warning' },
   running: { label: '执行中', tone: 'blue', tag: 'processing' },
   success: { label: '已完成', tone: 'green', tag: 'success' },
   failed: { label: '失败', tone: 'red', tag: 'error' },

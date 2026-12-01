@@ -56,7 +56,7 @@
               </a-avatar>
               <div class="agent-thinking__bubble">
                 <a-spin size="small" />
-                <span>正在理解目标并规划任务…</span>
+                <span>{{ sendingHint }}</span>
               </div>
             </div>
 
@@ -64,6 +64,11 @@
               v-if="currentSession?.plan"
               class="conversation__plan"
               :plan="currentSession.plan"
+              :session-status="currentSession.status"
+              :approved="currentSession.approved === true"
+              :submitting="deciding"
+              @approve="handleApprove"
+              @reject="handleReject"
             />
           </template>
         </div>
@@ -123,6 +128,8 @@ import { useRoute } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { InfoCircleOutlined, RobotOutlined, SendOutlined } from '@ant-design/icons-vue'
 import {
+  agentSessionEventsUrl,
+  approveAgentPlan,
   cancelAgentSession,
   createAgentSession,
   getAgentSession,
@@ -166,6 +173,9 @@ const sending = ref(false)
 const canceling = ref(false)
 const draft = ref('')
 const selectedModel = ref('group/workbuddy')
+const deciding = ref(false)
+/** 发送后的提示语：规划中和普通对话是两种体验，别都写“规划任务”。 */
+const sendingHint = ref('正在理解目标并规划任务…')
 
 const bodyRef = ref<HTMLElement | null>(null)
 const composerRef = ref<HTMLElement | null>(null)
@@ -250,7 +260,7 @@ async function selectSession(id: string) {
     currentSession.value = session
     upsertSummary(session)
     if (!isTerminalSessionStatus(session.status)) {
-      startPolling(session.id)
+      startStream(session.id)
     }
   } catch {
     // 请求层已经给出错误提示；保持空态，用户可重新点选。
@@ -275,6 +285,7 @@ async function createSession(options: { announce?: boolean } = {}): Promise<Agen
     const response = await createAgentSession({ project_id: projectId.value })
     const session = normalizeSession(response.data)
     stopPolling()
+    stopStream()
     // 让仍在途的「切换会话」响应失效，避免它把刚建的新会话顶掉。
     loadToken += 1
     sessionLoading.value = false
@@ -324,6 +335,71 @@ function stopPolling() {
   pollTargetId = ''
   pollInFlight = false
   pollFailures = 0
+}
+
+let eventSource: EventSource | null = null
+let streamTargetId = ''
+let streamFailures = 0
+
+/**
+ * 优先用 SSE 拿状态（后端 1.2s 节流推快照，助手消息是边生成边落库的）；
+ * 浏览器不支持 EventSource、或连续失败 3 次时退回原来的 2s 轮询，保证演示环境不漏状态。
+ */
+function startStream(id: string) {
+  if (typeof EventSource === 'undefined') {
+    startPolling(id)
+    return
+  }
+  if (eventSource !== null && streamTargetId === id) {
+    return
+  }
+  stopStream()
+  streamTargetId = id
+  streamFailures = 0
+  const source = new EventSource(agentSessionEventsUrl(id), { withCredentials: true })
+  eventSource = source
+
+  source.addEventListener('snapshot', (event) => {
+    if (streamTargetId !== id) {
+      return
+    }
+    streamFailures = 0
+    try {
+      const payload = JSON.parse((event as MessageEvent).data) as { session?: AgentSession } & AgentSession
+      const raw = payload.session ?? payload
+      const session = normalizeSession(raw as AgentSession)
+      if (currentSession.value?.id && currentSession.value.id !== session.id) {
+        return
+      }
+      currentSession.value = session
+      upsertSummary(session)
+      if (isTerminalSessionStatus(session.status)) {
+        stopStream()
+      }
+    } catch {
+      // 单帧解析失败不影响后续帧。
+    }
+  })
+
+  source.onerror = () => {
+    if (streamTargetId !== id) {
+      return
+    }
+    streamFailures += 1
+    if (streamFailures >= MAX_POLL_FAILURES) {
+      stopStream()
+      startPolling(id)
+    }
+  }
+}
+
+function stopStream() {
+  if (eventSource !== null) {
+    eventSource.close()
+    eventSource = null
+  }
+  streamTargetId = ''
+  streamFailures = 0
 }
 
 async function pollSession(id: string) {
@@ -376,6 +452,7 @@ async function handleSend() {
   }
 
   sending.value = true
+  sendingHint.value = '正在理解目标并规划任务…'
   let sessionId = currentSession.value?.id ?? ''
   let optimisticId = ''
 
@@ -410,8 +487,10 @@ async function handleSend() {
     const updated = normalizeSession(response.data.session)
     currentSession.value = updated
     upsertSummary(updated)
+    // chat：助手回复由后端流式写入，SSE 会把增量推到页面上；
+    // plan：进入待确认态，此时不提交任务，等用户点「确认并开始执行」。
     if (!isTerminalSessionStatus(updated.status)) {
-      startPolling(updated.id)
+      startStream(updated.id)
     }
   } catch {
     // 请求层已经提示失败：撤回乐观消息，把输入内容还给用户，避免“话发了但没发出去”。
@@ -443,8 +522,9 @@ async function handleCancel() {
     upsertSummary(updated)
     if (isTerminalSessionStatus(updated.status)) {
       stopPolling()
+      stopStream()
     } else {
-      startPolling(updated.id)
+      startStream(updated.id)
     }
   } catch {
     // 请求层已经提示失败。
@@ -453,10 +533,45 @@ async function handleCancel() {
   }
 }
 
+async function decide(action: 'approve' | 'reject') {
+  const session = currentSession.value
+  if (!session || deciding.value) {
+    return
+  }
+  deciding.value = true
+  try {
+    const response = await approveAgentPlan(session.id, action)
+    const updated = normalizeSession(response.data.session)
+    currentSession.value = updated
+    upsertSummary(updated)
+    if (action === 'approve') {
+      message.success('方案已确认，开始执行')
+      startStream(updated.id)
+    } else {
+      message.info('已驳回该方案，不会提交任务')
+      stopPolling()
+      stopStream()
+    }
+  } catch {
+    // 请求层已经提示失败。
+  } finally {
+    deciding.value = false
+  }
+}
+
+function handleApprove() {
+  void decide('approve')
+}
+
+function handleReject() {
+  void decide('reject')
+}
+
 watch(
   () => [
     currentSession.value?.id ?? '',
     currentSession.value?.messages.length ?? 0,
+    currentSession.value?.messages.map((item) => item.content.length).join(','),
     currentSession.value?.plan?.steps.length ?? 0,
     sending.value
   ],
@@ -475,6 +590,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopPolling()
+  stopStream()
 })
 </script>
 
