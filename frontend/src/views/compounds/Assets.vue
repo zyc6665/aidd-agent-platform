@@ -30,6 +30,24 @@
       </template>
     </AppPageHeader>
 
+    <a-alert
+      v-if="lastStandardization"
+      class="assets-alert"
+      show-icon
+      closable
+      :type="standardizationAlertType"
+      :message="standardizationMessage"
+      data-testid="assets-standardization-summary"
+      @close="lastStandardization = null"
+    >
+      <template #description>
+        <div>{{ t('compounds.dataSpaceStandardizationHint') }}</div>
+        <ul v-if="standardizationWarnings.length" class="standardization-warnings">
+          <li v-for="warning in standardizationWarnings" :key="warning">{{ warning }}</li>
+        </ul>
+      </template>
+    </a-alert>
+
     <AppInlineError
       v-if="loadError"
       class="assets-alert"
@@ -117,6 +135,12 @@
                 <template v-else-if="column.key === 'version'">
                   v{{ record.latest_version?.version ?? 1 }}
                 </template>
+                <template v-else-if="column.key === 'molecule_count'">
+                  <a-tag v-if="moleculeCount(record)" color="blue">
+                    {{ t('compounds.dataSpaceMoleculeCount', { count: moleculeCount(record) }) }}
+                  </a-tag>
+                  <span v-else>-</span>
+                </template>
                 <template v-else-if="column.key === 'created_at'">
                   {{ formatDateTimeOrDash(record.created_at) }}
                 </template>
@@ -150,13 +174,16 @@
         <a-form-item :label="t('compounds.dataSpaceUploadFileLabel')" required>
           <input
             type="file"
-            accept=".pdb,.cif,.mmcif,.fasta,.fa,.sdf,.mol2,.smi,.csv,.tsv,.json,.zip"
+            accept=".pdb,.cif,.mmcif,.fasta,.fa,.sdf,.sd,.mol,.mol2,.smi,.csv,.tsv,.txt,.json,.zip"
             class="import-file-input"
             data-testid="assets-upload-artifact-input"
             @change="handleArtifactFileChange"
           />
           <div v-if="artifactUploadFile" class="import-file-name">
             {{ artifactUploadFile.name }}
+          </div>
+          <div class="import-file-hint">
+            {{ t('compounds.dataSpaceUploadFormatHint') }}
           </div>
         </a-form-item>
         <a-form-item :label="t('compounds.dataSpaceUploadTypeLabel')" required>
@@ -186,6 +213,7 @@
   import ProjectWorkspaceNav from '@/components/projects/ProjectWorkspaceNav.vue'
   import SkeletonList from '@/components/common/SkeletonList.vue'
   import { buildProjectDataViewTabs } from '@/domain/projects'
+  import { artifactMoleculeCount } from '@/domain/artifacts/molecule-library'
   import {
     buildArtifactVersionDownloadUrl,
     getAllProjectArtifacts,
@@ -193,7 +221,11 @@
   } from '@/api/artifacts'
   import { getTaskList } from '@/api/tasks'
   import { triggerProtectedFileDownload } from '@/utils/protected-file-access'
-  import type { AssetArtifactType, TypedArtifact } from '@/types/artifacts'
+  import type {
+    ArtifactStandardizationSummary,
+    AssetArtifactType,
+    TypedArtifact
+  } from '@/types/artifacts'
   import type { Task } from '@/types/models'
 
   const route = useRoute()
@@ -215,6 +247,7 @@
     { title: t('compounds.dataSpaceColType'), key: 'artifact_type', width: 140 },
     { title: t('compounds.dataSpaceColFilename'), key: 'filename', width: 220 },
     { title: t('compounds.dataSpaceColVersion'), key: 'version', width: 80 },
+    { title: t('compounds.dataSpaceColMolecules'), key: 'molecule_count', width: 110 },
     { title: t('common.createdAt'), key: 'created_at', width: 160 },
     { title: t('common.actions'), key: 'actions', width: 100 }
   ])
@@ -285,11 +318,40 @@
     return artifactFilterOptions.find(item => item.value === type)?.label ?? type
   }
 
+  function moleculeCount(artifact: TypedArtifact): number {
+    return artifactMoleculeCount(artifact)
+  }
+
   const artifactUploadVisible = ref(false)
   const artifactUploading = ref(false)
   const artifactUploadFile = ref<File | null>(null)
   const artifactUploadType = ref<AssetArtifactType>('protein_structure')
   const artifactUploadDescription = ref('')
+  const lastStandardization = ref<ArtifactStandardizationSummary | null>(null)
+
+  const standardizationAlertType = computed(() => {
+    const summary = lastStandardization.value
+    if (!summary) return 'info'
+    if (summary.status === 'failed') return 'error'
+    if (summary.status === 'partial' || (summary.skipped_count ?? 0) > 0) return 'warning'
+    return 'success'
+  })
+
+  const standardizationMessage = computed(() => {
+    const summary = lastStandardization.value
+    if (!summary) return ''
+    if (summary.status === 'failed') {
+      return t('compounds.dataSpaceStandardizationFailed', {
+        error: summary.error || t('compounds.dataSpaceStandardizationUnknownError')
+      })
+    }
+    return t('compounds.dataSpaceStandardizationSummary', {
+      valid: summary.output_count ?? 0,
+      skipped: summary.skipped_count ?? 0
+    })
+  })
+
+  const standardizationWarnings = computed(() => lastStandardization.value?.warnings ?? [])
 
   async function loadAll(): Promise<void> {
     if (!projectId.value) return
@@ -336,9 +398,19 @@
     const lower = file.name.toLowerCase()
     if (lower.endsWith('.pdb') || lower.endsWith('.cif') || lower.endsWith('.mmcif')) {
       artifactUploadType.value = 'protein_structure'
-    } else if (lower.endsWith('.sdf') || lower.endsWith('.mol2')) {
+    } else if (
+      lower.endsWith('.sdf') ||
+      lower.endsWith('.sd') ||
+      lower.endsWith('.mol') ||
+      lower.endsWith('.mol2')
+    ) {
       artifactUploadType.value = 'ligand_structure'
-    } else if (lower.endsWith('.csv') || lower.endsWith('.smi') || lower.endsWith('.tsv')) {
+    } else if (
+      lower.endsWith('.csv') ||
+      lower.endsWith('.smi') ||
+      lower.endsWith('.tsv') ||
+      lower.endsWith('.txt')
+    ) {
       artifactUploadType.value = 'molecule_table'
     } else {
       artifactUploadType.value = 'dataset'
@@ -352,8 +424,9 @@
     }
     const option = artifactTypeOptions.find(item => item.value === artifactUploadType.value)
     artifactUploading.value = true
+    lastStandardization.value = null
     try {
-      await uploadProjectArtifact(projectId.value, {
+      const response = await uploadProjectArtifact(projectId.value, {
         file: artifactUploadFile.value,
         artifact_type: artifactUploadType.value,
         semantic_type: option?.semantic ?? artifactUploadType.value,
@@ -362,7 +435,22 @@
           : {}),
         description: artifactUploadDescription.value.trim() || undefined,
       })
+      const summary = response.data?.standardization ?? null
+      lastStandardization.value = summary
       message.success(t('compounds.dataSpaceUploadSuccess'))
+      if (summary?.status === 'failed') {
+        message.warning(
+          t('compounds.dataSpaceStandardizationFailed', {
+            error: summary.error || t('compounds.dataSpaceStandardizationUnknownError')
+          })
+        )
+      } else if ((summary?.skipped_count ?? 0) > 0) {
+        message.warning(
+          t('compounds.dataSpaceStandardizationSkipped', {
+            count: summary?.skipped_count ?? 0
+          })
+        )
+      }
       artifactUploadVisible.value = false
       await loadAll()
     } catch {
@@ -452,5 +540,17 @@
     margin-top: @spacing-xs;
     color: @text-tertiary;
     font-size: @font-size-xs;
+  }
+
+  .import-file-hint {
+    margin-top: @spacing-xs;
+    color: @text-tertiary;
+    font-size: @font-size-xs;
+    line-height: 1.5;
+  }
+
+  .standardization-warnings {
+    margin: @spacing-xs 0 0;
+    padding-left: @spacing-lg;
   }
 </style>

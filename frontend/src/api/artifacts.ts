@@ -107,6 +107,10 @@ export const uploadProjectArtifact = (
     formData.append('expires_at', input.expires_at)
   }
 
+  if (input.standardize !== undefined) {
+    formData.append('standardize', String(input.standardize))
+  }
+
   return post<TypedArtifact>(`/projects/${projectId}/artifacts`, formData, {
     timeout: 5 * 60_000,
     headers: { 'Content-Type': 'multipart/form-data' },

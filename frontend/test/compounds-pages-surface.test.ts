@@ -160,6 +160,14 @@ test('Assets.vue 收敛为项目 Artifact 数据空间（按调用分组上传�
   assert.ok(source.includes('uploadProjectArtifact'), 'Assets.vue 必须调用 uploadProjectArtifact')
   assert.ok(source.includes('getAllProjectArtifacts'), 'Assets.vue 必须加载项目 Artifact 数据空间')
   assert.ok(source.includes('artifactGroups'), 'Assets.vue 必须按工具调用分组展示数据空间')
+  assert.ok(
+    source.includes('assets-standardization-summary'),
+    'Assets.vue 上传后必须展示标准化摘要'
+  )
+  assert.ok(
+    source.includes('dataSpaceUploadFormatHint'),
+    'Assets.vue 必须说明上传格式与标准化行为'
+  )
 })
 
 test('数据资产页收敛为按调用目录分组的数据空间，候选物在独立页面', () => {

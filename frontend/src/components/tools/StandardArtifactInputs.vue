@@ -30,6 +30,15 @@
             </div>
           </a-select-option>
         </a-select>
+        <LibraryMoleculeSelect
+          v-if="libraryArtifact(slot)"
+          :artifact="libraryArtifact(slot)!"
+          :project-artifacts="projectArtifacts"
+          @select="handleLibraryMolecule(slot.name, $event)"
+        />
+        <p v-if="libraryArtifact(slot)" class="standard-artifact-library-hint">
+          {{ t('tools.libraryMoleculeHint') }}
+        </p>
         <ArtifactFilePicker
           :upload-list="uploadLists[slot.name] ?? []"
           :selected-artifact="null"
@@ -62,7 +71,9 @@
     getStandardInputAccept,
     type StandardArtifactInputSlot,
   } from '@/domain/tools'
+  import { isMoleculeLibrary } from '@/domain/artifacts/molecule-library'
   import ArtifactFilePicker from './ArtifactFilePicker.vue'
+  import LibraryMoleculeSelect from './LibraryMoleculeSelect.vue'
 
   const { t } = useI18n()
 
@@ -102,6 +113,32 @@
   const selectArtifact = (slotName: string, value: unknown) => {
     emit('select-artifact', slotName, typeof value === 'string' ? value : undefined)
   }
+
+  const libraryArtifact = (slot: StandardArtifactInputSlot): TypedArtifact | undefined => {
+    const artifact = props.selectedArtifacts[slot.name]
+    return isMoleculeLibrary(artifact) ? artifact : undefined
+  }
+
+  /**
+   * 工具输入槽只接受一个文件。选中库里的某一行后，把它物化成单条 SDF
+   * 交给现有上传链路，父层的 updateStandardInputFileList 会清空
+   * selectedArtifact，提交时走 standard_input_uploads。
+   */
+  const handleLibraryMolecule = (
+    slotName: string,
+    payload: { file: File; row: { moleculeId: string } }
+  ) => {
+    const { file, row } = payload
+    emit('update-upload-list', slotName, [
+      {
+        uid: `library-${slotName}-${row.moleculeId}-${Date.now()}`,
+        name: file.name,
+        status: 'done',
+        size: file.size,
+        originFileObj: file,
+      } as UploadFile,
+    ])
+  }
 </script>
 
 <style scoped lang="less">
@@ -130,5 +167,11 @@
       color: @text-color-light-tertiary;
       font-size: @font-size-sm;
     }
+  }
+
+  .standard-artifact-library-hint {
+    margin: 0;
+    color: @text-color-light-tertiary;
+    font-size: @font-size-sm;
   }
 </style>

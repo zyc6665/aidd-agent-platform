@@ -1324,6 +1324,13 @@ export default {
     selectProjectArtifact: 'Select a project file',
     noCompatibleArtifact:
       'The project has no artifact compatible with this input yet: upload a file, or produce one in the project first.',
+    libraryMoleculePlaceholder: 'Select one molecule from the library',
+    libraryMoleculeHint:
+      'This is a multi-molecule library. Selecting one molecule materializes a single-record SDF for this input.',
+    libraryMoleculeLoadFailed:
+      'Unable to read this library molecule table. Check that its standardized artifacts are complete.',
+    libraryMoleculeExtractFailed:
+      'Unable to extract this molecule from the library. Please select another one.',
     noArtifacts: 'No reusable artifacts yet',
     selectCompatibleArtifact: 'Select Compatible Artifact by Hierarchy',
     selectArtifactGroup: 'Select Group First',
@@ -1409,13 +1416,29 @@ export default {
     dataSpaceColVersion: 'Version',
     dataSpaceUploadTitle: 'Upload File to Project Data Space',
     dataSpaceUploadSubmit: 'Upload',
-    dataSpaceUploadFileLabel: 'Select file (PDB / CIF / FASTA / SDF / MOL2 / CSV / SMI)',
+    dataSpaceUploadFileLabel:
+      'Select file (PDB / CIF / FASTA / SDF / SD / MOL / MOL2 / CSV / TSV / SMI / TXT)',
     dataSpaceUploadTypeLabel: 'Data Type',
     dataSpaceUploadDescLabel: 'Description (Optional)',
     dataSpaceUploadDescPlaceholder: 'e.g. EGFR wild-type receptor structure',
     dataSpaceUploadFileRequired: 'Please select a file to upload',
     dataSpaceUploadSuccess: 'Uploaded to project data space',
     dataSpaceUploadFailed: 'Failed to upload to project data space',
+    dataSpaceUploadFormatHint:
+      'SDF / SD / MOL / MOL2 / PDB are split into a per-molecule table with 3D structures; CSV / TSV / SMI / TXT must contain a smiles column. Up to 50 molecules per upload; unreadable molecules are skipped and listed in the standardization report.',
+    dataSpaceStandardizationSummary:
+      'Standardized {valid} molecules, skipped {skipped}.',
+    dataSpaceStandardizationSkipped:
+      '{count} molecules were unreadable or duplicated and skipped; see the standardization report.',
+    dataSpaceStandardizationFailed: 'Standardization failed: {error}',
+    dataSpaceStandardizationUnknownError: 'unknown error',
+    dataSpaceStandardizationHint:
+      'The original file is kept; the per-molecule table, 2D/3D structures, and standardization report are saved as separate artifacts.',
+    dataSpaceColMolecules: 'Molecules',
+    dataSpaceMoleculeCount: '{count} molecules',
+    dataSpaceLibraryBadge: 'Ligand library · {count} molecules',
+    dataSpaceTableBadge: 'Standardized table · {count} rows',
+    dataSpaceLibrary3d: '{count} with 3D conformers',
     detail: {
       title: 'Compound detail',
       subtitle: 'Inspect the compound structure, molecular properties and similar compounds',

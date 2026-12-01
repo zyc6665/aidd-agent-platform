@@ -29,6 +29,9 @@ export interface ArtifactVersion {
     metadata?: Record<string, unknown>
     [key: string]: unknown
   } | null
+  // 标准化/工具写入的轻量摘要：分子数、行数、跳过原因等。列表页不必再打开
+  // JSON 角色文件。
+  summary_json?: Record<string, unknown> | null
   expires_at?: string | null
   created_at: string
   // 版本级来源：产出该版本的任务（source_task_id）与该任务的哪次尝试/重试
@@ -36,6 +39,24 @@ export interface ArtifactVersion {
   source_task_id?: string | null
   source_attempt_id?: string | null
   files?: ArtifactVersionFile[]
+}
+
+export interface ArtifactStandardizationSummary {
+  status: 'succeeded' | 'partial' | 'failed' | (string & {})
+  source_artifact_id?: string
+  source_filename?: string
+  source_format?: string
+  input_count?: number
+  output_count?: number
+  valid_count?: number
+  skipped_count?: number
+  rejected_count?: number
+  rejection_reasons?: Record<string, number>
+  table_artifact_id?: string | null
+  ligand_artifact_id?: string | null
+  report_artifact_id?: string | null
+  warnings?: string[]
+  error?: string | null
 }
 
 export interface TypedArtifact {
@@ -52,6 +73,8 @@ export interface TypedArtifact {
   latest_version: ArtifactVersion
   versions?: ArtifactVersion[]
   deduplicated?: boolean
+  // 仅上传接口返回：小分子文件在上传时被标准化后的摘要。
+  standardization?: ArtifactStandardizationSummary | null
   created_at: string
   updated_at: string
   [key: string]: unknown
@@ -144,4 +167,5 @@ export interface ArtifactUploadInput {
   standard_version?: number
   description?: string
   expires_at?: string
+  standardize?: boolean
 }

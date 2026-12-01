@@ -492,6 +492,8 @@ async function handleWorkflowInputUpload(semanticType: string, file: File) {
           ...(standardMatch
             ? { standard_type: standardMatch[1], standard_version: Number(standardMatch[2]) }
             : {}),
+          // 工作流输入只需要可引用的版本，标准化留给项目数据空间的显式上传。
+          standardize: false,
         })
         await loadProjectWorkflowArtifacts()
         handleWorkflowInputSelect(

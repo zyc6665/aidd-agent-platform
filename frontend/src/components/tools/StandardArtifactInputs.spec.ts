@@ -43,6 +43,18 @@ const stubs = {
     template: '<select class="artifact-select" :value="value" @change="$emit(\'change\', $event.target.value)"><slot /></select>',
   },
   ASelectOption: { props: ['value'], template: '<option :value="value"><slot /></option>' },
+  LibraryMoleculeSelect: {
+    props: ['artifact', 'projectArtifacts'],
+    emits: ['select'],
+    data: () => ({
+      payload: {
+        file: new File(['mol-1\n$$$$\n'], 'mol-1.sdf', { type: 'chemical/x-mdl-sdfile' }),
+        row: { moleculeId: 'mol-1' },
+      },
+    }),
+    template:
+      '<button type="button" class="library-molecule-stub" @click="$emit(\'select\', payload)">library</button>',
+  },
 }
 
 describe('StandardArtifactInputs', () => {
@@ -102,5 +114,46 @@ describe('StandardArtifactInputs', () => {
     await wrapper.find('.artifact-select').setValue('version-1')
 
     expect(wrapper.emitted('select-artifact')).toEqual([['molecules', 'version-1']])
+  })
+
+  it('materializes a selected library molecule as a single upload file', async () => {
+    const base = makeArtifact()
+    const library = makeArtifact({
+      id: 'library-1',
+      artifact_type: 'ligand_structure',
+      semantic_type: 'ligand_structure@1',
+      standard_type: 'ligand_structure',
+      latest_version: {
+        ...base.latest_version,
+        id: 'library-version-1',
+        summary_json: { molecule_count: 2, ligand_id: 'library:source-1' },
+      },
+    })
+
+    const wrapper = mount(StandardArtifactInputs, {
+      props: {
+        slots: [{ name: 'fragment', type: 'ligand_structure@1', required: true }],
+        currentProjectId: 'project-1',
+        projectArtifacts: [library],
+        loading: false,
+        selectedArtifacts: { fragment: library },
+        uploadLists: {},
+        toolId: 'tool-1',
+        toolSlug: 'lddm',
+      },
+      global: { plugins: [i18n], stubs },
+    })
+
+    expect(wrapper.find('.library-molecule-stub').exists()).toBe(true)
+    await wrapper.find('.library-molecule-stub').trigger('click')
+
+    const emitted = wrapper.emitted('update-upload-list')
+    expect(emitted).toHaveLength(1)
+    expect(emitted?.[0]?.[0]).toBe('fragment')
+    const files = emitted?.[0]?.[1] as UploadFile[] | undefined
+    const file = files?.[0]
+    expect(file?.name).toBe('mol-1.sdf')
+    expect(file?.status).toBe('done')
+    expect(file?.originFileObj).toBeInstanceOf(File)
   })
 })
