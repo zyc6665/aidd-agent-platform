@@ -209,7 +209,8 @@ async def post_message(
 
     user_message = AgentMessage(session_id=str(session_row.id), role="user", content=content, meta={})
     db.add(user_message)
-    if session_row.title in {"新会话", ""}:
+    auto_title = session_row.title in {"新会话", ""}
+    if auto_title:
         session_row.title = content[:30]
     session_row.status = "planning"
     await db.commit()
@@ -223,6 +224,11 @@ async def post_message(
         logger.warning("LLM 规划失败，降级为内置计划: %s", exc)
         plan = plan_mod.default_plan(context)
         issues = [f"大模型调用失败（{type(exc).__name__}），已使用平台内置计划继续执行"]
+
+    if auto_title:
+        # 用模型总结的意图做会话标题，比裸截用户原话更好认
+        short = " ".join(str(plan.get("intent") or "").split())
+        session_row.title = (short or content)[:40]
 
     steps = [
         {**step, "status": "pending", "task_id": None, "progress": 0, "outputs": None, "error": None}
