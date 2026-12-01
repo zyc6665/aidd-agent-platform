@@ -1,6 +1,16 @@
 <template>
   <header class="app-page-header" :class="`app-page-header--${align}`">
     <div class="app-page-header__copy">
+      <button
+        v-if="showBack"
+        class="app-page-header__back"
+        type="button"
+        data-testid="app-page-header-back"
+        @click="goBack"
+      >
+        <ArrowLeftOutlined />
+        {{ t('common.back') }}
+      </button>
       <p v-if="eyebrow" class="app-page-header__eyebrow">{{ eyebrow }}</p>
       <h1 class="app-page-header__title">{{ title }}</h1>
       <p v-if="subtitle" class="app-page-header__subtitle">{{ subtitle }}</p>
@@ -12,14 +22,44 @@
 </template>
 
 <script setup lang="ts">
-  withDefaults(defineProps<{
+  import { useRouter } from 'vue-router'
+  import { useI18n } from 'vue-i18n'
+  import { ArrowLeftOutlined } from '@ant-design/icons-vue'
+
+  const props = withDefaults(defineProps<{
     title: string
     subtitle?: string
     eyebrow?: string
     align?: 'start' | 'center'
+    /** 工作台/详情页显示「返回」；列表页保持不显示。 */
+    showBack?: boolean
+    /** 指定返回目标；不传时优先浏览器历史，没有历史回工作台。 */
+    backTo?: string
+    backFallback?: string
   }>(), {
-    align: 'start'
+    align: 'start',
+    showBack: false,
+    backTo: undefined,
+    backFallback: '/workspace'
   })
+
+  const router = useRouter()
+  const { t } = useI18n()
+
+  function goBack(): void {
+    if (props.backTo) {
+      void router.push(props.backTo)
+      return
+    }
+    const historyState = typeof window !== 'undefined'
+      ? window.history.state as { back?: string } | null
+      : null
+    if (historyState?.back) {
+      router.back()
+      return
+    }
+    void router.push(props.backFallback)
+  }
 </script>
 
 <style scoped lang="less">
@@ -52,6 +92,31 @@
       max-width: 760px;
       margin-right: auto;
       margin-left: auto;
+    }
+  }
+
+  .app-page-header__back {
+    display: inline-flex;
+    align-items: center;
+    gap: @spacing-xs;
+    margin: 0 0 @spacing-sm;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: @text-color-light-secondary;
+    font-size: @font-size-sm;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: color @transition-base;
+
+    &:hover {
+      color: @accent-color;
+    }
+
+    &:focus-visible {
+      outline: 2px solid @accent-color;
+      outline-offset: 2px;
+      border-radius: @border-radius-sm;
     }
   }
 

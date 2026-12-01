@@ -990,7 +990,7 @@ const paramFields = computed(() => [
 
 <template>
   <main class="screen-config" data-testid="screen-config-page">
-    <AppPageHeader :title="t('screening.config.title')" :subtitle="t('screening.config.subtitle')" />
+    <AppPageHeader :title="t('screening.config.title')" :subtitle="t('screening.config.subtitle')" show-back />
 
     <a-card
       v-if="!projectIdOverride"

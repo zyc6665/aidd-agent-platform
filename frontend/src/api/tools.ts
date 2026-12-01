@@ -1,4 +1,4 @@
-import { get, post, put, patch, del } from './request'
+import { get, post, put, patch, del, type RequestOptions } from './request'
 import type { ApiResponse } from '@/types/api'
 import type {
   Tool, Category, Tag, ToolVersion, PaginatedResponse, PaginationParams,
@@ -95,8 +95,11 @@ export const getWorkbenchGroups = (): Promise<ApiResponse<WorkbenchGroup[]>> => 
 }
 
 // 获取工具详情
-export const getToolDetail = (id: string): Promise<ApiResponse<Tool>> => {
-  return get<Tool>(`/tools/${id}`)
+export const getToolDetail = (
+  id: string,
+  config?: RequestOptions
+): Promise<ApiResponse<Tool>> => {
+  return get<Tool>(`/tools/${id}`, undefined, config)
 }
 
 export const getToolExample = (id: string): Promise<ApiResponse<ToolExample | null>> => {

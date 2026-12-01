@@ -12,7 +12,9 @@ const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
   resolve: vi.fn(),
   submit: vi.fn(),
-  upload: vi.fn()
+  upload: vi.fn(),
+  listArtifacts: vi.fn(),
+  getArtifact: vi.fn()
 }))
 
 vi.mock('vue-i18n', () => ({
@@ -32,7 +34,11 @@ vi.mock('@/stores/user', () => ({ useUserStore: () => ({ userInfo: { id: 'test-u
 vi.mock('@/api/tools', () => ({ getToolList: mocks.listTools }))
 vi.mock('@/api/design', () => ({ resolveToolBySlug: mocks.resolve, submitDesignTask: mocks.submit }))
 vi.mock('@/api/files', () => ({ uploadFile: mocks.upload }))
-vi.mock('@/api/artifacts', () => ({ uploadProjectArtifact: vi.fn() }))
+vi.mock('@/api/artifacts', () => ({
+  uploadProjectArtifact: vi.fn(),
+  getAllProjectArtifacts: mocks.listArtifacts,
+  getArtifact: mocks.getArtifact
+}))
 vi.mock('@/api/projects', () => ({ listProjects: mocks.listProjects }))
 
 const pocket = {
@@ -185,6 +191,8 @@ beforeEach(async () => {
   mocks.resolve.mockImplementation(async slug => ({ tool: { id: slug }, version: { id: `${slug}-v1` } }))
   mocks.submit.mockResolvedValue({ data: { id: 'task' } })
   mocks.upload.mockResolvedValue({ data: { id: 'ligand' } })
+  mocks.listArtifacts.mockResolvedValue({ data: { items: [] } })
+  mocks.getArtifact.mockResolvedValue({ data: { id: 'artifact', latest_version: { id: 'v1', files: [] } } })
   wrapper = mountPage()
   await flushPromises()
   await get('pick-pocket').trigger('click')
@@ -219,6 +227,13 @@ describe('MoleculeGeneration', () => {
     await get('molecule-mode-fragment').trigger('click')
     expect(hidden('molecule-fragment-name')).toBe(true)
     expect(blocked()).toBe(true)
+  })
+
+  it('offers a project fragment picker and explains coordinate requirements', async () => {
+    await selectModel(LDDM)
+    await get('molecule-mode-fragment').trigger('click')
+    expect(get('molecule-fragment-coordinate-hint').text()).toBe('design.molecule.fragmentCoordinateHint')
+    expect(wrapper.find('[data-testid="fragment-artifact-select"]').exists()).toBe(true)
   })
 
   it('requires ligand files for fragment mode, hides dock mode card, and clears on de novo or reset', async () => {

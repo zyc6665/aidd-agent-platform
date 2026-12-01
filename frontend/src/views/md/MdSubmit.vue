@@ -1,6 +1,6 @@
 <template>
   <div class="md-submit" data-testid="md-submit-page">
-    <app-page-header :title="t('md.submit.title')" :subtitle="t('md.submit.subtitle')" />
+    <app-page-header :title="t('md.submit.title')" :subtitle="t('md.submit.subtitle')" show-back />
 
     <a-card :bordered="false" class="md-submit__card">
       <div class="md-submit__model">

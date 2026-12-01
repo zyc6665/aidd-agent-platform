@@ -3,7 +3,7 @@
     <div class="container">
       <SkeletonDetail v-if="loading && !tool" />
       <div v-else-if="tool" class="tool-detail-shell">
-        <AppPageHeader :title="tool.name" :subtitle="detailSubtitle">
+        <AppPageHeader :title="tool.name" :subtitle="detailSubtitle" show-back>
           <template #actions>
             <ToolDetailHeaderActions
               :tool="tool"

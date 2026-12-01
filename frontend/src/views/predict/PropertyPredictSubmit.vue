@@ -748,6 +748,7 @@ onMounted(() => {
       v-if="!projectIdOverride"
       :title="t('predict.submit.title')"
       :subtitle="t('predict.submit.subtitle')"
+      show-back
     />
 
     <a-card

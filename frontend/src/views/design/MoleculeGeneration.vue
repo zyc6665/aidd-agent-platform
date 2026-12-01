@@ -1,6 +1,6 @@
 <template>
   <main class="design-page" data-testid="molecule-generation-page">
-    <AppPageHeader :title="t('design.molecule.title')" :subtitle="t('design.molecule.subtitle')" />
+    <AppPageHeader :title="t('design.molecule.title')" :subtitle="t('design.molecule.subtitle')" show-back />
 
     <a-spin :spinning="resolving">
       <a-alert
@@ -149,6 +149,9 @@
       <section v-if="needsLigandFile" class="design-section fragment-section" data-testid="molecule-fragment-section">
         <h3 class="design-section__title">{{ t('design.molecule.fragmentTitle') }}</h3>
         <p class="fragment-hint">{{ t(generationMode === 'linking' ? 'design.molecule.fragmentHintLinking' : 'design.molecule.fragmentHint') }}</p>
+        <p class="fragment-hint" data-testid="molecule-fragment-coordinate-hint">
+          {{ t('design.molecule.fragmentCoordinateHint') }}
+        </p>
         <div class="source-upload">
           <a-upload
             :show-upload-list="false"
@@ -159,8 +162,22 @@
           >
             <a-button size="small" :disabled="submitting">{{ t('design.molecule.chooseFile') }}</a-button>
           </a-upload>
+          <FragmentArtifactPicker
+            v-if="activeProjectId"
+            :project-id="activeProjectId"
+            :disabled="submitting"
+            @select="handleFragmentFile"
+          />
           <span v-if="fragmentFile" class="source-file" data-testid="molecule-fragment-name">{{ fragmentFile.name }}</span>
         </div>
+        <a-alert
+          v-if="fragmentFarFromPocket"
+          class="fragment-alert"
+          type="warning"
+          show-icon
+          :message="t('design.molecule.fragmentFarFromPocket', { distance: fragmentPocketDistance })"
+          data-testid="molecule-fragment-pocket-distance"
+        />
         <div v-if="fragmentFile && !fragmentParsing" class="fragment-preview" data-testid="molecule-fragment-preview">
           <span>
             {{ fragmentCount === null
@@ -362,6 +379,7 @@
   import ModelParameterForm from '@/components/design/ModelParameterForm.vue'
   import ParameterPresets from '@/components/design/ParameterPresets.vue'
   import FragmentSketchModal from '@/components/design/FragmentSketchModal.vue'
+  import FragmentArtifactPicker from '@/components/design/FragmentArtifactPicker.vue'
   import MoleculeInlineFragmentCard from '@/components/design/MoleculeInlineFragmentCard.vue'
   import MoleculeDesignContextPanel from '@/components/design/MoleculeDesignContextPanel.vue'
   import TaskProgressCard from '@/components/tasks/TaskProgressCard.vue'
@@ -923,6 +941,40 @@
       ? pocketSelection.value?.center ?? null
       : pocketPanelState.value.center
   )
+
+  const fragmentGeometry = computed(() => {
+    const molecule = fragmentMolecule.value
+    if (!molecule) return null
+    const atoms = molecule.atoms.filter(atom => atom.element !== 'H')
+    if (atoms.length < 2) return null
+    const centroid = atoms.reduce(
+      (acc, atom) => ({ x: acc.x + atom.x / atoms.length, y: acc.y + atom.y / atoms.length, z: acc.z + atom.z / atoms.length }),
+      { x: 0, y: 0, z: 0 }
+    )
+    const zs = atoms.map(atom => atom.z)
+    return { centroid, zSpread: Math.max(...zs) - Math.min(...zs) }
+  })
+
+  /** 片段质心到口袋中心的距离；没有口袋或片段不是 3D 时返回 null。 */
+  const fragmentPocketDistance = computed<number | null>(() => {
+    const center = activeCenter.value
+    const geometry = fragmentGeometry.value
+    if (!center || !geometry) return null
+    const { x, y, z } = center
+    if (![x, y, z].every(value => typeof value === 'number' && Number.isFinite(value))) return null
+    const distance = Math.hypot(
+      geometry.centroid.x - (x as number),
+      geometry.centroid.y - (y as number),
+      geometry.centroid.z - (z as number)
+    )
+    return Math.round(distance * 10) / 10
+  })
+
+  // 2D 片段的 z 坐标没有意义，不拿它判断是否偏离口袋。
+  const fragmentFarFromPocket = computed(() => {
+    const distance = fragmentPocketDistance.value
+    return distance !== null && (fragmentGeometry.value?.zSpread ?? 0) >= 1 && distance > 20
+  })
 
   const activeBoxSize = computed(() =>
     activePocketMode.value === 'project'

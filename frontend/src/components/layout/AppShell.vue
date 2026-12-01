@@ -383,10 +383,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 .sidebar-collapsed .shell-sidebar {
   width: @sidebar-collapsed-width;
 
-  &:hover {
-    width: @sidebar-width;
-    box-shadow: @shadow-xl;
-  }
+  // 折叠后不能靠 hover 自动展开：按钮本身就在侧栏里，点完鼠标仍停在按钮上，
+  // 会立刻把宽度拉回 240px，看起来像「点了没反应」。恢复宽度只走折叠按钮。
 }
 
 // ── 品牌区 ──

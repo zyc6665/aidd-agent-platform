@@ -51,10 +51,13 @@ export const useToolsStore = defineStore('tools', () => {
     loading.value = true
     try {
       let res: Awaited<ReturnType<typeof getToolDetail>>
+      const isUuid = UUID_PATTERN.test(id)
       try {
-        res = await getToolDetail(id)
+        // 路由允许用 slug 打开工具详情；slug 不是后端主键，先试一次必然 404。
+        // 这次 404 是预期内的回退探测，不能弹「工具不存在」的全局提示。
+        res = await getToolDetail(id, { silent: !isUuid })
       } catch (err) {
-        if (UUID_PATTERN.test(id)) throw err
+        if (isUuid) throw err
         const listRes = await getToolList({ search: id, page_size: 20 })
         const matched = listRes?.data?.items?.find(item => item.slug === id)
         if (!matched) throw err

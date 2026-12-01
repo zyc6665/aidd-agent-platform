@@ -1,6 +1,6 @@
 <template>
   <main class="design-page" data-testid="peptide-design-page">
-    <AppPageHeader :title="t('design.peptide.title')" :subtitle="t('design.peptide.subtitle')" />
+    <AppPageHeader :title="t('design.peptide.title')" :subtitle="t('design.peptide.subtitle')" show-back />
 
     <a-spin :spinning="resolving">
       <a-alert
