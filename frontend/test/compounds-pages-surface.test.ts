@@ -168,6 +168,14 @@ test('Assets.vue 收敛为项目 Artifact 数据空间（按调用分组上传�
     source.includes('dataSpaceUploadFormatHint'),
     'Assets.vue 必须说明上传格式与标准化行为'
   )
+  assert.ok(
+    source.includes("summary.status === 'skipped'"),
+    'Assets.vue 必须把超限跳过提示为警告而非失败'
+  )
+  assert.ok(
+    source.includes('dataSpaceStandardizationDeferred'),
+    'Assets.vue 必须为超限跳过提供专门文案'
+  )
 })
 
 test('数据资产页收敛为按调用目录分组的数据空间，候选物在独立页面', () => {

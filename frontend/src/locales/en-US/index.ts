@@ -1431,6 +1431,7 @@ export default {
     dataSpaceStandardizationSkipped:
       '{count} molecules were unreadable or duplicated and skipped; see the standardization report.',
     dataSpaceStandardizationFailed: 'Standardization failed: {error}',
+    dataSpaceStandardizationDeferred: 'Not standardized: {error}',
     dataSpaceStandardizationUnknownError: 'unknown error',
     dataSpaceStandardizationHint:
       'The original file is kept; the per-molecule table, 2D/3D structures, and standardization report are saved as separate artifacts.',

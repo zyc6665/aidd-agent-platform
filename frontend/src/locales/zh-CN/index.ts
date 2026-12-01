@@ -1422,6 +1422,7 @@ export default {
     dataSpaceStandardizationSummary: '已标准化 {valid} 个分子，跳过 {skipped} 个。',
     dataSpaceStandardizationSkipped: '有 {count} 个分子无法解析或重复，已跳过，详见标准化报告。',
     dataSpaceStandardizationFailed: '标准化失败：{error}',
+    dataSpaceStandardizationDeferred: '未做标准化：{error}',
     dataSpaceStandardizationUnknownError: '未知错误',
     dataSpaceStandardizationHint:
       '原始文件已保留；单分子表、2D/3D 结构与标准化报告已作为独立产物保存。',

@@ -333,7 +333,13 @@
     const summary = lastStandardization.value
     if (!summary) return 'info'
     if (summary.status === 'failed') return 'error'
-    if (summary.status === 'partial' || (summary.skipped_count ?? 0) > 0) return 'warning'
+    if (
+      summary.status === 'partial' ||
+      summary.status === 'skipped' ||
+      (summary.skipped_count ?? 0) > 0
+    ) {
+      return 'warning'
+    }
     return 'success'
   })
 
@@ -342,6 +348,11 @@
     if (!summary) return ''
     if (summary.status === 'failed') {
       return t('compounds.dataSpaceStandardizationFailed', {
+        error: summary.error || t('compounds.dataSpaceStandardizationUnknownError')
+      })
+    }
+    if (summary.status === 'skipped') {
+      return t('compounds.dataSpaceStandardizationDeferred', {
         error: summary.error || t('compounds.dataSpaceStandardizationUnknownError')
       })
     }
