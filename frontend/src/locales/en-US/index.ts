@@ -4386,7 +4386,7 @@ export default {
 
   // Footer
   footer: {
-    copyright: '© China Meheco Group Co., Ltd.',
+    copyright: '© Simcere Pharmaceutical Group',
     about: 'About Us',
     contact: 'Contact',
     docs: 'Documentation',

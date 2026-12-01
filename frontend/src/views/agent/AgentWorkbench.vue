@@ -2,7 +2,7 @@
   <div class="agent-page">
     <header class="demo-banner">
       <InfoCircleOutlined class="demo-banner__icon" />
-      <span><strong>演示环境</strong> · 本页由大模型驱动，结果来自平台真实计算任务</span>
+      <span>本页由大模型驱动，结果来自平台真实计算任务</span>
     </header>
 
     <div class="agent-workbench">

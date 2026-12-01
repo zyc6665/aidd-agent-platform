@@ -4350,7 +4350,7 @@ export default {
     }
   },
   footer: {
-    copyright: '© 中国医药健康产业股份有限公司',
+    copyright: '© 先声药业集团',
     about: '关于我们',
     contact: '联系我们',
     docs: '文档',
