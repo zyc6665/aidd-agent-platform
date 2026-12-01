@@ -325,13 +325,14 @@ async def post_message(
     if auto_title:
         session_row.title = content[:30]
     session_row.status = "planning"
-    # 新一轮请求即重置上一轮计划与审批状态
-    session_row.state = {k: v for k, v in (session_row.state or {}).items() if k == "_context"}
+    # 注意：这里不清空上一轮的计划与产物。多轮追问要能继续看到/分析已跑出的结果；
+    # 只有在真的产出新计划时（plan 分支）才整体替换 state。
     await db.commit()
 
     context = await build_project_context(db, str(session_row.project_id))
     history = await _history(db, str(session_row.id))
-    prompt = plan_mod.build_prompt(context, content, history)
+    session_results = plan_mod.describe_session_results((session_row.state or {}).get("steps") or [])
+    prompt = plan_mod.build_prompt(context, content, history, session_results)
 
     issues: list[str] = []
     try:
@@ -367,7 +368,7 @@ async def post_message(
             _stream_assistant_reply(
                 str(session_row.id),
                 str(assistant_message.id),
-                plan_mod.build_chat_prompt(context, content, history),
+                plan_mod.build_chat_prompt(context, content, history, session_results),
             )
         )
         return success_response(

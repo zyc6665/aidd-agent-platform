@@ -82,20 +82,33 @@ PLAN_SHAPE = {
 }
 
 _RUN_HINTS = (
-    "跑", "执行", "开始", "做一遍", "算", "预测", "生成", "筛选", "对接", "建模",
-    "pipeline", "流程", "试试", "来个",
+    "跑", "执行", "开始", "做一遍", "算一下", "预测", "生成", "筛选", "对接", "建模",
+    "pipeline", "流程", "试试", "来个", "重跑", "再跑", "提交",
 )
+# 追问/分析类措辞：即使句子里出现「生成」「预测」等词，也应该走对话模式分析已有结果，
+# 而不是重新出一版计划。只有同时出现强执行措辞时才判为执行。
+_ANALYSIS_HINTS = (
+    "分析", "解释", "为什么", "评估", "评价", "总结", "解读", "怎么看", "怎么样",
+    "如何", "对比", "比较", "查看", "看一下", "多少", "哪些", "建议", "是否",
+)
+_STRONG_RUN_HINTS = ("重跑", "再跑", "跑一遍", "执行", "提交", "开始跑", "开始执行")
 
 
 def looks_like_run(text: str) -> bool:
     lowered = (text or "").lower()
-    return any(hint in lowered for hint in _RUN_HINTS)
+    if any(hint in lowered for hint in _STRONG_RUN_HINTS):
+        return True
+    has_run = any(hint in lowered for hint in _RUN_HINTS)
+    if has_run and any(hint in lowered for hint in _ANALYSIS_HINTS):
+        return False
+    return has_run
 
 
 def build_prompt(
     context: dict[str, Any],
     user_message: str,
     history: list[dict[str, str]] | None = None,
+    results: str = "",
 ) -> list[dict[str, str]]:
     compact = {
         "项目": context.get("project"),
@@ -110,6 +123,7 @@ def build_prompt(
         + json.dumps(compact, ensure_ascii=False, indent=1)[:14000]
         + "\n\n【输出 JSON 形状】\n"
         + json.dumps(PLAN_SHAPE, ensure_ascii=False)
+        + ("\n\n【本会话已经跑出来的结果（可作为下游分析依据）】\n" + results[:6000] if results else "")
         + "\n\n【用户本次请求】\n"
         + user_message
         + "\n\n请只输出符合上述形状的 JSON。"
@@ -124,14 +138,54 @@ def build_prompt(
 
 
 CHAT_SYSTEM_PROMPT = """你是「中国医药 AIDD 平台」里的药物发现智能体，用中文简洁回答用户。
-你可以看到当前项目的靶点、蛋白、已有产物和平台可用工具；回答时优先引用这些真实数据。
-不要编造文件路径、任务 id 或不存在的产物；不确定就直说。回答控制在 200 字以内，可用短列表。"""
+你可以看到当前项目的靶点、蛋白、已有产物和平台可用工具；如果消息里给了「本会话已经跑出来的结果」，
+要直接引用其中的指标、表格行列数和具体数值做分析（例如分子数、置信度、ADMET 列名与取值），不要说看不到。
+不要编造文件路径、任务 id 或不存在的产物；不确定就直说。回答控制在 300 字以内，可用短列表。"""
+
+
+def describe_session_results(steps: list[dict[str, Any]], max_rows: int = 5) -> str:
+    """把本会话已经跑出的步骤结果压成一段可读文本，供多轮追问做结果分析。"""
+    lines: list[str] = []
+    for index, step in enumerate(steps or [], start=1):
+        if not isinstance(step, dict):
+            continue
+        title = step.get("title") or step.get("key") or f"步骤{index}"
+        tool = step.get("tool_slug") or ""
+        status = step.get("status") or "pending"
+        lines.append(f"{index}. {title}（{tool}）状态={status}")
+        outputs = step.get("outputs") or {}
+        metrics = outputs.get("metrics") or []
+        if metrics:
+            pairs = [
+                f"{item.get('label')}={item.get('value')}"
+                for item in metrics
+                if isinstance(item, dict) and item.get("label")
+            ]
+            if pairs:
+                lines.append("   指标：" + "、".join(pairs))
+        columns = outputs.get("columns") or []
+        rows = outputs.get("rows") or []
+        if columns:
+            lines.append(
+                f"   表格：{len(rows)} 行 × {len(columns)} 列，列名={','.join(str(col) for col in columns)}"
+            )
+            for row in rows[:max_rows]:
+                cells = [str(cell)[:28] for cell in (row or [])]
+                lines.append("   - " + " | ".join(cells))
+            if len(rows) > max_rows:
+                lines.append(f"   …（其余 {len(rows) - max_rows} 行已省略，完整内容在结果页）")
+        if outputs.get("result_page"):
+            lines.append(f"   结果页：{outputs['result_page']}")
+        if step.get("error"):
+            lines.append(f"   错误：{step['error']}")
+    return "\n".join(lines)
 
 
 def build_chat_prompt(
     context: dict[str, Any],
     user_message: str,
     history: list[dict[str, str]] | None = None,
+    results: str = "",
 ) -> list[dict[str, str]]:
     compact = {
         "项目": context.get("project"),
@@ -148,6 +202,13 @@ def build_chat_prompt(
             "content": "【项目上下文】\n" + json.dumps(compact, ensure_ascii=False)[:8000],
         },
     ]
+    if results:
+        messages.append(
+            {
+                "role": "user",
+                "content": "【本会话已经跑出来的结果（可直接据此分析）】\n" + results[:8000],
+            }
+        )
     for item in (history or [])[-8:]:
         if item.get("role") in {"user", "assistant"} and item.get("content"):
             messages.append({"role": item["role"], "content": str(item["content"])[:2000]})

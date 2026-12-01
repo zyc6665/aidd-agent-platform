@@ -234,7 +234,7 @@ const draft = ref('')
 const selectedModel = ref('group/workbuddy')
 const deciding = ref(false)
 /** 发送后的提示语：规划中和普通对话是两种体验，别都写“规划任务”。 */
-const sendingHint = ref('正在理解目标并规划任务…')
+const sendingHint = ref('正在思考…')
 
 const bodyRef = ref<HTMLElement | null>(null)
 const composerRef = ref<HTMLElement | null>(null)
@@ -611,7 +611,7 @@ async function handleSend() {
   }
 
   sending.value = true
-  sendingHint.value = '正在理解目标并规划任务…'
+  sendingHint.value = '正在思考…'
   let sessionId = currentSession.value?.id ?? ''
   let optimisticId = ''
 
