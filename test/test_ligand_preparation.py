@@ -250,6 +250,7 @@ def test_prepared_molecule_table_csv_has_smiles_and_3d_flag(tmp_path: Path) -> N
         "smiles",
     ]
     assert "canonical_smiles" in header
+    assert header.split(",")[-2:] == ["sdf_index_3d", "sdf_index_2d"]
     assert ",ethanol," in row
     assert ",false" in row
 
@@ -281,3 +282,71 @@ def test_ligand_preparation_keeps_2d_molecule_when_3d_embedding_fails(
     assert len(result.records) == 2
     assert all(not record.has_3d for record in result.records)
     assert result.stats["no_3d_count"] == 2
+
+
+def test_prepared_molecule_table_csv_tracks_sdf_record_indices() -> None:
+    from app.chemistry.ligand_preparation import (
+        LigandPreparationResult,
+        PreparedLigandRecord,
+        prepared_molecule_table_csv,
+    )
+
+    def _record(index: int, *, has_3d: bool) -> PreparedLigandRecord:
+        return PreparedLigandRecord(
+            source_index=index,
+            name=f"mol_{index}",
+            input_smiles="CCO",
+            canonical_smiles="CCO",
+            inchi_key=f"key-{index}",
+            molecular_weight=46.07,
+            formal_charge=0,
+            heavy_atoms=3,
+            has_3d=has_3d,
+            molecule=None,
+        )
+
+    result = LigandPreparationResult(
+        records=(
+            _record(1, has_3d=True),
+            _record(2, has_3d=False),
+            _record(3, has_3d=True),
+        ),
+        stats={},
+        backend_name="rdkit",
+        backend_version="test",
+    )
+
+    rows = prepared_molecule_table_csv(result).decode("utf-8").splitlines()
+    import csv
+    import io
+
+    parsed = list(csv.DictReader(io.StringIO("\n".join(rows))))
+    assert [row["sdf_index_3d"] for row in parsed] == ["1", "", "2"]
+    assert [row["sdf_index_2d"] for row in parsed] == ["1", "2", "3"]
+
+
+def test_ligand_preparation_preserves_linker_and_salt_fragments(tmp_path: Path) -> None:
+    from rdkit import Chem
+
+    linker = Chem.MolFromSmiles("c1ccccc1.c1ccncc1")
+    salt = Chem.MolFromSmiles("C[NH+](C)C.Cl")
+    assert linker is not None and salt is not None
+    source = tmp_path / "fragments.sdf"
+    source.write_text(
+        Chem.MolToMolBlock(linker) + "$$$$\n" + Chem.MolToMolBlock(salt) + "$$$$\n",
+        encoding="utf-8",
+    )
+
+    result = prepare_ligand_library(
+        source,
+        LigandPreparationOptions(
+            remove_disconnected_fragments=False,
+            remove_pains=False,
+            generate_3d=False,
+        ),
+    )
+
+    assert len(result.records) == 2
+    assert "." in result.records[0].canonical_smiles
+    assert result.records[0].heavy_atoms == 12
+    assert "." in result.records[1].canonical_smiles

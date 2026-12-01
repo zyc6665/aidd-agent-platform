@@ -55,6 +55,9 @@ def version_data(
         "sha256": version.sha256,
         "status": version.status,
         "manifest_json": version.manifest_json,
+        # 标准化/工具写入的轻量摘要（分子数、行数、拒绝原因等）。列表页不需要
+        # 打开 JSON 角色文件就能显示「库里有几个分子」。
+        "summary_json": getattr(version, "summary_json", None),
         "expires_at": version.expires_at,
         "created_at": version.created_at,
         # 版本级来源：哪次执行（task）产出了这一版、以及该任务的哪一次尝试（重试/重放

@@ -1228,3 +1228,47 @@ async def test_storage_failure_leaves_no_artifact_metadata(
 
     assert await artifact_db.scalar(select(func.count(Artifact.id))) == 0
     assert await artifact_db.scalar(select(func.count(ArtifactVersion.id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_artifact_upload_standardizes_molecule_sdf(
+    artifact_client,
+    artifact_db: AsyncSession,
+    artifact_context: dict[str, object],
+):
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from app.models.artifacts import Artifact
+
+    client, _ = artifact_client
+    project = artifact_context["project"]
+    molecule = Chem.MolFromSmiles("CCO")
+    assert molecule is not None
+    AllChem.Compute2DCoords(molecule)
+    content = (Chem.MolToMolBlock(molecule).rstrip() + "\n$$$$\n").encode()
+
+    response = await client.post(
+        f"/api/v1/projects/{project.id}/artifacts",
+        headers={"Authorization": "Bearer owner"},
+        data={
+            "artifact_type": "ligand_structure",
+            "semantic_type": "ligand_structure",
+            "standard_type": "ligand_structure",
+            "standard_version": "1",
+        },
+        files={"file": ("ethanol.sdf", content, "chemical/x-mdl-sdfile")},
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    summary = data["standardization"]
+    assert summary["status"] == "succeeded"
+    assert summary["input_count"] == summary["output_count"] == 1
+    assert summary["table_artifact_id"]
+    assert summary["ligand_artifact_id"]
+    assert summary["report_artifact_id"]
+
+    artifacts = (await artifact_db.execute(select(Artifact))).scalars().all()
+    standard_types = {artifact.standard_type for artifact in artifacts}
+    assert {"ligand_structure", "molecule_table", "run_report"} <= standard_types

@@ -117,3 +117,12 @@ def test_content_disposition_quotes_safe_ascii_and_encodes_utf8() -> None:
 
     assert 'filename="ligand 3d.sdf"' in value
     assert "filename*=UTF-8''ligand%20%223d%22.sdf" in value
+
+
+def test_artifact_data_exposes_version_summary_json() -> None:
+    artifact = _artifact_with_manifest_metadata({})
+    artifact.latest_version.summary_json = {"molecule_count": 3}
+
+    data = artifact_data(artifact)
+
+    assert data["latest_version"]["summary_json"] == {"molecule_count": 3}

@@ -587,10 +587,20 @@ def prepared_molecule_table_csv(result: LigandPreparationResult) -> bytes:
         "formal_charge",
         "heavy_atoms",
         "has_3d",
+        # 1-based record index inside the sibling ``structure_3d_sdf`` /
+        # ``structure_2d_sdf`` files. The 3D file skips records without a
+        # conformer, so the table row index is not the SDF record index.
+        "sdf_index_3d",
+        "sdf_index_2d",
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames, lineterminator="\n")
     writer.writeheader()
+    three_d_index = 0
+    two_d_index = 0
     for index, record in enumerate(result.records, start=1):
+        if record.has_3d:
+            three_d_index += 1
+        two_d_index += 1
         writer.writerow(
             {
                 "molecule_id": f"mol_{index}",
@@ -608,6 +618,8 @@ def prepared_molecule_table_csv(result: LigandPreparationResult) -> bytes:
                 "formal_charge": record.formal_charge,
                 "heavy_atoms": record.heavy_atoms,
                 "has_3d": str(record.has_3d).lower(),
+                "sdf_index_3d": three_d_index if record.has_3d else "",
+                "sdf_index_2d": two_d_index,
             }
         )
     return output.getvalue().encode("utf-8")

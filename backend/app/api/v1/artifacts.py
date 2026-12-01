@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -50,11 +51,15 @@ from app.services.artifact_responses import (
 )
 from app.services.artifact_lineage_graph import artifact_lineage_graph_data
 from app.services.asset_search import list_project_assets
+from app.services.molecule_standardization import (
+    standardize_uploaded_molecule_artifact,
+)
 from app.services.project_access import load_project_membership, require_project_role
 from app.storage.factory import get_storage_backend
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def get_artifact_storage():
@@ -210,6 +215,7 @@ async def upload_artifact(
     standard_version: int | None = Form(default=None, ge=1),
     description: str | None = Form(default=None),
     expires_at: str | None = Form(default=None),
+    standardize: bool = Form(default=True),
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -231,16 +237,46 @@ async def upload_artifact(
     # 校验前置：未知 standard_type/version 在落盘前就报 422，而不是等到
     # ``_link_version_file`` 里才抛错、留下半条 Artifact 记录。
     resolve_standard_file_role(metadata.standard_type, metadata.standard_version)
+    content = await _content(file)
+    filename = file.filename or "artifact.bin"
     artifact = await create_artifact(
         db,
         project=project,
         user=current_user,
-        filename=file.filename or "artifact.bin",
-        content=await _content(file),
+        filename=filename,
+        content=content,
         content_type=file.content_type,
         **metadata.model_dump(),
     )
-    return success_response(data=artifact_data(artifact), message="Artifact 已保存")
+    data = artifact_data(artifact)
+    if standardize:
+        try:
+            summary = await standardize_uploaded_molecule_artifact(
+                db,
+                project=project,
+                user=current_user,
+                artifact=artifact,
+                content=content,
+                filename=filename,
+            )
+        except ValidationException as exc:
+            summary = {
+                "status": "failed",
+                "source_artifact_id": str(artifact.id),
+                "source_filename": filename,
+                "error": str(exc),
+            }
+        except Exception:
+            logger.exception("Artifact standardization failed: artifact=%s", artifact.id)
+            summary = {
+                "status": "failed",
+                "source_artifact_id": str(artifact.id),
+                "source_filename": filename,
+                "error": "标准化失败，原始文件已保留",
+            }
+        if summary is not None:
+            data["standardization"] = summary
+    return success_response(data=data, message="Artifact 已保存")
 
 
 @router.get("/projects/{project_id}/artifacts", response_model=dict)
