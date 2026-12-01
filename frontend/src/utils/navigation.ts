@@ -8,8 +8,13 @@ export function isSamePath(
   origin: string = window.location.origin
 ): boolean {
   try {
-    return new URL(target, origin).pathname === currentPath
+    return normalizePath(new URL(target, origin).pathname) === normalizePath(currentPath)
   } catch {
     return false
   }
+}
+
+/** 统一尾斜杠，避免 `/tools/` 与 `/tools` 被当成两个页面；根路径 `/` 保持不变。 */
+function normalizePath(path: string): string {
+  return path.length > 1 ? path.replace(/\/+$/, '') : path
 }

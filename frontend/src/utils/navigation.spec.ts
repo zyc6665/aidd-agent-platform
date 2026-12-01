@@ -13,6 +13,13 @@ describe('isSamePath', () => {
     expect(isSamePath('https://example.test/tasks?page=2', '/tasks', origin)).toBe(true)
   })
 
+  it('ignores trailing slashes on either side', () => {
+    expect(isSamePath('/tools/', '/tools', origin)).toBe(true)
+    expect(isSamePath('/tools', '/tools/', origin)).toBe(true)
+    expect(isSamePath('/tools//', '/tools/', origin)).toBe(true)
+    expect(isSamePath('/', '/', origin)).toBe(true)
+  })
+
   it('returns false for different paths', () => {
     expect(isSamePath('/tasks', '/tools', origin)).toBe(false)
     expect(isSamePath('/tools/123', '/tools', origin)).toBe(false)
