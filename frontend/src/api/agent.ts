@@ -1,4 +1,4 @@
-import { get, post, type RequestOptions } from '@/api/request'
+import { del, get, post, type RequestOptions } from '@/api/request'
 
 /**
  * 智能体接口封装。字段名严格对齐 docs/agent-api-contract.md，不要在前端改名。
@@ -181,6 +181,17 @@ export function sendAgentMessage(id: string, content: string, config?: RequestOp
 /** POST /agent/sessions/{id}/cancel —— 取消正在规划/执行的任务。 */
 export function cancelAgentSession(id: string, config?: RequestOptions) {
   return post<AgentCancelResult>(`${AGENT_BASE}/sessions/${encodeURIComponent(id)}/cancel`, undefined, config)
+}
+
+/**
+ * DELETE /agent/sessions/{id} —— 删除会话及其消息。
+ * 仍在排队/运行的任务会先被尽力取消，避免留下算力孤儿。
+ */
+export function deleteAgentSession(id: string, config?: RequestOptions) {
+  return del<{ ok: boolean; deleted: string }>(
+    `${AGENT_BASE}/sessions/${encodeURIComponent(id)}`,
+    config
+  )
 }
 
 /**

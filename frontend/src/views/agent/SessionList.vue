@@ -34,6 +34,17 @@
             {{ sessionStatusMeta[session.status].label }} · {{ relativeTime(session.updated_at) }}
           </span>
         </span>
+        <span
+          class="session-item__del"
+          role="button"
+          tabindex="0"
+          title="删除会话"
+          data-testid="agent-session-delete"
+          @click.stop="emit('delete', session.id)"
+          @keydown.stop.enter.prevent="emit('delete', session.id)"
+        >
+          <DeleteOutlined />
+        </span>
       </button>
     </div>
   </aside>
@@ -41,7 +52,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { PlusOutlined } from '@ant-design/icons-vue'
+import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue'
 import type { AgentSessionSummary } from '@/api/agent'
 import { parseServerDate } from '@/utils/datetime'
 import { sessionStatusMeta } from './status'
@@ -56,6 +67,7 @@ defineProps<{
 const emit = defineEmits<{
   select: [id: string]
   create: []
+  delete: [id: string]
 }>()
 
 // 相对时间不会自己刷新：挂一个低频计时器，避免「刚刚」一直停在屏幕上。
@@ -170,6 +182,29 @@ function relativeTime(value?: string | null): string {
     border-color: @accent-color-border;
     background: @accent-color-light;
   }
+}
+
+.session-item__del {
+  flex: 0 0 auto;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  border-radius: @border-radius-sm;
+  color: @text-tertiary;
+  font-size: 12px;
+
+  &:hover {
+    color: @error-color;
+    background: @bg-hover;
+  }
+}
+
+.session-item:hover .session-item__del,
+.session-item.active .session-item__del {
+  display: flex;
 }
 
 .session-item__dot {

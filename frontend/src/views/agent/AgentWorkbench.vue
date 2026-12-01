@@ -13,6 +13,7 @@
         :creating="sessionCreating"
         @create="handleCreate"
         @select="selectSession"
+        @delete="handleDelete"
       />
 
       <section class="conversation">
@@ -136,13 +137,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import { Modal, message } from 'ant-design-vue'
 import { InfoCircleOutlined, RobotOutlined, SendOutlined } from '@ant-design/icons-vue'
 import {
   agentSessionEventsUrl,
   approveAgentPlan,
   cancelAgentSession,
   createAgentSession,
+  deleteAgentSession,
   getAgentSession,
   getAgentSessions,
   sendAgentMessage,
@@ -296,6 +298,43 @@ async function loadSessions() {
     sessions.value = []
   } finally {
     sessionsLoading.value = false
+  }
+}
+
+async function handleDelete(id: string) {
+  const target = sessions.value.find((item) => item.id === id)
+  const label = target?.title || '未命名任务'
+  const confirmed = await new Promise<boolean>((resolve) => {
+    Modal.confirm({
+      title: '删除会话',
+      content: `确定删除「${label}」？会话里的对话记录会一并删除；如果还有任务在跑，会先把任务取消。`,
+      okText: '删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false)
+    })
+  })
+  if (!confirmed) {
+    return
+  }
+  try {
+    await deleteAgentSession(id)
+  } catch {
+    return
+  }
+  message.success('会话已删除')
+  const wasCurrent = currentSession.value?.id === id
+  sessions.value = sessions.value.filter((item) => item.id !== id)
+  if (!wasCurrent) {
+    return
+  }
+  stopPolling()
+  stopStream()
+  currentSession.value = null
+  const next = sessions.value[0]
+  if (next) {
+    await selectSession(next.id)
   }
 }
 

@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import engine, llm, plan as plan_mod
@@ -26,8 +26,11 @@ from app.agent.models import AgentMessage, AgentSession
 from app.auth.dependencies import get_current_user
 from app.common.responses import success_response
 from app.database.session import async_session_factory, get_db
+from app.models.tasks import Task
 from app.models.users import User
 from app.services.project_access import require_project_role
+from app.tasks.cancellation import cancel_platform_task
+from app.tasks.direct_runner import direct_task_runner
 
 logger = logging.getLogger(__name__)
 
@@ -470,8 +473,7 @@ async def approve_plan(
 
 
 @router.post("/sessions/{session_id}/cancel")
-async def cancel_session(
-    session_id: str,
+async def cancel_session(    session_id: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -485,3 +487,38 @@ async def cancel_session(
     session_row.state = state
     await db.commit()
     return success_response(data={"ok": True})
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除会话。
+
+    删除前先尽力取消仍在排队/运行的平台任务，避免留下算力孤儿；取消失败不阻塞删除
+    （任务本身仍可在任务页单独处理）。
+    """
+    session_row = await _load_session(db, session_id, current_user)
+    state = dict(session_row.state or {})
+    for step in state.get("steps") or []:
+        task_id = step.get("task_id")
+        if not task_id or step.get("status") not in {"waiting", "running"}:
+            continue
+        try:
+            task = (
+                await db.execute(select(Task).where(Task.id == task_id))
+            ).scalar_one_or_none()
+            if task is None:
+                continue
+            await cancel_platform_task(
+                db, task=task, current_user=current_user, direct_runner=direct_task_runner
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("删除会话时取消任务失败: %s", task_id)
+
+    await db.execute(delete(AgentMessage).where(AgentMessage.session_id == session_id))
+    await db.delete(session_row)
+    await db.commit()
+    return success_response(data={"ok": True, "deleted": session_id}, message="会话已删除")
