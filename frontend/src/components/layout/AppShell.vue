@@ -269,6 +269,7 @@ function toggleTheme() {
   appStore.toggleTheme()
 }
 
+const HOVER_SUPPRESS_MS = 350
 const hoverSuppressed = ref(false)
 let hoverTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -276,11 +277,12 @@ function toggleCollapsed() {
   appStore.toggleCollapsed()
   // 折叠按钮在侧栏内部：点完后鼠标仍停在侧栏上，若立刻允许 hover 展开，
   // 宽度会马上弹回 240px。折叠/展开后短暂忽略 hover，之后仍可用 hover 偷看菜单。
+  // 350ms 覆盖常见双击间隔，也给指针离开侧栏留出时间；更短会弹回，更长会让 hover 偷看变迟钝。
   hoverSuppressed.value = true
   if (hoverTimer) clearTimeout(hoverTimer)
   hoverTimer = setTimeout(() => {
     hoverSuppressed.value = false
-  }, 350)
+  }, HOVER_SUPPRESS_MS)
 }
 
 onBeforeUnmount(() => {

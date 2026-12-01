@@ -141,7 +141,14 @@
     selectedArtifactId.value = value
     error.value = ''
     const artifact = selectedArtifact.value
-    if (!artifact) return
+    if (!artifact) {
+      // 列表刚被重置、change 却带着旧 id 时，也要保持「没有片段」的契约。
+      selectedArtifactId.value = undefined
+      error.value = ''
+      loading.value = false
+      emit('clear')
+      return
+    }
     // 多分子库先让用户选具体分子。这里必须清掉上一份片段，
     // 否则用户只选了库、没选分子就提交，会带上旧片段。
     if (isMoleculeLibrary(artifact)) {

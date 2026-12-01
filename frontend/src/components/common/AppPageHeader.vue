@@ -23,6 +23,7 @@
 
 <script setup lang="ts">
   import { useRouter } from 'vue-router'
+  import { isSamePath } from '@/utils/navigation'
   import { useI18n } from 'vue-i18n'
   import { ArrowLeftOutlined } from '@ant-design/icons-vue'
 
@@ -61,14 +62,6 @@
       return
     }
     void router.push(props.backFallback)
-  }
-
-  function isSamePath(target: string, currentPath: string): boolean {
-    try {
-      return new URL(target, window.location.origin).pathname === currentPath
-    } catch {
-      return false
-    }
   }
 </script>
 
