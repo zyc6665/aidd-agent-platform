@@ -22,6 +22,7 @@ class LigandPreparationOptions(BaseModel):
     min_molecular_weight: float | None = Field(default=None, ge=0)
     max_molecular_weight: float | None = Field(default=None, ge=0)
     generate_3d: bool = True
+    preserve_existing_3d: bool = True
     drop_3d_failures: bool = True
     forcefield: Literal["uff", "mmff"] = "uff"
     conformer_seed: int = 20260930
