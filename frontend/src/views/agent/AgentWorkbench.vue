@@ -23,7 +23,18 @@
               <a-tag :color="currentStatusMeta.tag" class="conversation__status">
                 {{ currentStatusMeta.label }}
               </a-tag>
-              <span>项目 {{ projectShort }}</span>
+              <a-select
+                v-if="projectOptions.length"
+                v-model:value="activeProjectId"
+                :options="projectOptions"
+                :loading="projectsLoading"
+                size="small"
+                class="conversation__project"
+                data-testid="agent-project-select"
+                :dropdown-match-select-width="260"
+                @change="handleProjectChange"
+              />
+              <span v-else class="conversation__project-fallback">项目 {{ projectShort }}</span>
             </div>
           </div>
           <a-button
@@ -124,7 +135,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { InfoCircleOutlined, RobotOutlined, SendOutlined } from '@ant-design/icons-vue'
 import {
@@ -144,6 +155,8 @@ import MessageStream from './MessageStream.vue'
 import PlanCard from './PlanCard.vue'
 import ArtifactPanel from './ArtifactPanel.vue'
 import { isTerminalSessionStatus, sessionStatusMeta } from './status'
+import { listProjects } from '@/api/projects'
+import type { ResearchProject } from '@/types/projects'
 
 const DEFAULT_PROJECT_ID = '84aa392f-8700-40b4-a3a9-ef7ddfdd3f9f'
 const POLL_INTERVAL_MS = 2000
@@ -157,12 +170,56 @@ const MODEL_OPTIONS = [
 ]
 
 const route = useRoute()
+const router = useRouter()
 
-const projectId = computed(() => {
-  const query = route.query.project_id
-  return typeof query === 'string' && query.trim() ? query.trim() : DEFAULT_PROJECT_ID
-})
-const projectShort = computed(() => projectId.value.slice(0, 8))
+/** 当前作用项目：地址栏 project_id 优先，其次回落到用户可见的第一个项目。 */
+const activeProjectId = ref<string>(
+  typeof route.query.project_id === 'string' && route.query.project_id.trim()
+    ? route.query.project_id.trim()
+    : DEFAULT_PROJECT_ID
+)
+const projects = ref<ResearchProject[]>([])
+const projectsLoading = ref(false)
+const projectOptions = computed(() => projects.value.map((item) => ({ value: item.id, label: item.name })))
+const activeProjectName = computed(
+  () => projects.value.find((item) => item.id === activeProjectId.value)?.name ?? ''
+)
+const projectShort = computed(() => activeProjectName.value || activeProjectId.value.slice(0, 8))
+
+async function loadProjects() {
+  projectsLoading.value = true
+  try {
+    const response = await listProjects()
+    projects.value = response.data.items ?? []
+    if (!projects.value.some((item) => item.id === activeProjectId.value)) {
+      const first = projects.value[0]
+      if (first) await switchProject(first.id, true)
+    }
+  } catch {
+    projects.value = []
+  } finally {
+    projectsLoading.value = false
+  }
+}
+
+/** 切换项目：清空当前会话与列表，按新项目重新拉一遍。 */
+async function switchProject(nextProjectId: string, persist: boolean) {
+  activeProjectId.value = nextProjectId
+  if (persist) {
+    await router.replace({ query: { ...route.query, project_id: nextProjectId } })
+  }
+  stopPolling()
+  stopStream()
+  currentSession.value = null
+  sessions.value = []
+  await loadSessions()
+  const firstSession = sessions.value[0]
+  if (firstSession) await selectSession(firstSession.id)
+}
+
+function handleProjectChange(value: unknown) {
+  if (typeof value === 'string') void switchProject(value, true)
+}
 
 const sessions = ref<AgentSessionSummary[]>([])
 const sessionsLoading = ref(false)
@@ -232,7 +289,7 @@ function upsertSummary(session: AgentSession) {
 async function loadSessions() {
   sessionsLoading.value = true
   try {
-    const response = await getAgentSessions({ project_id: projectId.value, page_size: 30 })
+    const response = await getAgentSessions({ project_id: activeProjectId.value, page_size: 30 })
     sessions.value = response.data.items ?? []
   } catch {
     // 请求层已经给出错误提示，这里只保证页面有可用的空态。
@@ -282,7 +339,7 @@ async function createSession(options: { announce?: boolean } = {}): Promise<Agen
   }
   sessionCreating.value = true
   try {
-    const response = await createAgentSession({ project_id: projectId.value })
+    const response = await createAgentSession({ project_id: activeProjectId.value })
     const session = normalizeSession(response.data)
     stopPolling()
     stopStream()
@@ -581,6 +638,7 @@ watch(
 )
 
 onMounted(async () => {
+  await loadProjects()
   await loadSessions()
   const firstSession = sessions.value[0]
   if (!currentSession.value && firstSession) {
@@ -682,6 +740,23 @@ onBeforeUnmount(() => {
 .conversation__status {
   margin: 0;
   font-size: 11px;
+}
+
+/* 项目选择器：跟状态标签同一行，尺寸压到标签级别。 */
+.conversation__project {
+  min-width: 180px;
+  max-width: 260px;
+
+  :deep(.ant-select-selector) {
+    height: 22px !important;
+    padding: 0 6px !important;
+    font-size: 12px;
+    border-radius: @border-radius-sm;
+  }
+
+  :deep(.ant-select-selection-item) {
+    line-height: 20px !important;
+  }
 }
 
 .conversation__body {

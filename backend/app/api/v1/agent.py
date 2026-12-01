@@ -244,7 +244,9 @@ async def stream_session_events(
 
     async def event_source():
         last_payload = ""
-        for _ in range(1200):  # 最多约 30 分钟
+        # 0.35s 一帧：快于上游 token 间隔时前端看起来是「一跳一跳」，所以前端另有打字机补齐；
+        # 这里保持较高帧率，让快模型也能顺滑增长。5200 帧 ≈ 30 分钟上限。
+        for _ in range(5200):
             if await request.is_disconnected():
                 break
             async with async_session_factory() as session:
@@ -264,7 +266,7 @@ async def stream_session_events(
                 yield ": ping\n\n"
             if status in {"success", "failed", "canceled"}:
                 break
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(0.35)
 
     return StreamingResponse(
         event_source(),

@@ -15,9 +15,9 @@
         <template #icon><RobotOutlined /></template>
       </a-avatar>
       <div class="message__content">
-        <span>{{ item.content }}</span>
+        <span>{{ visibleText(item) }}</span>
         <span
-          v-if="item.streaming"
+          v-if="isTyping(item)"
           class="message__caret"
           data-testid="agent-streaming-caret"
           aria-label="正在生成"
@@ -28,12 +28,83 @@
 </template>
 
 <script setup lang="ts">
+import { onBeforeUnmount, reactive, watch } from 'vue'
 import { RobotOutlined } from '@ant-design/icons-vue'
 import type { AgentMessage } from '@/api/agent'
 
-defineProps<{
+const props = defineProps<{
   messages: AgentMessage[]
 }>()
+
+/**
+ * 打字机补齐：SSE 每次推来的是「已经生成的一大段」，直接渲染就是一跳一跳。
+ * 这里记录每条消息已显示的字符数，按帧追赶目标长度，观感接近逐字输出。
+ * 历史消息（非流式）首次出现时直接显示全文，不重播。
+ */
+const shown = reactive<Record<string, number>>({})
+let timer: ReturnType<typeof setInterval> | null = null
+
+function targetLength(item: AgentMessage): number {
+  return item.content?.length ?? 0
+}
+
+function visibleText(item: AgentMessage): string {
+  if (item.role !== 'assistant') return item.content ?? ''
+  const shownLength = shown[item.id]
+  if (shownLength === undefined || shownLength >= targetLength(item)) return item.content ?? ''
+  return (item.content ?? '').slice(0, shownLength)
+}
+
+function isTyping(item: AgentMessage): boolean {
+  if (item.role !== 'assistant') return false
+  if (item.streaming) return true
+  const shownLength = shown[item.id]
+  return shownLength !== undefined && shownLength < targetLength(item)
+}
+
+function tick() {
+  let active = false
+  for (const item of props.messages) {
+    if (item.role !== 'assistant') continue
+    const target = targetLength(item)
+    const current = shown[item.id] ?? target
+    if (current >= target) continue
+    // 落后越多每帧补得越多，保证长时间回答也不会越拖越远。
+    const gap = target - current
+    // 每帧最多补 8 字（≈320 字/秒），落后多时略微加速；不要按比例大步跳，否则又是一跳一跳。
+    shown[item.id] = current + Math.min(8, Math.max(1, Math.round(gap / 25)))
+    active = true
+  }
+  if (!active && timer !== null) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
+function ensureTimer() {
+  if (timer === null) timer = setInterval(tick, 25)
+}
+
+watch(
+  () => props.messages.map((item) => `${item.id}:${item.content?.length ?? 0}`).join('|'),
+  () => {
+    for (const item of props.messages) {
+      if (item.role !== 'assistant') continue
+      if (shown[item.id] === undefined) {
+        // 首次出现：流式中的从 0 开始，历史消息直接给全文。
+        shown[item.id] = item.streaming ? 0 : targetLength(item)
+      }
+    }
+    if (props.messages.some((item) => item.role === 'assistant' && (shown[item.id] ?? 0) < targetLength(item))) {
+      ensureTimer()
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  if (timer !== null) clearInterval(timer)
+})
 </script>
 
 <style scoped lang="less">
