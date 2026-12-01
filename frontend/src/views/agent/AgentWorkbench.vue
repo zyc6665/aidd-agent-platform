@@ -129,7 +129,7 @@
         </footer>
       </section>
 
-      <ArtifactPanel :session="currentSession" />
+      <ArtifactPanel :key="currentSession?.id ?? 'empty'" :session="currentSession" :loading="sessionLoading" />
     </div>
   </div>
 </template>
@@ -343,6 +343,8 @@ async function selectSession(id: string) {
     return
   }
   stopPolling()
+  // 切会话必须同时关掉上一条的 SSE，否则旧会话的快照会在加载空窗期把 currentSession 覆盖回去。
+  stopStream()
   sessionLoading.value = true
   currentSession.value = null
   const token = ++loadToken

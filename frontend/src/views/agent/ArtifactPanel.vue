@@ -21,8 +21,9 @@
 
     <div class="artifact-panel__scroll">
       <div v-if="!sections.length" class="artifact-panel__empty">
-        <InboxOutlined class="artifact-panel__empty-icon" />
-        <p>任务产出会实时出现在这里</p>
+        <a-spin v-if="loading" size="small" />
+        <InboxOutlined v-else class="artifact-panel__empty-icon" />
+        <p>{{ emptyText }}</p>
       </div>
 
       <section v-for="section in sections" :key="section.step.key" class="artifact-step">
@@ -99,7 +100,22 @@ import { describeStepStatus, sessionStatusMeta, stepStatusMeta } from './status'
 
 const props = defineProps<{
   session: AgentSession | null
+  loading?: boolean
 }>()
+
+/** 空态要分情况说清楚，否则用户会以为“跑完了却没有结果”。 */
+const emptyText = computed(() => {
+  if (props.loading) {
+    return '正在加载会话…'
+  }
+  if (!props.session) {
+    return '从左侧选择一个会话，任务产出会显示在这里'
+  }
+  if (!props.session.plan) {
+    return '该会话还没有任务计划，发一句话让它编排流程'
+  }
+  return '任务已提交，产物生成后会自动出现在这里'
+})
 
 const currentStatusMeta = computed(() =>
   props.session ? sessionStatusMeta[props.session.status] : sessionStatusMeta.idle
