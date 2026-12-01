@@ -105,6 +105,7 @@ export default {
     workspace: 'Workspace',
     tools: 'Tools',
     tasks: 'Tasks',
+    agent: 'Agent',
     workflow: 'Workflow',
     designFlow: 'Design flow',
     achievements: 'Achievements',

@@ -188,6 +188,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   DownloadOutlined,
+  RobotOutlined,
 } from '@ant-design/icons-vue'
 import { useUserStore, useAppStore } from '@/stores'
 import ProtectedAvatar from '@/components/common/ProtectedAvatar.vue'
@@ -248,6 +249,13 @@ const mainNav: NavItem[] = [
     labelKey: 'nav.tasks',
     active: ['/tasks'],
   },
+  {
+    key: 'agent',
+    to: '/agent',
+    icon: RobotOutlined,
+    labelKey: 'nav.agent',
+    active: ['/agent'],
+  },
 ]
 
 const adminNav: NavItem[] = [
@@ -291,7 +299,7 @@ onBeforeUnmount(() => {
 
 // ── 路由过渡 ──
 const transitionName = ref('slide-left')
-const routeOrder = ['workspace', 'tools', 'tasks', 'workflow', 'admin']
+const routeOrder = ['workspace', 'tools', 'tasks', 'agent', 'workflow', 'admin']
 
 watch(
   () => route.path,

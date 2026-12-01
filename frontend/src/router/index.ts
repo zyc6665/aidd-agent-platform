@@ -408,6 +408,13 @@ const routes: RouteRecordRaw[] = [
       }
     ]
   },
+  // 智能体工作台（三栏：会话 / 对话 + 计划 / 成果）
+  {
+    path: '/agent',
+    name: 'AgentWorkbench',
+    component: () => import('@/views/agent/AgentWorkbench.vue'),
+    meta: { title: 'nav.agent', requiresAuth: true }
+  },
   // 错误页面
   {
     path: '/403',

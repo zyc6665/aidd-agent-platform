@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     activities,
     admin_audit,
+    agent,
     artifacts,
     auth,
     compounds,
@@ -107,3 +108,5 @@ api_router.include_router(
 api_router.include_router(
     activities.project_router, prefix="/projects", tags=["活性数据"]
 )
+# 智能体工作台：编排层，仅复用既有工具任务，不新增执行器。
+api_router.include_router(agent.router, prefix="/agent", tags=["智能体"])

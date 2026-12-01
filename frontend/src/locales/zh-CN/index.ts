@@ -105,6 +105,7 @@ export default {
     workspace: '工作台',
     tools: '工具',
     tasks: '任务',
+    agent: '智能体',
     workflow: '工作流',
     designFlow: '设计流程',
     achievements: '项目成果',
