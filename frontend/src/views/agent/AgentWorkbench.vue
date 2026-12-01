@@ -415,6 +415,7 @@ async function scrollToBottom() {
 }
 
 function startPolling(id: string) {
+  stopHeartbeat()
   if (pollTimer !== null && pollTargetId === id) {
     return
   }
@@ -433,6 +434,64 @@ function stopPolling() {
   pollTargetId = ''
   pollInFlight = false
   pollFailures = 0
+}
+
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+let heartbeatTargetId = ''
+const HEARTBEAT_INTERVAL_MS = 5000
+
+/**
+ * 兜底心跳：浏览器会节流后台标签页的 SSE/定时器，标签页切回来时往往已经漏了几帧。
+ * 这里独立按 5s 再拉一次完整会话，保证右栏进度一定跟得上，不依赖 SSE 是否还活着。
+ */
+function startHeartbeat(id: string) {
+  if (heartbeatTimer !== null && heartbeatTargetId === id) {
+    return
+  }
+  stopHeartbeat()
+  heartbeatTargetId = id
+  heartbeatTimer = setInterval(() => {
+    void heartbeatRefresh(id)
+  }, HEARTBEAT_INTERVAL_MS)
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+  heartbeatTargetId = ''
+}
+
+async function heartbeatRefresh(id: string) {
+  if (heartbeatTargetId !== id || currentSession.value?.id !== id) {
+    return
+  }
+  try {
+    const response = await getAgentSession(id, { silent: true })
+    if (heartbeatTargetId !== id || currentSession.value?.id !== id) {
+      return
+    }
+    const session = normalizeSession(response.data)
+    currentSession.value = session
+    upsertSummary(session)
+    if (isTerminalSessionStatus(session.status)) {
+      stopHeartbeat()
+      stopStream()
+    }
+  } catch {
+    // 心跳失败静默处理，SSE 仍可能是好的，不要打扰用户。
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState !== 'visible') {
+    return
+  }
+  const id = currentSession.value?.id
+  if (id && !isTerminalSessionStatus(currentSession.value!.status)) {
+    void heartbeatRefresh(id)
+  }
 }
 
 let eventSource: EventSource | null = null
@@ -456,6 +515,7 @@ function startStream(id: string) {
   streamFailures = 0
   const source = new EventSource(agentSessionEventsUrl(id), { withCredentials: true })
   eventSource = source
+  startHeartbeat(id)
 
   source.addEventListener('snapshot', (event) => {
     if (streamTargetId !== id) {
@@ -492,6 +552,7 @@ function startStream(id: string) {
 }
 
 function stopStream() {
+  stopHeartbeat()
   if (eventSource !== null) {
     eventSource.close()
     eventSource = null
@@ -679,6 +740,7 @@ watch(
 )
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   await loadProjects()
   await loadSessions()
   const firstSession = sessions.value[0]
@@ -688,6 +750,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   stopPolling()
   stopStream()
 })
