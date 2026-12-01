@@ -54,11 +54,21 @@
     const historyState = typeof window !== 'undefined'
       ? window.history.state as { back?: string } | null
       : null
-    if (historyState?.back) {
+    const backTarget = historyState?.back
+    // 同路由仅 query 不同的交接跳转不要走 back()，否则可能被上一页再重定向回来。
+    if (backTarget && !isSamePath(backTarget, window.location.pathname)) {
       router.back()
       return
     }
     void router.push(props.backFallback)
+  }
+
+  function isSamePath(target: string, currentPath: string): boolean {
+    try {
+      return new URL(target, window.location.origin).pathname === currentPath
+    } catch {
+      return false
+    }
   }
 </script>
 

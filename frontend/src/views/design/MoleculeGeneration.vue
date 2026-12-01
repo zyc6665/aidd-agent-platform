@@ -167,6 +167,7 @@
             :project-id="activeProjectId"
             :disabled="submitting"
             @select="handleFragmentFile"
+            @clear="clearFragment"
           />
           <span v-if="fragmentFile" class="source-file" data-testid="molecule-fragment-name">{{ fragmentFile.name }}</span>
         </div>

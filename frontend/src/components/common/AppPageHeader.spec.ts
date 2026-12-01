@@ -41,4 +41,14 @@ describe('AppPageHeader back navigation', () => {
     await withoutHistory.get('[data-testid="app-page-header-back"]').trigger('click')
     expect(push).toHaveBeenCalledWith('/workspace')
   })
+
+  it('falls back instead of back() when the previous entry is the same path', async () => {
+    back.mockClear()
+    push.mockClear()
+    window.history.replaceState({ back: `${window.location.pathname}?tool=lddm` }, '')
+    const wrapper = mount(AppPageHeader, { props: { title: '标题', showBack: true } })
+    await wrapper.get('[data-testid="app-page-header-back"]').trigger('click')
+    expect(back).not.toHaveBeenCalled()
+    expect(push).toHaveBeenCalledWith('/workspace')
+  })
 })

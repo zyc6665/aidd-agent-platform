@@ -1,7 +1,7 @@
 <template>
   <div
     class="app-shell"
-    :class="{ 'sidebar-collapsed': collapsed, 'focus-mode': route.meta.focusMode, 'mobile-nav-open': mobileNavOpen }"
+    :class="{ 'sidebar-collapsed': collapsed, 'sidebar-hover-suppressed': hoverSuppressed, 'focus-mode': route.meta.focusMode, 'mobile-nav-open': mobileNavOpen }"
   >
     <!-- 移动端顶栏（仅窄屏显示）：品牌 + 抽屉开关 -->
     <header class="mobile-topbar">
@@ -175,7 +175,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, ref, watch, type Component } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -269,9 +269,23 @@ function toggleTheme() {
   appStore.toggleTheme()
 }
 
+const hoverSuppressed = ref(false)
+let hoverTimer: ReturnType<typeof setTimeout> | undefined
+
 function toggleCollapsed() {
   appStore.toggleCollapsed()
+  // 折叠按钮在侧栏内部：点完后鼠标仍停在侧栏上，若立刻允许 hover 展开，
+  // 宽度会马上弹回 240px。折叠/展开后短暂忽略 hover，之后仍可用 hover 偷看菜单。
+  hoverSuppressed.value = true
+  if (hoverTimer) clearTimeout(hoverTimer)
+  hoverTimer = setTimeout(() => {
+    hoverSuppressed.value = false
+  }, 350)
 }
+
+onBeforeUnmount(() => {
+  if (hoverTimer) clearTimeout(hoverTimer)
+})
 
 // ── 路由过渡 ──
 const transitionName = ref('slide-left')
@@ -382,9 +396,13 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
 .sidebar-collapsed .shell-sidebar {
   width: @sidebar-collapsed-width;
+}
 
-  // 折叠后不能靠 hover 自动展开：按钮本身就在侧栏里，点完鼠标仍停在按钮上，
-  // 会立刻把宽度拉回 240px，看起来像「点了没反应」。恢复宽度只走折叠按钮。
+// 折叠后仍保留 hover 临时展开，但点击折叠后的 350ms 内忽略，
+// 否则按钮还在鼠标下方，宽度会立刻弹回去。
+.sidebar-collapsed:not(.sidebar-hover-suppressed) .shell-sidebar:hover {
+  width: @sidebar-width;
+  box-shadow: @shadow-xl;
 }
 
 // ── 品牌区 ──

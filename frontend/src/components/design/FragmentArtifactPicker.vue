@@ -56,6 +56,7 @@
 
   const emit = defineEmits<{
     select: [file: File]
+    clear: []
   }>()
 
   const { t } = useI18n()
@@ -64,6 +65,8 @@
   const loading = ref(false)
   const error = ref('')
   let requestId = 0
+  // 单独记录「选文件」的序号：快速切换产物时，旧请求晚返回不能覆盖新选择。
+  let selectionId = 0
 
   const ligandArtifacts = computed(() =>
     artifacts.value.filter(item => item.standard_type === 'ligand_structure' || item.artifact_type === 'ligand_structure')
@@ -88,6 +91,7 @@
 
   async function loadArtifacts(): Promise<void> {
     const current = ++requestId
+    selectionId++
     artifacts.value = []
     selectedArtifactId.value = undefined
     error.value = ''
@@ -126,29 +130,45 @@
   }
 
   async function handleArtifactChange(value: unknown): Promise<void> {
-    if (typeof value !== 'string' || !value) return
+    const current = ++selectionId
+    if (typeof value !== 'string' || !value) {
+      selectedArtifactId.value = undefined
+      error.value = ''
+      loading.value = false
+      emit('clear')
+      return
+    }
     selectedArtifactId.value = value
     error.value = ''
     const artifact = selectedArtifact.value
     if (!artifact) return
-    // 多分子库先让用户选具体分子；单分子产物直接取 3D/主文件。
-    if (isMoleculeLibrary(artifact)) return
+    // 多分子库先让用户选具体分子。这里必须清掉上一份片段，
+    // 否则用户只选了库、没选分子就提交，会带上旧片段。
+    if (isMoleculeLibrary(artifact)) {
+      loading.value = false
+      emit('clear')
+      return
+    }
 
+    // 切到新的单分子产物时同样先清空，避免读取失败后还留着上一份片段。
+    emit('clear')
     loading.value = true
     try {
       const detail = (await getArtifact(artifact.id)).data
+      if (current !== selectionId) return
       const source = fileFromVersion(detail)
       if (!source) {
         error.value = t('design.molecule.fragmentProjectReadFailed')
         return
       }
       const text = await fetchProtectedFileText(source.url)
+      if (current !== selectionId) return
       const filename = source.filename || `${artifact.name || 'fragment'}.sdf`
       emit('select', new File([text], filename, { type: contentType(filename) }))
     } catch {
-      error.value = t('design.molecule.fragmentProjectReadFailed')
+      if (current === selectionId) error.value = t('design.molecule.fragmentProjectReadFailed')
     } finally {
-      loading.value = false
+      if (current === selectionId) loading.value = false
     }
   }
 
