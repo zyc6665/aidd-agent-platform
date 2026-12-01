@@ -150,9 +150,14 @@ async def list_sessions(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(AgentSession).where(AgentSession.user_id == str(current_user.id))
     if project_id:
-        query = query.where(AgentSession.project_id == project_id)
+        # 项目内共享：同一项目的成员都能看到该项目下的智能体会话（与平台任务/产物的可见性一致）
+        await require_project_role(
+            db, project_id=project_id, user=current_user, allowed_roles=READ_ROLES
+        )
+        query = select(AgentSession).where(AgentSession.project_id == project_id)
+    else:
+        query = select(AgentSession).where(AgentSession.user_id == str(current_user.id))
     query = query.order_by(AgentSession.updated_at.desc()).limit(max(1, min(page_size, 50)))
     rows = (await db.execute(query)).scalars().all()
     items = []
