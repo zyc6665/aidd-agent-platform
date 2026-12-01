@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth.dependencies import get_current_user
+from app.chemistry.ligand_preparation import LigandRecordLimitExceeded
 from app.common.exceptions import ValidationException
 from app.common.keyset import (
     apply_desc_keyset,
@@ -259,6 +260,15 @@ async def upload_artifact(
                 content=content,
                 filename=filename,
             )
+        except LigandRecordLimitExceeded as exc:
+            # The file is valid; it just needs splitting. Keep the original upload
+            # and return a non-error status so the UI can show an actionable hint.
+            summary = {
+                "status": "skipped",
+                "source_artifact_id": str(artifact.id),
+                "source_filename": filename,
+                "error": str(exc),
+            }
         except ValidationException as exc:
             summary = {
                 "status": "failed",

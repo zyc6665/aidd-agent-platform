@@ -232,3 +232,60 @@ async def test_standardize_all_invalid_records_reports_failure_without_derived_f
     assert summary["table_artifact_id"] is None
     assert summary["ligand_artifact_id"] is None
     assert summary["report_artifact_id"]
+
+
+def test_ligand_metadata_marks_mixed_and_preserved_3d_sources() -> None:
+    from types import SimpleNamespace
+
+    from app.services.molecule_standardization import _ligand_metadata
+
+    artifact = SimpleNamespace(id="source-1", name="library.sdf")
+    record = SimpleNamespace(name="mol-a", canonical_smiles="C", molecular_weight=16.0)
+
+    mixed = _ligand_metadata(
+        artifact=artifact,
+        result=SimpleNamespace(
+            stats={
+                "output_count": 2,
+                "generated_3d_count": 1,
+                "preserved_3d_count": 1,
+            },
+            records=[record, record],
+        ),
+        source_format="sdf",
+    )
+    assert mixed["ligand_id"] == "library:source-1"
+    assert mixed["structure_3d_source"] == "rdkit_generated_3d"
+
+    single = _ligand_metadata(
+        artifact=artifact,
+        result=SimpleNamespace(
+            stats={
+                "output_count": 1,
+                "generated_3d_count": 0,
+                "preserved_3d_count": 1,
+            },
+            records=[record],
+        ),
+        source_format="sdf",
+    )
+    assert single["ligand_id"] == "mol-a"
+    assert single["structure_3d_source"] == "pubchem_3d"
+
+
+def test_standardization_warnings_ignore_dead_3d_failure_branch() -> None:
+    from types import SimpleNamespace
+
+    from app.services.molecule_standardization import _standardization_warnings
+
+    warnings = _standardization_warnings(
+        SimpleNamespace(
+            stats={
+                "no_3d_count": 2,
+                "filtered_by_duplicate": 0,
+                "filtered_by_3d_failure": 5,
+            }
+        )
+    )
+
+    assert warnings == ["2 个分子没有 3D 构象，已保留为 2D"]

@@ -229,6 +229,7 @@
 | GET | `/api/v1/compounds/{id}/diff` | 版本差异对比（`?from=1&to=3`） |
 | POST | `/api/v1/search/mol` | 分子检索（子结构/相似性/指纹） |
 | GET | `/api/v1/assets/{urn}/presign` | 获取文件预签名下载 URL |
+| POST | `/api/v1/projects/{id}/artifacts` | 上传项目产物；`standardize=true` 时同步标准化分子文件（v1.3 新增，见 §4.3） |
 | POST | `/api/v1/uploads` | **创建分片上传会话**（v1.2 新增，见 §4.2）；必填 `X-Idempotency-Key` |
 | PUT | `/api/v1/uploads/{id}/parts/{partNumber}` | **上报一个已完成分片**（v1.2 新增） |
 | POST | `/api/v1/uploads/{id}:complete` | **合并分片并结束会话**（v1.2 新增）；返回最终 URN |
@@ -321,6 +322,61 @@
 **④ 取消** `DELETE /api/v1/uploads/{id}` → 置 `ABORTED` 并调 MinIO `AbortMultipartUpload`。
 
 **断点续传**：`GET /api/v1/uploads/{id}` 返回 `parts` 已完成列表，前端据此只重传缺失分片。
+
+### 4.3 项目产物上传与分子标准化（**v1.3 新增**）
+
+**POST** `/api/v1/projects/{id}/artifacts`
+`Content-Type: multipart/form-data`
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `file` | file | 是 | 原始文件；单文件不超过 `MAX_FILE_SIZE_MB` |
+| `artifact_type` | string | 是 | 例如 `ligand_structure` / `molecule_table` |
+| `semantic_type` | string | 是 | 例如 `ligand_structure@1` / `molecule_table@1` |
+| `standard_type` | string | 否 | 标准类型；不传按 `semantic_type` 解析 |
+| `standard_version` | int | 否 | 标准版本，默认 1 |
+| `description` | string | 否 | 产物说明 |
+| `expires_at` | string | 否 | ISO-8601 过期时间 |
+| `standardize` | bool | 否 | 默认 `true`；分子文件同步标准化，工作流内部快照可传 `false` |
+
+`standardize=true` 且 `standard_type` 为 `ligand_structure` / `molecule_table`、扩展名在支持范围内时，服务端在同一个请求内解析文件并派生：
+
+- `molecule_table@1`：一行一分子，含 `molecule_id`、`smiles`、`canonical_smiles`、`inchi_key`、`sdf_index_3d`、`sdf_index_2d` 等列；
+- `ligand_structure@1`：保留原始结构文件，附 `structure_3d_sdf` / `structure_2d_sdf`；多分子上传使用库级容器 `ligand_id=library:<artifact_id>`；
+- `run_report@1`：标准化统计、跳过原因和警告。
+
+响应在通用产物字段之外增加 `data.standardization`：
+
+```json
+{
+  "status": "succeeded",
+  "source_artifact_id": "art_...",
+  "source_filename": "library.sdf",
+  "source_format": "sdf",
+  "input_count": 120,
+  "output_count": 118,
+  "valid_count": 118,
+  "skipped_count": 2,
+  "rejected_count": 2,
+  "rejection_reasons": { "duplicate": 2 },
+  "table_artifact_id": "art_...",
+  "ligand_artifact_id": "art_...",
+  "report_artifact_id": "art_...",
+  "warnings": ["2 个重复分子已跳过（保留首条）"],
+  "error": null
+}
+```
+
+`status` 取值：
+
+| 值 | 含义 |
+|---|---|
+| `succeeded` | 全部记录成功 |
+| `partial` | 有可用记录，但存在跳过/失败记录 |
+| `failed` | 没有可用记录，`error` 给出原因 |
+| `skipped` | 文件本身有效，但超过同步上限（当前 50 个分子），需拆分后重传；原始文件仍保留 |
+
+同步上限为 **50 个分子/请求**；超限不会截断，返回 `skipped` 与拆分提示。坏分子逐条跳过并写入报告，重复按 InChIKey 保留首条，PAINS/分子量只报告不丢弃。
 
 ---
 

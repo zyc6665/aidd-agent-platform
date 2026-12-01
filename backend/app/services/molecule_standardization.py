@@ -332,10 +332,9 @@ def _standardization_warnings(result: LigandPreparationResult) -> list[str]:
         warnings.append(
             f"{result.stats['filtered_by_duplicate']} 个重复分子已跳过（保留首条）"
         )
-    if result.stats.get("filtered_by_3d_failure"):
-        warnings.append(
-            f"{result.stats['filtered_by_3d_failure']} 个分子 3D 生成失败，已跳过"
-        )
+    # ``drop_3d_failures=False`` is the normalization default, so
+    # ``filtered_by_3d_failure`` stays zero here. 3D failures are reported through
+    # ``no_3d_count`` instead of a dead branch.
     return warnings
 
 
@@ -368,8 +367,17 @@ def _ligand_metadata(
     result: LigandPreparationResult,
     source_format: str,
 ) -> dict[str, Any]:
+    single_record = result.records[0] if result.stats["output_count"] == 1 else None
+    # ``ligand_structure@1`` is single-ligand by contract. A multi-molecule upload
+    # still needs one container for its 3D SDF, so it uses the documented
+    # ``library:<artifact_id>`` form; a single molecule gets its real name/id.
+    ligand_id = (
+        (single_record.name or "mol_1")
+        if single_record is not None
+        else f"library:{artifact.id}"
+    )
     metadata: dict[str, Any] = {
-        "ligand_id": f"library:{artifact.id}",
+        "ligand_id": ligand_id,
         "source_database": "manual",
         "source_id": str(artifact.id),
         "source_filename": artifact.name,
@@ -378,13 +386,18 @@ def _ligand_metadata(
         "generated_3d_count": result.stats["generated_3d_count"],
         "preserved_3d_count": result.stats["preserved_3d_count"],
     }
-    if result.stats["output_count"] == 1:
-        record = result.records[0]
-        metadata["canonical_smiles"] = record.canonical_smiles
-        metadata["molecular_weight"] = f"{record.molecular_weight:.4f}"
-    if result.stats["generated_3d_count"] and not result.stats["preserved_3d_count"]:
+    if single_record is not None:
+        metadata["canonical_smiles"] = single_record.canonical_smiles
+        metadata["molecular_weight"] = f"{single_record.molecular_weight:.4f}"
+    generated = result.stats["generated_3d_count"]
+    preserved = result.stats["preserved_3d_count"]
+    if generated:
+        # Mixed inputs count as generated: at least one conformer was embedded
+        # here, and ``preserved_3d_count`` records the rest.
         metadata["structure_3d_source"] = "rdkit_generated_3d"
-    elif not result.stats["generated_3d_count"] and not result.stats["preserved_3d_count"]:
+    elif preserved:
+        metadata["structure_3d_source"] = "pubchem_3d"
+    else:
         metadata["structure_3d_source"] = "2d_only"
     return metadata
 

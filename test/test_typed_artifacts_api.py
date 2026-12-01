@@ -1272,3 +1272,41 @@ async def test_artifact_upload_standardizes_molecule_sdf(
     artifacts = (await artifact_db.execute(select(Artifact))).scalars().all()
     standard_types = {artifact.standard_type for artifact in artifacts}
     assert {"ligand_structure", "molecule_table", "run_report"} <= standard_types
+
+
+@pytest.mark.asyncio
+async def test_artifact_upload_reports_oversized_molecule_file_as_skipped(
+    artifact_client,
+    artifact_context: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.api.v1 import artifacts as artifacts_api
+    from app.chemistry.ligand_preparation import LigandRecordLimitExceeded
+
+    async def _raise_limit(_db, **_kwargs):
+        raise LigandRecordLimitExceeded("单次最多处理 50 个分子，请拆分文件后重试")
+
+    monkeypatch.setattr(
+        artifacts_api,
+        "standardize_uploaded_molecule_artifact",
+        _raise_limit,
+    )
+    client, _ = artifact_client
+    project = artifact_context["project"]
+
+    response = await client.post(
+        f"/api/v1/projects/{project.id}/artifacts",
+        headers={"Authorization": "Bearer owner"},
+        data={
+            "artifact_type": "ligand_structure",
+            "semantic_type": "ligand_structure",
+            "standard_type": "ligand_structure",
+            "standard_version": "1",
+        },
+        files={"file": ("library.sdf", b"$$$$\n", "chemical/x-mdl-sdfile")},
+    )
+
+    assert response.status_code == 200
+    summary = response.json()["data"]["standardization"]
+    assert summary["status"] == "skipped"
+    assert "单次最多处理 50 个分子" in summary["error"]

@@ -13,6 +13,11 @@ from typing import Any, Iterable
 from app.common.exceptions import ValidationException
 from app.schemas.ligand_preparation import LigandPreparationOptions
 
+
+class LigandRecordLimitExceeded(ValidationException):
+    """Upload exceeds the synchronous record limit and should be split."""
+
+
 _STRUCTURE_SUFFIXES = {".sdf", ".sd", ".mol", ".mol2", ".pdb"}
 
 
@@ -268,7 +273,7 @@ def _limit_records(
     for count, record in enumerate(records, start=1):
         if count > max_records:
             total = count + sum(1 for _ in records)
-            raise ValidationException(
+            raise LigandRecordLimitExceeded(
                 f"单次最多处理 {max_records} 个分子，当前文件包含 {total} 个，"
                 f"请按 {max_records} 个拆分文件后重试"
             )
