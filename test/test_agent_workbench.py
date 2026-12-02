@@ -6869,3 +6869,138 @@ async def test_get_task_logs_error_finds_runtime_behind_burst_platform_info(db_e
         )
 
     assert "ZeroDivisionError: boom" in res["logs"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_fallback_matches_task_input_sequence_and_skips_expired(
+    db_env, seed_base
+):
+    from app.models.tasks import TaskInput
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    tool = seed_base.tools["boltz2-structure-prediction"]
+    async with db_env.factory() as db:
+        target = Target(
+            id="target-seq",
+            project_id="project-1",
+            created_by="user-1",
+            name="TargetSeq",
+            target_type="PROTEIN",
+        )
+        protein = Protein(
+            id="protein-seq",
+            target_id="target-seq",
+            name="UnrelatedName",
+            sequence="MSEQMATCH",
+            seq_length=9,
+            source="MANUAL",
+            current_version=1,
+        )
+        db.add_all([target, protein])
+        db.add_all(
+            [
+                Task(
+                    id="task-seq-match",
+                    user_id="user-1",
+                    project_id="project-1",
+                    tool_id=tool["tool_id"],
+                    tool_version_id=tool["version_id"],
+                    name="struct-match",
+                    status="SUCCESS",
+                ),
+                Task(
+                    id="task-seq-other",
+                    user_id="user-1",
+                    project_id="project-1",
+                    tool_id=tool["tool_id"],
+                    tool_version_id=tool["version_id"],
+                    name="struct-other",
+                    status="SUCCESS",
+                ),
+            ]
+        )
+        await db.flush()
+        db.add_all(
+            [
+                TaskInput(task_id="task-seq-match", params={"sequence": "MSEQMATCH"}),
+                TaskInput(task_id="task-seq-other", params={"sequence": "OTHER"}),
+            ]
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-seq-match",
+            version_id="ver-seq-match",
+            standard_type="protein_structure",
+            name="decoy-a.pdb",
+            filename="decoy-a.pdb",
+            source_task_id="task-seq-match",
+            created_at=now - timedelta(minutes=10),
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-seq-other",
+            version_id="ver-seq-other",
+            standard_type="protein_structure",
+            name="decoy-b.pdb",
+            filename="decoy-b.pdb",
+            source_task_id="task-seq-other",
+            created_at=now - timedelta(minutes=5),
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-seq-expired",
+            version_id="ver-seq-expired",
+            standard_type="protein_structure",
+            name="expired.pdb",
+            filename="expired.pdb",
+            source_task_id="task-seq-match",
+            expires_at=now - timedelta(minutes=1),
+            created_at=now,
+        )
+        await db.commit()
+
+    async with db_env.factory() as db:
+        resolved = await engine_mod._resolve_project_fallback_versions(
+            db,
+            project_id="project-1",
+            protein_id="protein-seq",
+            needed_types={"protein_structure@1"},
+        )
+
+    assert resolved == {"protein_structure@1": "ver-seq-match"}
+
+
+@pytest.mark.asyncio
+async def test_advance_once_marks_step_failed_when_submit_step_raises(
+    db_env, seed_base, monkeypatch
+):
+    plan = _plan(
+        plan_id="plan_1",
+        status="running",
+        approved=True,
+        steps=[_step("pocket", tool_slug="pocket2mol-pocket-prediction", status="pending")],
+    )
+    plan["run_generation"] = 1
+    await _add_session(
+        db_env,
+        session_id="sess-submit-crash",
+        status="running",
+        state={"plans": [plan], "active_plan_id": "plan_1"},
+    )
+
+    async def broken_submit(*args, **kwargs):
+        raise RuntimeError("unexpected fallback crash")
+
+    monkeypatch.setattr(engine_mod, "submit_step", broken_submit)
+
+    async with db_env.factory() as db:
+        running = await engine_mod.advance_once(db, "sess-submit-crash")
+
+    assert running is False
+    row = await _read_session(db_env, "sess-submit-crash")
+    saved_plan = row.state["plans"][0]
+    saved_step = saved_plan["steps"][0]
+    assert row.status == "failed"
+    assert saved_plan["status"] == "failed"
+    assert saved_step["status"] == "failed"
+    assert "unexpected fallback crash" in saved_step["error"]

@@ -46,7 +46,7 @@ from app.agent.plan import (
     validate_plan_definition,
 )
 from app.common.time import utcnow
-from app.models.tasks import Task
+from app.models.tasks import Task, TaskInput
 from app.models.tools import Tool
 from app.schemas.tasks import TaskCreate
 from app.services.artifact_outputs import artifact_outputs_for_task
@@ -432,23 +432,22 @@ async def _match_protein_structure_version(
             }
         )
         if task_ids:
-            tasks = (
-                (
-                    await db.execute(
-                        select(Task).where(
-                            Task.id.in_(task_ids),
-                            Task.project_id == str(project_id),
-                        )
+            rows = (
+                await db.execute(
+                    select(Task.id, TaskInput.params)
+                    .join(TaskInput, TaskInput.task_id == Task.id)
+                    .where(
+                        Task.id.in_(task_ids),
+                        Task.project_id == str(project_id),
                     )
                 )
-                .scalars()
-                .all()
-            )
-            task_by_id = {str(task.id): task for task in tasks}
+            ).all()
+            params_by_task_id = {
+                str(tid): params for tid, params in rows if isinstance(params, dict)
+            }
             for art, ver in candidates:
                 tid = str((ver.source_task_id or art.source_task_id) or "")
-                task = task_by_id.get(tid)
-                params = task.params if task is not None and isinstance(task.params, dict) else None
+                params = params_by_task_id.get(tid)
                 if params and str(params.get("sequence") or "").strip() == seq:
                     return str(ver.id)
 
@@ -490,8 +489,13 @@ async def _resolve_project_fallback_versions(
         )
     ).all()
 
+    now = _naive_utc(utcnow())
     candidates_by_type: dict[str, list[tuple[Artifact, ArtifactVersion]]] = {}
     for artifact, version in rows:
+        if version.expires_at is not None:
+            exp = _naive_utc(version.expires_at)
+            if exp is not None and now is not None and exp <= now:
+                continue
         type_key = f"{artifact.standard_type}@{artifact.standard_version or 1}"
         if type_key not in needed_types:
             continue
@@ -1522,6 +1526,7 @@ async def advance_once(db: AsyncSession, session_id: str) -> bool:
         attempt = int(step.get("attempt") or 0) + 1
         step.update(
             status="dispatching",
+            message="正在派发平台任务...",
             error=None,
             dispatch_claim_id=claim_id,
             attempt=attempt,
@@ -1536,15 +1541,23 @@ async def advance_once(db: AsyncSession, session_id: str) -> bool:
 
         expected_generation = int(plan.get("run_generation") or 0)
         actor_id_for_submit = str(plan.get("actor_user_id") or row.user_id)
-        submitted_task = await submit_step(
-            db,
-            session_row=row,
-            step=step,
-            available=produced,
-            actor_user_id=actor_id_for_submit,
-        )
-        # submit_step 只在失败时改本地 step；保留错误给重新加锁后的落库。
-        submit_error = step.get("error") if step.get("status") == "failed" else None
+        try:
+            submitted_task = await submit_step(
+                db,
+                session_row=row,
+                step=step,
+                available=produced,
+                actor_user_id=actor_id_for_submit,
+            )
+            # submit_step 只在失败时改本地 step；保留错误给重新加锁后的落库。
+            submit_error = step.get("error") if step.get("status") == "failed" else None
+        except Exception as exc:  # noqa: BLE001 - 任何提交期异常都必须收敛为失败，防止卡在 dispatching
+            logger.exception(
+                "智能体步骤提交异常: session=%s step=%s", session_id, step.get("key")
+            )
+            await db.rollback()
+            submitted_task = None
+            submit_error = f"任务提交异常: {str(exc)[:400]}"
 
         # create_and_schedule_tool_task 内部 commit 会释放行锁；重新加锁前必须把
         # Task 上的字段读成纯值，避免之后 ORM 对象被刷新/过期时再触发懒加载。
@@ -1617,6 +1630,7 @@ async def advance_once(db: AsyncSession, session_id: str) -> bool:
         else:
             fresh_step.update(
                 status="failed",
+                message=submit_error or "任务提交失败",
                 error=submit_error or "任务提交失败",
                 finished_at=_now_iso(),
             )
