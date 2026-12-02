@@ -435,6 +435,10 @@ const vinaPocketValues = computed(() => vinaPocketAxes.map(axis => vinaPocketCoo
 const vinaPocketInvalid = computed(() => !pocketFile.value && vinaPocketValues.value.some(value => value != null) &&
   !vinaPocketValues.value.every(canEncodePocketCoordinate))
 const vinaPocketReady = computed(() => Boolean(pocketFile.value) || vinaPocketValues.value.every(canEncodePocketCoordinate))
+/** GNINA 的坐标只能通过 params 提交，口袋 PDB 不会进入 binding_pocket 槽。 */
+const gninaCenterReady = computed(() => vinaPocketValues.value.every(canEncodePocketCoordinate))
+/** GNINA 常规对接（非模板对接）必须显式给出对接盒中心。 */
+const isGninaDock = computed(() => dockingEngine.value === 'gnina' && !isTemplateDock.value)
 const vinaPocketSequence = useRequestSequence()
 
 function clearVinaPocket(): void {
@@ -652,6 +656,34 @@ watch(
 const submitting = ref(false)
 const formError = ref('')
 
+const pageSubtitle = computed(() =>
+  dockingEngine.value === 'gnina' ? t('screening.config.subtitleGnina') : t('screening.config.subtitle')
+)
+const workflowLibraryLabel = computed(() =>
+  dockingEngine.value === 'gnina'
+    ? t('screening.config.workflowLibraryGeneric')
+    : t('screening.config.workflowLibrary')
+)
+const workflowSingleLabel = computed(() =>
+  dockingEngine.value === 'gnina'
+    ? t('screening.config.workflowSingleGeneric')
+    : t('screening.config.workflowSingleVina')
+)
+const pocketLabel = computed(() =>
+  isGninaDock.value ? t('screening.config.gninaPocketCenter') : t('screening.config.pocket')
+)
+const pocketCenterHint = computed(() => {
+  if (isTemplateDock.value) return t('screening.config.templatePocketCenterHint')
+  if (dockingEngine.value === 'gnina') return t('screening.config.gninaPocketCenterHint')
+  return t('screening.config.vinaPocketCenterHint')
+})
+const submitLabel = computed(() => {
+  if (isLddmDock.value) return t('screening.config.submitLddmDock')
+  if (isTemplateDock.value) return t('screening.config.submitTemplateDock')
+  if (dockingEngine.value === 'gnina') return t('screening.config.submitGninaDock')
+  return t('screening.config.submit')
+})
+
 const canSubmit = computed(() => {
   if (submitting.value) return false
   if (!isLddmDock.value && dockingEngine.value === 'gnina' && !gninaRegistered.value) return false
@@ -674,7 +706,9 @@ const canSubmit = computed(() => {
       lddmParameterErrors.value.length === 0
     )
   }
-  if (vinaPocketInvalid.value || (isSingleVina.value && !vinaPocketReady.value)) return false
+  if (vinaPocketInvalid.value) return false
+  if (isSingleVina.value && !vinaPocketReady.value) return false
+  if (isGninaDock.value && !gninaCenterReady.value) return false
   if (ligandSource.value === 'inline') return Boolean(inlineParsed.value.validRows.length)
   if (ligandSource.value === 'candidate') return Boolean(candidateSetId.value && selectedCandidateSet.value)
   if (preuploadedLigandFileId.value) return !ligandError.value && !isSingleVina.value
@@ -1052,6 +1086,10 @@ async function handleSubmit(): Promise<void> {
     formError.value = t('screening.config.gninaUnavailable')
     return
   }
+  if (isGninaDock.value && !gninaCenterReady.value) {
+    formError.value = t('screening.config.gninaDockCenterRequired')
+    return
+  }
   if (isTemplateDock.value) {
     if (!templateLigandFile.value) { formError.value = t('screening.config.needTemplateLigand'); return }
     if (!templateParamsValid.value) { formError.value = t('screening.config.templateParamsInvalid'); return }
@@ -1079,7 +1117,9 @@ async function handleSubmit(): Promise<void> {
     files: [...ligandFiles.value],
     format: ligandFormat.value,
     inlineRows: [...inlineParsed.value.validRows],
-    pocketFile: vinaPocketInput(),
+    // GNINA 的 parameters_schema 只要坐标；binding_pocket@1 还要求 atom_pocket_pdb，
+    // 合成单原子 PDB 会直接 400，因此 GNINA 绝不提交口袋文件。
+    pocketFile: dockingEngine.value === 'gnina' ? null : vinaPocketInput(),
     templateFile: templateLigandFile.value,
     slug: effectiveToolSlug.value,
     params: submissionParams
@@ -1138,11 +1178,18 @@ const paramFields = computed(() => [
   { key: 'box_size' as const, label: t('screening.config.boxSize'), step: 1 },
   { key: 'seed' as const, label: t('screening.config.seed'), step: 1 }
 ])
+const VINA_FUNNEL_PARAM_KEYS = new Set(['pharmacophore_min_features', 'docking_score_cutoff', 'top_n'])
+/** GNINA 不消费 Vina 的五层漏斗参数，界面上也不应展示。 */
+const visibleParamFields = computed(() =>
+  dockingEngine.value === 'gnina'
+    ? paramFields.value.filter(field => !VINA_FUNNEL_PARAM_KEYS.has(field.key))
+    : paramFields.value
+)
 </script>
 
 <template>
   <main class="screen-config" data-testid="screen-config-page">
-    <AppPageHeader :title="t('screening.config.title')" :subtitle="t('screening.config.subtitle')" show-back />
+    <AppPageHeader :title="t('screening.config.title')" :subtitle="pageSubtitle" show-back />
 
     <a-card
       v-if="!projectIdOverride"
@@ -1170,10 +1217,10 @@ const paramFields = computed(() => [
         @update:value="handleWorkflowChange"
       >
         <a-radio-button value="library-vina" data-testid="workflow-library-screening">
-          {{ t('screening.config.workflowLibrary') }}
+          {{ workflowLibraryLabel }}
         </a-radio-button>
         <a-radio-button value="single-vina" data-testid="workflow-single-vina">
-          {{ t('screening.config.workflowSingleVina') }}
+          {{ workflowSingleLabel }}
         </a-radio-button>
         <a-radio-button value="single-lddm" data-testid="workflow-single-lddm">
           {{ t('screening.config.workflowSingleLddm') }}
@@ -1524,7 +1571,7 @@ const paramFields = computed(() => [
           </a-form-item>
         </template>
 
-        <a-form-item v-if="!isLddmDock" :label="t('screening.config.pocket')">
+        <a-form-item v-if="!isLddmDock" :label="pocketLabel">
           <a-select
             v-if="vinaPocketOptions.length"
             :value="vinaPocketId"
@@ -1556,8 +1603,22 @@ const paramFields = computed(() => [
             <span v-if="pocketName" class="screen-config__file">{{ pocketName }}</span>
             <a-button v-if="pocketName" type="link" :disabled="submitting" @click="clearVinaPocket">{{ t('common.clear') }}</a-button>
           </a-space>
-          <p class="screen-config__hint">{{ t('screening.config.vinaPocketCenterHint') }}</p>
+          <p class="screen-config__hint">{{ pocketCenterHint }}</p>
+          <a-alert
+            v-if="dockingEngine === 'gnina' && pocketFile"
+            type="warning"
+            show-icon
+            :message="t('screening.config.gninaPocketFileIgnored')"
+            data-testid="screening-gnina-pocket-file-ignored"
+          />
           <a-alert v-if="isSingleVina && !vinaPocketReady" type="warning" show-icon :message="t('screening.config.singleVinaPocketRequired')" data-testid="screening-single-vina-pocket-required" />
+          <a-alert
+            v-if="isGninaDock && !gninaCenterReady"
+            type="warning"
+            show-icon
+            :message="t('screening.config.gninaDockCenterRequired')"
+            data-testid="screening-gnina-center-required"
+          />
           <a-alert v-if="vinaPocketInvalid" type="warning" show-icon :message="t('screening.config.vinaPocketCenterInvalid')" />
         </a-form-item>
       </a-form>
@@ -1568,7 +1629,7 @@ const paramFields = computed(() => [
         <a-card :title="t('screening.config.params')">
           <a-form layout="vertical">
             <a-row :gutter="12">
-              <a-col v-for="field in paramFields" :key="field.key" :xs="24" :sm="12">
+              <a-col v-for="field in visibleParamFields" :key="field.key" :xs="24" :sm="12">
                 <a-form-item :label="field.label">
                   <a-input-number
                     v-model:value="params[field.key]"
@@ -1626,8 +1687,54 @@ const paramFields = computed(() => [
 
       <a-col :xs="24" :lg="12">
         <a-card :title="t('screening.config.rulesTitle')" data-testid="screen-config-rules">
-          <p class="screen-config__hint">{{ t('screening.config.rulesHint') }}</p>
-          <ol class="screen-config__rules">
+          <p class="screen-config__hint">
+            {{ dockingEngine === 'gnina' ? t('screening.config.gninaRulesHint') : t('screening.config.rulesHint') }}
+          </p>
+          <ol v-if="dockingEngine === 'gnina'" class="screen-config__rules" data-testid="screen-config-rules-gnina">
+            <li>
+              <strong>{{ t('screening.config.gninaRuleInput') }}</strong>
+              <span v-if="preuploadedLigandFileId && ligandCount === 0">{{ t('screening.config.preuploadedLigands') }}</span>
+              <span v-else>{{ t('screening.config.gninaRuleInputHint', { count: ligandCount }) }}</span>
+            </li>
+            <li v-if="isTemplateDock">
+              <strong>{{ t('screening.config.gninaRuleTemplateBox') }}</strong>
+              <span>
+                {{
+                  t('screening.config.gninaRuleTemplateBoxHint', {
+                    mode: templateMode === 'mcs'
+                      ? t('screening.config.templateModeMcs')
+                      : t('screening.config.templateModeShape')
+                  })
+                }}
+              </span>
+            </li>
+            <li v-else>
+              <strong>{{ t('screening.config.gninaRuleBox') }}</strong>
+              <span>
+                {{
+                  t('screening.config.gninaRuleBoxHint', {
+                    x: vinaPocketCoordinates.x ?? '-',
+                    y: vinaPocketCoordinates.y ?? '-',
+                    z: vinaPocketCoordinates.z ?? '-',
+                    size: params.box_size
+                  })
+                }}
+              </span>
+            </li>
+            <li>
+              <strong>{{ t('screening.config.gninaRuleDock') }}</strong>
+              <span>{{ t('screening.config.gninaRuleDockHint', { count: params.exhaustiveness, poses: params.n_poses, scoring: cnnScoring }) }}</span>
+            </li>
+            <li v-if="isTemplateDock">
+              <strong>{{ t('screening.config.gninaRuleCoreRmsd') }}</strong>
+              <span>{{ t('screening.config.gninaRuleCoreRmsdHint', { rmsd: maxCoreRmsd ?? '-' }) }}</span>
+            </li>
+            <li v-else>
+              <strong>{{ t('screening.config.gninaRuleRank') }}</strong>
+              <span>{{ t('screening.config.gninaRuleRankHint') }}</span>
+            </li>
+          </ol>
+          <ol v-else class="screen-config__rules">
             <li>
               <strong>{{ t('screening.config.ruleInput') }}</strong>
               <span v-if="preuploadedLigandFileId && ligandCount === 0">{{ t('screening.config.preuploadedLigands') }}</span>
@@ -1650,7 +1757,9 @@ const paramFields = computed(() => [
               <span>{{ t('screening.config.ruleKeptHint', { count: params.top_n }) }}</span>
             </li>
           </ol>
-          <p class="screen-config__hint">{{ t('screening.config.resultFunnelHint') }}</p>
+          <p class="screen-config__hint">
+            {{ dockingEngine === 'gnina' ? t('screening.config.gninaResultHint') : t('screening.config.resultFunnelHint') }}
+          </p>
         </a-card>
       </a-col>
     </a-row>
@@ -1708,13 +1817,7 @@ const paramFields = computed(() => [
         data-testid="screen-config-submit"
         @click="handleSubmit"
       >
-        {{
-          submitting
-            ? t('screening.config.submitting')
-            : isLddmDock
-              ? t('screening.config.submitLddmDock')
-              : t('screening.config.submit')
-        }}
+        {{ submitting ? t('screening.config.submitting') : submitLabel }}
       </a-button>
     </div>
 
@@ -1764,7 +1867,8 @@ const paramFields = computed(() => [
 
 .screen-config__rules {
   margin: 8px 0 0;
-  padding-left: 22px;
+  padding-left: 0;
+  list-style: none;
   display: flex;
   flex-direction: column;
   gap: 12px;

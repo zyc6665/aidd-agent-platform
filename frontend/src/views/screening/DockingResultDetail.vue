@@ -14,6 +14,8 @@ import { splitSdfRecords } from '@/domain/tasks/sdf-result'
 import type { ProjectResultDetail, ResultOutputArtifact } from '@/types/compounds'
 import type { Task } from '@/types/models'
 import type { PoseInteraction, PoseMetadata, PosesMetadata } from '@/types/screening'
+import { SCREENING_RANKED_COLUMN_I18N } from '@/types/screening'
+import { dockingPosesFromCsv } from './docking-poses'
 import type { VisualizationScene, VisualizationSceneEntry } from '@/domain/tasks'
 import { resolveMdProvenance } from './md-provenance'
 import ResultDisclaimer from '@/components/common/ResultDisclaimer.vue'
@@ -215,35 +217,8 @@ async function buildVinaFallbackCatalog(detail: ProjectResultDetail, seq: number
   const [csvText, sdfText] = await Promise.all([fetchProtectedFileText(csvUrl), fetchProtectedFileText(sdfDownloadUrl)])
   if (seq !== loadSeq) return null
   const titles = splitSdfRecords(sdfText).map(rec => (rec.split(/\r?\n/, 1)[0] ?? '').trim())
-  const lines = csvText.trim().split(/\r?\n/)
-  const headers = (lines.shift() ?? '').split(',').map(h => h.trim().toLowerCase())
-  const idIdx = headers.findIndex(h => h === 'molecule_id' || h === 'pose_id')
-  const rankIdx = headers.indexOf('rank')
-  const scoreIdx = headers.indexOf('docking_score')
-  const rmsdLbIdx = headers.indexOf('rmsd_lb')
-  const rmsdUbIdx = headers.indexOf('rmsd_ub')
-  const smilesIdx = headers.indexOf('smiles')
-  const entries: Array<{ pose: PoseMetadata; recordIndex: number; sourceOrder: number }> = []
-  lines.forEach((line, sourceOrder) => {
-    const cols = line.split(',')
-    const molId = idIdx >= 0 ? (cols[idIdx] ?? '').trim() : `pose-${sourceOrder + 1}`
-    const rank = rankIdx >= 0 && Number(cols[rankIdx]) > 0 ? Number(cols[rankIdx]) : sourceOrder + 1
-    const matchedIdx = findUniquePoseByTitle(titles, molId)
-    entries.push({
-      pose: {
-        pose_id: molId || `pose-${rank}`,
-        rank,
-        // 表格里没有该列时记为 NaN，展示层统一落成「未提供」，不再伪造 0。
-        docking_score: scoreIdx >= 0 ? parseMetricCell(cols[scoreIdx]) : Number.NaN,
-        rmsd_lb: rmsdLbIdx >= 0 ? parseMetricCell(cols[rmsdLbIdx]) : Number.NaN,
-        rmsd_ub: rmsdUbIdx >= 0 ? parseMetricCell(cols[rmsdUbIdx]) : Number.NaN,
-        ligand_smiles: smilesIdx >= 0 ? cols[smilesIdx]?.trim() : undefined,
-        interactions: [],
-      },
-      recordIndex: matchedIdx ?? -1,
-      sourceOrder,
-    })
-  })
+  const poses = dockingPosesFromCsv(csvText, titles)
+  const entries = poses.map((pose, sourceOrder) => ({ pose: { ...pose, interactions: [] }, recordIndex: (pose as PoseMetadata & { __recordIndex: number }).__recordIndex, sourceOrder }))
   return { poses: entries.sort((a, b) => a.pose.rank - b.pose.rank || a.sourceOrder - b.sourceOrder), sdfText }
 }
 
@@ -425,22 +400,18 @@ function formatMetric(value: unknown): string {
 }
 
 /** CSV 兜底表里的数值列：空串/非法值视为缺失，而不是误报成 0。 */
-function parseMetricCell(value: string | undefined): number {
-  const text = (value ?? '').trim()
-  if (!text) return Number.NaN
-  const parsed = Number(text)
-  return Number.isFinite(parsed) ? parsed : Number.NaN
-}
-
 const poseSections = computed<DescriptionSection[]>(() => {
   const pose = poseMeta.value
   if (!pose) return []
   const fields: DescriptionSection['fields'] = [
     { key: 'rank', label: t('screening.detail.rank'), value: String(pose.rank) },
-    { key: 'score', label: t('screening.detail.score'), value: formatMetric(pose.docking_score), hint: t('screening.detail.hints.score') },
-    { key: 'rmsdLb', label: t('screening.detail.rmsdLb'), value: formatMetric(pose.rmsd_lb), hint: t('screening.detail.hints.rmsd') },
-    { key: 'rmsdUb', label: t('screening.detail.rmsdUb'), value: formatMetric(pose.rmsd_ub), hint: t('screening.detail.hints.rmsd') },
   ]
+  if (Number.isFinite(pose.docking_score)) fields.push({ key: 'score', label: t('screening.detail.score'), value: formatMetric(pose.docking_score), hint: t('screening.detail.hints.score') })
+  if (Number.isFinite(pose.rmsd_lb)) fields.push({ key: 'rmsdLb', label: t('screening.detail.rmsdLb'), value: formatMetric(pose.rmsd_lb), hint: t('screening.detail.hints.rmsd') })
+  if (Number.isFinite(pose.rmsd_ub)) fields.push({ key: 'rmsdUb', label: t('screening.detail.rmsdUb'), value: formatMetric(pose.rmsd_ub), hint: t('screening.detail.hints.rmsd') })
+  for (const metricKey of ['minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd'] as const) {
+    if (Number.isFinite(pose[metricKey])) fields.push({ key: metricKey, label: t(`screening.result.${SCREENING_RANKED_COLUMN_I18N[metricKey]}`), value: formatMetric(pose[metricKey]) })
+  }
   if (pose.ligand_smiles) {
     fields.push({ key: 'ligandSmiles', label: t('screening.detail.ligandSmiles'), value: pose.ligand_smiles, mono: true, span: 4 })
   }

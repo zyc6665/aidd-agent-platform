@@ -33,6 +33,7 @@ const CATEGORY_KIND: Record<string, TaskResultKind> = {
  */
 const KIND_ALIAS: Record<string, TaskResultKind> = {
   'builtin-vina-docking': 'screening',
+  'gnina-docking': 'screening',
 }
 
 export function resolveTaskResultKind(toolSlug: string | undefined): TaskResultKind {

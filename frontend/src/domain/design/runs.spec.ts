@@ -11,6 +11,7 @@ import {
   STRUCTURE_PREDICT_TOOL_SLUG,
   POCKET_PREDICT_TOOL_SLUG,
 } from '@/types/design'
+import { GNINA_TOOL_SLUG } from '@/types/screening'
 
 describe('design runs categories', () => {
   it('contains structure and pocket as first two categories', () => {
@@ -28,6 +29,10 @@ describe('design runs categories', () => {
   it('maps a structure task to its category and task-detail path', () => {
     expect(findDesignRunCategory(STRUCTURE_PREDICT_TOOL_SLUG)?.key).toBe('structure')
     expect(resolveDesignRunPath(STRUCTURE_PREDICT_TOOL_SLUG, 't1')).toBe('/tasks/t1')
+  })
+  it('recognizes GNINA as a screening design run', () => {
+    expect(findDesignRunCategory(GNINA_TOOL_SLUG)?.key).toBe('screening')
+    expect(resolveDesignRunPath(GNINA_TOOL_SLUG, 'g1')).toBe('/tasks/g1/screening')
   })
 })
 

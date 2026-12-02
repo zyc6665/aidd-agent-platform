@@ -1,4 +1,33 @@
 import type { PoseMetadata, PosesMetadata } from '@/types/screening'
+import { parseCsvPreview } from '@/domain/tasks/csv-result'
+
+export function dockingPosesFromCsv(csvText: string, sdfTitles: readonly string[]): PoseMetadata[] {
+  const { rows } = parseCsvPreview(csvText)
+  return rows.flatMap(row => {
+    const rank = Number(row.rank)
+    if (row.passes?.trim().toLowerCase() !== 'true' || !Number.isInteger(rank) || rank <= 0) return []
+    const moleculeId = (row.molecule_id || row.pose_id || `pose-${rank}`).trim()
+    return [{
+      pose_id: moleculeId,
+      rank,
+      docking_score: metric(row.docking_score),
+      rmsd_lb: metric(row.rmsd_lb),
+      rmsd_ub: metric(row.rmsd_ub),
+      ligand_smiles: row.smiles?.trim() || undefined,
+      minimized_affinity: metric(row.minimized_affinity),
+      cnn_score: metric(row.cnn_score),
+      cnn_affinity: metric(row.cnn_affinity),
+      core_rmsd: metric(row.core_rmsd),
+      __recordIndex: findUniquePoseByTitle(sdfTitles, moleculeId) ?? -1,
+    } as PoseMetadata & { __recordIndex: number }]
+  })
+}
+
+function metric(value: string | undefined): number {
+  if (!value?.trim()) return Number.NaN
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : Number.NaN
+}
 
 export interface DockingPoseCatalogEntry {
   pose: PoseMetadata

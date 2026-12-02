@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { findUniquePoseByTitle, resolveDockingPose, sortDockingPoseCatalog } from './docking-poses'
+import { dockingPosesFromCsv, findUniquePoseByTitle, resolveDockingPose, sortDockingPoseCatalog } from './docking-poses'
 
 describe('docking pose catalog helpers', () => {
   const catalog = sortDockingPoseCatalog([
@@ -16,5 +16,10 @@ describe('docking pose catalog helpers', () => {
     expect(findUniquePoseByTitle(['one', 'two'], 'two')).toBe(1)
     expect(findUniquePoseByTitle(['two', 'two'], 'two')).toBeNull()
     expect(findUniquePoseByTitle(['one'], 'missing')).toBeNull()
+  })
+  it('matches successful GNINA rows with quoted CSV and ignores failed or invalid ranks', () => {
+    const poses = dockingPosesFromCsv('molecule_id,smiles,rank,passes,minimized_affinity,cnn_score\n"mol,one",CCO,1,true,-8.2,0.7\nfailed,CCN,,false,-1,0.1\ninvalid,CCC,2.5,true,-3,0.2', ['mol,one', 'failed'])
+    expect(poses).toHaveLength(1)
+    expect(poses[0]).toMatchObject({ pose_id: 'mol,one', rank: 1, minimized_affinity: -8.2, cnn_score: 0.7, __recordIndex: 0 })
   })
 })

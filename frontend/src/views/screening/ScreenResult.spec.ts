@@ -41,8 +41,8 @@ const stubs = {
   'a-form': passthrough, 'a-form-item': passthrough, 'a-input': true, 'a-spin': true,
 }
 
-const passed = { __rowKey: '0', rank: '1', passes: 'true', smiles: 'CCO', molecule_id: 'm1' }
-const failed = { __rowKey: '1', rank: '2', passes: 'false', smiles: 'CCN', molecule_id: 'm2' }
+const passed: Record<string, string> = { __rowKey: '0', rank: '1', passes: 'true', smiles: 'CCO', molecule_id: 'm1' }
+const failed: Record<string, string> = { __rowKey: '1', rank: '2', passes: 'false', smiles: 'CCN', molecule_id: 'm2' }
 
 function mockRows(rows = [passed]) {
   loadMoleculeTable.mockResolvedValue({ rows, detail: { project_id: 'p1' } })
@@ -147,5 +147,21 @@ describe('ScreenResult', () => {
     expect(wrapper.find(byTestId('screen-zero-pass-alert')).exists()).toBe(false)
     expect(wrapper.get(byTestId('screen-save-candidates')).attributes('disabled')).toBeUndefined()
     expect(wrapper.findAll(byTestId('screen-view-pose'))).toHaveLength(1)
+  })
+
+  it('shows and exports GNINA columns from result headers and saves minimized affinity', async () => {
+    mockRows([{ ...passed, docking_score: '', minimized_affinity: '-8.4', cnn_score: '0.7', cnn_affinity: '8.1', core_rmsd: '0.4', mode: '1', stage_docked: 'true', stage_core_rmsd: 'true' }])
+    vi.mocked(createCandidate).mockResolvedValue({ data: { id: 'gnina-c1' } } as never)
+    vi.mocked(createCandidateSet).mockResolvedValue({ data: { id: 'gnina-set' } } as never)
+    const wrapper = mountResult()
+    await flushPromises()
+    const table = wrapper.findAllComponents(resultTableStub).find(component => component.props('columns').some((column: { key: string }) => column.key === 'pose'))!
+    const keys = table.props('columns').map((column: { key: string }) => column.key)
+    expect(keys).toContain('minimized_affinity')
+    expect(keys).not.toContain('docking_score')
+    await wrapper.get(byTestId('screen-save-candidates')).trigger('click')
+    await wrapper.get(byTestId('confirm-save')).trigger('click')
+    await flushPromises()
+    expect(createCandidate).toHaveBeenCalledWith('p1', expect.objectContaining({ design_score: -8.4 }))
   })
 })

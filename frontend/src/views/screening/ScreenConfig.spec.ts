@@ -875,9 +875,16 @@ describe('ScreenConfig input sources', () => {
     await (uploads[0]!.props('beforeUpload') as (f: File) => Promise<boolean>)(
       makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
     )
-    const vm = wrapper.vm as unknown as { ligandSource: string; inlineText: string }
+    const vm = wrapper.vm as unknown as {
+      ligandSource: string
+      inlineText: string
+      vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+    }
     vm.ligandSource = 'inline'
     vm.inlineText = 'CCO\tethanol'
+    vm.vinaPocketCoordinates.x = 10
+    vm.vinaPocketCoordinates.y = 20
+    vm.vinaPocketCoordinates.z = 30
     await flushPromises()
 
     await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
@@ -887,10 +894,14 @@ describe('ScreenConfig input sources', () => {
     const payload = submitToolTaskMock.mock.calls[0]![0] as {
       toolSlug: string
       params: Record<string, unknown>
+      standardInputUploads: Record<string, string>
     }
     expect(payload.toolSlug).toBe('gnina-docking')
     expect(Object.keys(payload.params).sort()).toEqual([
       'box_size',
+      'center_x',
+      'center_y',
+      'center_z',
       'cnn_scoring',
       'device',
       'exhaustiveness',
@@ -899,12 +910,88 @@ describe('ScreenConfig input sources', () => {
       'seed'
     ])
     expect(payload.params.mode).toBe('dock')
+    // P0：GNINA 只通过 params 提交中心坐标，绝不合成 pocket_center.pdb 上传 binding_pocket。
+    expect(payload.standardInputUploads).not.toHaveProperty('binding_pocket')
+    const uploadedNames = uploadFileMock.mock.calls.map(call => (call[0] as File).name)
+    expect(uploadedNames).not.toContain('pocket_center.pdb')
     for (const key of VINA_ONLY_PARAM_KEYS) {
       expect(payload.params).not.toHaveProperty(key)
     }
     for (const key of Object.keys(payload.params)) {
       expect(GNINA_SCHEMA_KEYS).toContain(key)
     }
+  })
+
+  it('GNINA dock 缺少对接中心时禁用提交并提示，handleSubmit 也会兜底', async () => {
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const uploads = wrapper.findAllComponents(AUploadStub)
+    await (uploads[0]!.props('beforeUpload') as (f: File) => Promise<boolean>)(
+      makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
+    )
+    const vm = wrapper.vm as unknown as {
+      ligandSource: string
+      inlineText: string
+      handleSubmit: () => Promise<void>
+    }
+    vm.ligandSource = 'inline'
+    vm.inlineText = 'CCO\tethanol'
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="screening-gnina-center-required"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeDefined()
+
+    await vm.handleSubmit()
+    await flushPromises()
+    expect(submitToolTaskMock).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="screen-config-error"]').text()).toContain(
+      'screening.config.gninaDockCenterRequired'
+    )
+  })
+
+  it('GNINA 模式隐藏 Vina 漏斗参数，规则卡片不再出现 Vina 对接/五层漏斗文案', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { visibleParamFields: Array<{ key: string }> }
+    expect(vm.visibleParamFields.map(field => field.key)).toEqual([
+      'exhaustiveness',
+      'n_poses',
+      'box_size',
+      'seed'
+    ])
+    // 4 个 GNINA 参数 + 3 个口袋中心坐标输入
+    expect(wrapper.findAll('input.number')).toHaveLength(7)
+
+    const rules = wrapper.find('[data-testid="screen-config-rules"]')
+    expect(rules.find('[data-testid="screen-config-rules-gnina"]').exists()).toBe(true)
+    expect(rules.text()).toContain('screening.config.gninaRuleDock')
+    expect(rules.text()).not.toContain('screening.config.ruleDocking')
+    expect(rules.text()).not.toContain('screening.config.ruleChemicalFeatures')
+    expect(rules.text()).not.toContain('screening.config.resultFunnelHint')
+
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('vina')
+    await flushPromises()
+    expect((wrapper.vm as unknown as { visibleParamFields: Array<{ key: string }> }).visibleParamFields).toHaveLength(7)
+    // 7 个 Vina 参数 + 3 个口袋中心坐标输入
+    expect(wrapper.findAll('input.number')).toHaveLength(10)
+    expect(wrapper.find('[data-testid="screen-config-rules"]').text()).toContain('screening.config.ruleDocking')
   })
 
   it('模板对接 + GNINA：提交 gnina-docking 并携带模板与 CNN 参数', async () => {

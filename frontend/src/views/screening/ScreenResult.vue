@@ -13,7 +13,7 @@ import { downloadCsv } from '@/views/predict/csv-export'
 import { getTaskDetail } from '@/api/tasks'
 import { addCandidateSetItems, createCandidate, createCandidateSet } from '@/api/compounds'
 import { uploadMoleculeHandoff, isValidHandoffSmiles } from '@/domain/molecules/result-handoff'
-import { SCREENING_RANKED_COLUMNS, SCREENING_RANKED_COLUMN_I18N } from '@/types/screening'
+import { GNINA_RANKED_COLUMNS, GNINA_TOOL_SLUG, SCREENING_RANKED_COLUMNS, SCREENING_RANKED_COLUMN_I18N } from '@/types/screening'
 import type { CsvPreviewRow } from '@/domain/tasks/csv-result'
 import type { Task } from '@/types/models'
 import { resolveMdProvenance } from './md-provenance'
@@ -75,7 +75,8 @@ async function handleSaveCandidates(): Promise<void> {
     const candidateIds: string[] = []
     for (let offset = 0; offset < snapshot.length; offset += 20) {
       const created = await Promise.all(snapshot.slice(offset, offset + 20).map(async row => {
-        const score = row.docking_score?.trim() ? Number(row.docking_score) : Number.NaN
+        const rawScore = row.docking_score?.trim() ? row.docking_score : row.minimized_affinity
+        const score = rawScore?.trim() ? Number(rawScore) : Number.NaN
         const result = await createCandidate(projectId, {
           candidate_type: 'SMALL_MOLECULE', source: 'SCREENING', task_id: id,
           smiles: row.smiles ?? '', ...(Number.isFinite(score) ? { design_score: score } : {}), attrs: { ...row }
@@ -125,15 +126,17 @@ async function sendToMd(): Promise<void> {
     await router.push({ path: '/md', query })
   } finally { mdBusy.value = false }
 }
-const NUMERIC_KEYS = ['pharmacophore_features', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank']
+const NUMERIC_KEYS = ['pharmacophore_features', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank']
+const isGnina = ref(false)
+const rankedColumns = computed(() => isGnina.value ? GNINA_RANKED_COLUMNS : SCREENING_RANKED_COLUMNS)
 function columnTitle(key: string): string {
   const suffix = SCREENING_RANKED_COLUMN_I18N[key]
   return suffix ? t(`screening.result.${suffix}`) : key
 }
-function isStageColumn(key: string): boolean { return ['stage_pharmacophore', 'stage_docking', 'stage_cutoff'].includes(key) }
+function isStageColumn(key: string): boolean { return ['stage_pharmacophore', 'stage_docking', 'stage_cutoff', 'stage_docked', 'stage_core_rmsd'].includes(key) }
 const tableColumns = computed(() => [
   { title: t('screening.result.poseAction'), key: 'pose', width: 160 },
-  ...SCREENING_RANKED_COLUMNS.map(key => ({
+  ...rankedColumns.value.map(key => ({
     title: columnTitle(key), dataIndex: key, key,
     width: key === 'smiles' || key === 'error' ? 220 : 120,
     align: NUMERIC_KEYS.includes(key) ? 'right' as const : 'left' as const,
@@ -144,11 +147,11 @@ const tableColumns = computed(() => [
     } : undefined
   }))
 ])
-const exportColumns = computed(() => SCREENING_RANKED_COLUMNS.map(key => ({ key, title: columnTitle(key) })))
+const exportColumns = computed(() => rankedColumns.value.map(key => ({ key, title: columnTitle(key) })))
 const funnelStages = computed(() => funnelFromRankedRows(rows.value))
 const keptCount = computed(() => countPasses(rows.value))
 const stageLabels = computed<Record<FunnelStageKey, string>>(() => ({
-  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'),
+  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'), coreRmsd: t('screening.result.stageCoreRmsd'), docked: t('screening.result.stageDocked'),
   docking: t('screening.result.stageDocking'), cutoff: t('screening.result.stageCutoff'), kept: t('screening.result.stageKept')
 }))
 const stageRows = computed(() => funnelStages.value.map((stage, index) => {
@@ -175,6 +178,8 @@ async function load(): Promise<void> {
     const data = await loadMoleculeTable(id)
     if (request !== requestId) return
     rows.value = data.rows
+    const taskSlug = data.detail.tool_slug
+    isGnina.value = data.rows.some(row => 'stage_docked' in row || 'minimized_affinity' in row) || taskSlug === GNINA_TOOL_SLUG
     taskProjectId.value = data.detail.project_id ?? ''
     void getTaskDetail(id, { silent: true }).then(res => { if (request === requestId) taskDetail.value = res.data }).catch(() => undefined)
   } catch (error) {

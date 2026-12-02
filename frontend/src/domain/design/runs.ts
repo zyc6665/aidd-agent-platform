@@ -22,7 +22,7 @@ import {
   POCKET_PREDICT_TOOL_SLUG,
 } from '@/types/design'
 import { ADMET_TOOL_SLUG, AFFINITY_TOOL_SLUGS } from '@/types/predict'
-import { VINA_TOOL_SLUG } from '@/types/screening'
+import { GNINA_TOOL_SLUG, VINA_TOOL_SLUG } from '@/types/screening'
 import { FREE_ENERGY_TOOL_SLUG, MD_TOOL_SLUG } from '@/api/md'
 
 export interface DesignRunCategory {
@@ -61,7 +61,7 @@ export const DESIGN_RUN_CATEGORIES: readonly DesignRunCategory[] = [
   },
   {
     key: 'screening',
-    slugs: [VINA_TOOL_SLUG],
+    slugs: [VINA_TOOL_SLUG, GNINA_TOOL_SLUG],
     resultPath: taskId => `/tasks/${taskId}/screening`
   },
   {

@@ -183,10 +183,10 @@ artifacts:
       required: true
     - name: report
       type: run_report@1
-      required: true
+      required: false
     - name: docking_results
       type: molecule_table@1
-      required: false
+      required: true
 implementation:
   source: open_source
   provider: GNINA

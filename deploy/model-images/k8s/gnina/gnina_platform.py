@@ -597,16 +597,16 @@ def detect_nvidia_gpu() -> bool:
 def resolve_no_gpu(device: str = "auto", *, gpu_available: Optional[bool] = None) -> bool:
     """Translate ``device`` into the ``--no_gpu`` switch.
 
-    ``cpu`` always disables GPU; ``gpu`` requires it; ``auto`` falls back to CPU
-    when no NVIDIA device is visible (Hygon K100 DCU / CPU-only nodes).
+    ``cpu`` always disables GPU. ``gpu``, ``cuda`` and ``cuda:*`` require it.
+    ``auto`` falls back to CPU when no NVIDIA device is visible.
     """
     normalized = str(device or "auto").strip().lower()
-    if normalized not in {"auto", "gpu", "cpu"}:
-        raise SystemExit(f"unsupported device: {device} (expected auto, gpu or cpu)")
     if normalized == "cpu":
         return True
-    if normalized == "gpu":
+    if normalized in {"gpu", "cuda"} or normalized.startswith("cuda:"):
         return False
+    if normalized != "auto":
+        raise SystemExit(f"unsupported device: {device} (expected auto, gpu, cuda or cpu)")
     available = detect_nvidia_gpu() if gpu_available is None else bool(gpu_available)
     return not available
 
@@ -1228,7 +1228,8 @@ def main() -> int:
     template_num_confs = max(1, int(param("template_num_confs", 10)))
     max_core_rmsd = float(param("max_core_rmsd", 2.0))
     core_smarts = str(param("core_smarts", "")).strip()
-    device = str(args.device or param("device", "auto"))
+    user_device = str(param("device", "auto")).strip().lower()
+    device = user_device if user_device in {"cpu", "gpu"} else (args.device or "auto")
     no_gpu = resolve_no_gpu(device)
 
     protein = pick_input(files, input_dir, ("protein", "receptor", "pdb"), (".pdb", ".cif"))
@@ -1271,7 +1272,7 @@ def main() -> int:
     cpu_count = max(1, os.cpu_count() or 1) if no_gpu else None
 
     rows: List[Dict[str, Any]] = []
-    kept_poses: Dict[str, Any] = {}
+    kept_poses: Dict[int, Any] = {}
 
     for index, (molecule_id, molecule) in enumerate(ligands, start=1):
         row: Dict[str, Any] = {
@@ -1359,8 +1360,6 @@ def main() -> int:
             row["cnn_affinity"] = _format_score(best.get("cnn_affinity"))
             if best.get("core_rmsd") is not None:
                 row["core_rmsd"] = f"{best['core_rmsd']:.3f}"
-            row["passes"] = "true"
-
             pose_mol = best["mol"]
             pose_mol.SetProp("_Name", molecule_id)
             pose_mol.SetProp("molecule_id", molecule_id)
@@ -1373,26 +1372,23 @@ def main() -> int:
                 pose_mol.SetProp("CNNaffinity", f"{best['cnn_affinity']:.3f}")
             if best.get("core_rmsd") is not None:
                 pose_mol.SetProp("core_rmsd", f"{best['core_rmsd']:.3f}")
-            kept_poses[molecule_id] = pose_mol
+            kept_poses[index] = pose_mol
+            row["passes"] = "true"
         except Exception as exc:  # keep the batch alive; expose the failure per ligand
             row["error"] = str(exc)[:500]
         rows.append(row)
 
-    docked_rows = [row for row in rows if row["passes"] == "true"]
-    docked_rows.sort(
-        key=lambda row: float(row["minimized_affinity"])
-        if row["minimized_affinity"] != ""
-        else math.inf
-    )
     poses_path = output_dir / "artifacts" / "docked_poses.sdf"
     from rdkit import Chem
 
     pose_writer = Chem.SDWriter(str(poses_path))
     try:
-        for row in docked_rows:
+        # Preserve input order even when multiple rows share a molecule ID.
+        for index, pose_mol in kept_poses.items():
             try:
-                pose_writer.write(kept_poses[row["molecule_id"]])
+                pose_writer.write(pose_mol)
             except Exception as exc:  # 单条构象写失败不应丢掉整批结果
+                row = rows[index - 1]
                 row["error"] = f"pose_write_failed: {exc}"[:500]
                 row["passes"] = "false"
     finally:
@@ -1400,7 +1396,12 @@ def main() -> int:
     if not poses_path.is_file():
         poses_path.write_text("", encoding="utf-8")
 
-    docked_rows = [row for row in docked_rows if row["passes"] == "true"]
+    docked_rows = [row for row in rows if row["passes"] == "true"]
+    docked_rows.sort(
+        key=lambda row: float(row["minimized_affinity"])
+        if row["minimized_affinity"] != ""
+        else math.inf
+    )
     for rank, row in enumerate(docked_rows, start=1):
         row["rank"] = rank
     docked_count = len(docked_rows)

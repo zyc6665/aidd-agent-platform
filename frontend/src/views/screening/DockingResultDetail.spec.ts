@@ -19,7 +19,7 @@ describe('DockingResultDetail source contract', () => {
 
   it('describes Vina RMSD bounds relative to the best pose of the same run', () => {
     expect(source).toContain("t('screening.detail.hints.rmsd')")
-    expect(source).toContain('rmsd_lb: rmsdLbIdx >= 0')
+    expect(source).toContain('dockingPosesFromCsv(csvText, titles)')
   })
 
   it('overrides the shared hint color for dark-theme contrast', () => {

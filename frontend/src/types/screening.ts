@@ -7,6 +7,11 @@ export const VINA_TOOL_SLUG = 'autodock-vina-docking'
 /** GNINA（CNN 打分）对接工具的 slug。后端需先导入并发布该工具包后才可用。 */
 export const GNINA_TOOL_SLUG = 'gnina-docking'
 
+export const GNINA_RANKED_COLUMNS = [
+  'molecule_id', 'smiles', 'mode', 'minimized_affinity', 'cnn_score', 'cnn_affinity',
+  'core_rmsd', 'num_poses', 'stage_docked', 'stage_core_rmsd', 'rank', 'passes', 'error'
+] as const
+
 /** 对接引擎：AutoDock Vina 或 GNINA（CNN 打分）。 */
 export type DockingEngine = 'vina' | 'gnina'
 
@@ -122,7 +127,9 @@ export const SCREENING_RANKED_COLUMN_I18N: Record<string, string> = {
   rmsd_lb: 'colRmsdLb',
   rmsd_ub: 'colRmsdUb',
   num_poses: 'colNumPoses',
-  error: 'colError'
+  error: 'colError',
+  minimized_affinity: 'colMinimizedAffinity', cnn_score: 'colCnnScore', cnn_affinity: 'colCnnAffinity',
+  core_rmsd: 'colCoreRmsd', mode: 'colMode', stage_docked: 'stageDocked', stage_core_rmsd: 'stageCoreRmsd'
 }
 
 /** poses 元数据（ligand_structure@1 的 metadata_json）。 */
@@ -138,6 +145,10 @@ export interface PoseMetadata {
   ligand_smiles?: string
   rank: number
   docking_score: number
+  minimized_affinity?: number
+  cnn_score?: number
+  cnn_affinity?: number
+  core_rmsd?: number
   rmsd_lb: number
   rmsd_ub: number
   interactions?: PoseInteraction[]

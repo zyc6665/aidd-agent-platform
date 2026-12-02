@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
 import math
@@ -166,6 +167,8 @@ def test_unknown_mode_and_scoring_are_rejected():
 def test_resolve_no_gpu_modes():
     assert gnina.resolve_no_gpu("cpu") is True
     assert gnina.resolve_no_gpu("gpu") is False
+    assert gnina.resolve_no_gpu("cuda") is False
+    assert gnina.resolve_no_gpu("cuda:0") is False
     assert gnina.resolve_no_gpu("auto", gpu_available=True) is False
     assert gnina.resolve_no_gpu("auto", gpu_available=False) is True
     # 空值按 auto 处理：无 GPU 时走 CPU
@@ -485,7 +488,7 @@ def test_main_reports_batch_status_and_accepts_pose_input_without_box(
     params.write_text(json.dumps({"params": {"mode": mode, "device": "cpu"}}), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", [
         "gnina_platform.py", "--input-dir", str(inputs), "--work-dir", str(work),
-        "--output-dir", str(output), "--params-json", str(params),
+        "--output-dir", str(output), "--params-json", str(params), "--device", "cuda",
     ])
     monkeypatch.setattr(gnina, "prepare_receptor", lambda *_: (work / "receptor.pdbqt", []))
     molecule = Chem.MolFromSmiles("CCO")
@@ -503,12 +506,54 @@ def test_main_reports_batch_status_and_accepts_pose_input_without_box(
     monkeypatch.setattr(gnina, "run_gnina", mock_run)
     assert gnina.main() == (0 if successes else 1)
     assert len(calls) == 2
+    assert all("--no_gpu" in command for command in calls)
     assert all("--center_x" not in command and "--autobox_ligand" not in command for command in calls)
     report = json.loads((output / "artifacts" / "report.json").read_text(encoding="utf-8"))
     result = StandardExecutionResult.model_validate_json((output / "result.json").read_bytes())
     assert result.summary["status"] == report["status"] == ("succeeded" if successes else "failed")
     assert result.metrics["docked_count"] == report["docked_count"] == successes
     assert result.metrics["box_source"] is None
+
+
+def test_main_keeps_distinct_poses_for_duplicate_molecule_ids(tmp_path, monkeypatch):
+    Chem = pytest.importorskip("rdkit.Chem")
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    _receptor_pdb(inputs / "protein.pdb")
+    (inputs / "ligand_smiles.csv").write_text(
+        "molecule_id,smiles\nduplicate,CCO\nduplicate,CC\nduplicate,CCC\n", encoding="utf-8"
+    )
+    output = tmp_path / "output"
+    work = tmp_path / "work"
+    params = tmp_path / "params.json"
+    (inputs / "manifest.json").write_text(json.dumps([
+        {"name": "ligand_smiles", "path": "input/ligand_smiles.csv"},
+    ]), encoding="utf-8")
+    params.write_text(
+        json.dumps({"params": {"mode": "minimize", "device": "auto"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gnina_platform.py", "--input-dir", str(inputs), "--work-dir", str(work),
+        "--output-dir", str(output), "--params-json", str(params), "--device", "cuda",
+    ])
+    monkeypatch.setattr(gnina, "prepare_receptor", lambda *_: (work / "receptor.pdbqt", []))
+
+    def mock_run(command, log):
+        assert "--no_gpu" not in command
+        if log.stem == "gnina_2":
+            raise RuntimeError("simulated GNINA failure")
+        shutil.copyfile(_flag_value(command, "--ligand"), _flag_value(command, "--out"))
+        return "Affinity: -5\n" if log.stem == "gnina_1" else "Affinity: -7\n"
+
+    monkeypatch.setattr(gnina, "run_gnina", mock_run)
+    assert gnina.main() == 0
+    poses = list(Chem.SDMolSupplier(str(output / "artifacts" / "docked_poses.sdf")))
+    assert [pose.GetProp("molecule_id") for pose in poses] == ["duplicate", "duplicate"]
+    assert [Chem.MolToSmiles(pose) for pose in poses] == ["CCO", "CCC"]
+    assert [float(pose.GetProp("minimizedAffinity")) for pose in poses] == [-5.0, -7.0]
+    with (output / "artifacts" / "docking_results.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [(row["passes"], row["rank"]) for row in rows] == [("true", "2"), ("false", ""), ("true", "1")]
 
 
 def test_gnina_dockerfile_uses_vendored_libtorch_and_runtime_libraries():
@@ -641,6 +686,17 @@ def test_center_priority_is_stable_for_pocket_structure(tmp_path: Path):
 def _load_tool_yaml() -> dict:
     yaml = pytest.importorskip("yaml")
     return yaml.safe_load((PACKAGE_ROOT / "tool.yaml").read_text(encoding="utf-8"))
+
+
+def test_template_declares_same_required_outputs_as_tool_package():
+    yaml = pytest.importorskip("yaml")
+    path = REPO_ROOT / "backend/app/tool_templates/drug_discovery/gnina-docking.yaml"
+    template = yaml.safe_load(path.read_text(encoding="utf-8"))
+    template_outputs = {item["name"]: item["required"] for item in template["artifacts"]["outputs"]}
+    package_outputs = {item["name"]: item["required"] for item in _load_tool_yaml()["artifacts"]["outputs"]}
+    assert template_outputs == package_outputs == {
+        "docked_poses": True, "docking_results": True, "report": False,
+    }
 
 
 def test_tool_package_yaml_structure():

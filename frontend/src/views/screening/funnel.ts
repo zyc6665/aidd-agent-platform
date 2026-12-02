@@ -6,7 +6,7 @@
  * 配置页不再做「预估掉队数字」，只展示真实执行规则。
  */
 
-export type FunnelStageKey = 'input' | 'pharmacophore' | 'docking' | 'cutoff' | 'kept'
+export type FunnelStageKey = 'input' | 'pharmacophore' | 'docking' | 'cutoff' | 'coreRmsd' | 'kept' | 'docked'
 
 export interface FunnelStage {
   key: FunnelStageKey
@@ -24,6 +24,16 @@ export function isTruthyFlag(raw: string | undefined): boolean {
  */
 export function funnelFromRankedRows(rows: Array<Record<string, string>>): FunnelStage[] {
   const total = rows.length
+  const gnina = rows.some(row => 'stage_docked' in row || 'minimized_affinity' in row) && !rows.some(row => 'stage_pharmacophore' in row)
+  if (gnina) {
+    const hasCoreRmsd = rows.some(row => Boolean(row.stage_core_rmsd?.trim()))
+    const docked = rows.filter(row => isTruthyFlag(row.stage_docked)).length
+    const core = rows.filter(row => isTruthyFlag(row.stage_core_rmsd)).length
+    const kept = rows.filter(row => isTruthyFlag(row.passes)).length
+    return hasCoreRmsd
+      ? [{ key: 'input', remaining: total }, { key: 'docked', remaining: docked }, { key: 'coreRmsd', remaining: core }, { key: 'kept', remaining: kept }]
+      : [{ key: 'input', remaining: total }, { key: 'docked', remaining: docked }, { key: 'kept', remaining: kept }]
+  }
   const afterPharmacophore = rows.filter(row => isTruthyFlag(row.stage_pharmacophore)).length
   const afterDocking = rows.filter(row => isTruthyFlag(row.stage_docking)).length
   const afterCutoff = rows.filter(row => isTruthyFlag(row.stage_cutoff)).length
