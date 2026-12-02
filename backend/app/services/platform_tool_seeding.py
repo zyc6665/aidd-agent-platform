@@ -304,6 +304,16 @@ def _load_head_models() -> dict[str, dict]:
         image_digest=molp_v11_mod.NEW_DIGEST,
         cuda=molp_v11_mod.NEW_CUDA,
     )
+    # 20261202_01：MolP-PC 1.1.2（SMILES 表头大小写不敏感，修复 LDDM/Pocket2Mol 产物
+    # 规范化为小写 smiles 列后 ADMET 必挂的问题）。必须把 version / changelog / digest
+    # 一并折叠，否则启动期同步会把迁移刚升级好的 1.1.2 覆写回 1.0.0。
+    molp_v12_mod = _load_migration_module("20261202_01_molp_pc_smiles_header_image.py")
+    molp["config"] = _apply_manifest_overrides(
+        molp["config"],
+        image_digest=molp_v12_mod.NEW_DIGEST,
+    )
+    molp["version"] = molp_v12_mod.NEW_VERSION
+    molp["changelog"] = molp_v12_mod.NEW_CHANGELOG
 
     # Pocket2Mol 1.0.1：参数补 batch_size（并行采样批数）、镜像随之换 digest。
     # 不折叠的话，启动期同步会把迁移刚写好的新契约覆盖回 1.0.0。
@@ -494,15 +504,48 @@ def build_platform_tool_specs() -> list[PlatformToolSpec]:
 # --------------------------------------------------------------------------- #
 # 同步核心：幂等 upsert（迁移与异步服务共用）
 # --------------------------------------------------------------------------- #
-def _canonical_config(raw: Any) -> str | None:
-    """把库里读出的 config（可能是 dict 或 JSON 字符串）规范化成可比对字符串。"""
+def _parse_config_dict(raw: Any) -> dict | None:
+    """把库里读出的 config（dict 或 JSON 字符串）解析为 dict，非法返回 None。"""
     parsed: Any = raw
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
         except ValueError:
             return None
-    if not isinstance(parsed, dict):
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_semver(version: Any) -> tuple[int, ...] | None:
+    """解析点分数字版本号（如 ``1.1.2`` / ``v1.0.4``）；非纯数字分段返回 None。"""
+    if not isinstance(version, str):
+        return None
+    text = version.strip()
+    if text.lower().startswith("v"):
+        text = text[1:].strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _is_newer_version(current: Any, target: Any) -> bool:
+    """判断库内版本号是否严格高于代码期望版本，防止共享库或回退部署降级工具。"""
+    cur = _parse_semver(current)
+    tgt = _parse_semver(target)
+    if cur is None or tgt is None:
+        return False
+    width = max(len(cur), len(tgt))
+    cur_padded = cur + (0,) * (width - len(cur))
+    tgt_padded = tgt + (0,) * (width - len(tgt))
+    return cur_padded > tgt_padded
+
+
+def _canonical_config(raw: Any) -> str | None:
+    """把库里读出的 config（可能是 dict 或 JSON 字符串）规范化成可比对字符串。"""
+    parsed = _parse_config_dict(raw)
+    if parsed is None:
         return None
     return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
 
@@ -670,9 +713,22 @@ def _is_up_to_date(bind, spec: PlatformToolSpec, tool_row) -> bool:
     if row is None:
         return False
     version, changelog, raw_config = row[0], row[1], row[2]
+    parsed_config = _parse_config_dict(raw_config)
+    if (
+        _is_newer_version(version, spec.version)
+        and isinstance(parsed_config, dict)
+        and isinstance(parsed_config.get("tool_package_manifest"), dict)
+    ):
+        logger.warning(
+            "平台工具 %s 库内版本 %s 高于当前代码期望 %s，跳过降级覆写",
+            spec.slug,
+            version,
+            spec.version,
+        )
+        return True
     if version != spec.version or changelog != spec.changelog:
         return False
-    return _canonical_config(raw_config) == _desired_canonical_config(spec.config)
+    return _canonical_config(parsed_config) == _desired_canonical_config(spec.config)
 
 
 def _sync_model_family_categories(bind, now: datetime) -> None:

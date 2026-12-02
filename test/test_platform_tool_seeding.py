@@ -9,8 +9,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import importlib.util
+import json
+from pathlib import Path
+
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -21,6 +29,7 @@ from app.models.tools import Tool, ToolVersion
 from app.models.users import User, UserRole, UserStatus
 from app.services.platform_tool_seeding import (
     REQUIRED_TOOL_SLUGS,
+    build_platform_tool_specs,
     seed_platform_tools,
     seed_platform_tools_on_startup,
 )
@@ -203,3 +212,198 @@ async def test_startup_flag_false_skips_execution(seed_db, monkeypatch):
     result = await seed_platform_tools_on_startup()
     assert result is None
     assert await _count(db, Tool) == 0
+
+
+def _load_molp_112_migration():
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "backend"
+        / "alembic"
+        / "versions"
+        / "20261202_01_molp_pc_smiles_header_image.py"
+    )
+    spec = importlib.util.spec_from_file_location("_molp_digest_guard", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _assert_molp_digest(config: dict, digest: str) -> None:
+    assert config["image"].endswith(f"@{digest}")
+    manifest = config["tool_package_manifest"]
+    for slot in ("primary", "fallback"):
+        entry = manifest["runtime"]["artifacts"][slot]
+        assert entry["image_digest"] == digest
+        assert entry["image"].endswith(f"@{digest}")
+    for variant in manifest.get("variants") or []:
+        if variant.get("image"):
+            assert variant["image"].endswith(f"@{digest}")
+
+
+def test_seeded_molp_pc_pins_smiles_header_112_digest() -> None:
+    module = _load_molp_112_migration()
+    specs = {item.slug: item for item in build_platform_tool_specs()}
+    tool_spec = specs[module.SLUG]
+    config = tool_spec.config
+
+    assert tool_spec.version == module.NEW_VERSION
+    assert tool_spec.changelog == module.NEW_CHANGELOG
+    _assert_molp_digest(config, module.NEW_DIGEST)
+    assert module.OLD_DIGEST not in json.dumps(config)
+
+
+def test_molp_pc_smiles_header_migration_round_trip(tmp_path) -> None:
+    curr_mod = _load_molp_112_migration()
+    db_path = tmp_path / "molp_mig.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    seeded_config = {
+        "image": f"10.202.2.228:30500/aidd/compute-molp-pc@{curr_mod.OLD_DIGEST}",
+        "description": f"built from {curr_mod.OLD_DIGEST}",
+        "tool_package_manifest": {
+            "runtime": {
+                "artifacts": {
+                    "primary": {
+                        "image": f"10.202.2.228:30500/aidd/compute-molp-pc@{curr_mod.OLD_DIGEST}",
+                        "image_digest": curr_mod.OLD_DIGEST,
+                    },
+                    "fallback": {
+                        "image": f"10.202.2.228:30500/aidd/compute-molp-pc@{curr_mod.OLD_DIGEST}",
+                        "image_digest": curr_mod.OLD_DIGEST,
+                    },
+                }
+            },
+            "variants": [
+                {
+                    "name": "nvidia-cuda",
+                    "image": f"10.202.2.228:30500/aidd/compute-molp-pc@{curr_mod.OLD_DIGEST}",
+                }
+            ],
+        },
+    }
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text("CREATE TABLE tools (id TEXT PRIMARY KEY, slug TEXT NOT NULL, current_version_id TEXT)")
+        )
+        conn.execute(
+            sa.text(
+                "CREATE TABLE tool_versions "
+                "(id TEXT PRIMARY KEY, version TEXT, changelog TEXT, config TEXT, updated_at DATETIME)"
+            )
+        )
+        conn.execute(
+            sa.text("INSERT INTO tools (id, slug, current_version_id) VALUES ('t1', :slug, 'v1')"),
+            {"slug": curr_mod.SLUG},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO tool_versions (id, version, changelog, config, updated_at) "
+                "VALUES ('v1', :ver, :cl, :cfg, :now)"
+            ),
+            {
+                "ver": curr_mod.PREV_VERSION,
+                "cl": curr_mod.OLD_CHANGELOG,
+                "cfg": json.dumps(seeded_config),
+                "now": now,
+            },
+        )
+
+        orig_op = curr_mod.op
+        curr_mod.op = Operations(MigrationContext.configure(conn))
+        try:
+            curr_mod.upgrade()
+            row_up = conn.execute(
+                sa.text("SELECT version, changelog, config, updated_at FROM tool_versions WHERE id='v1'")
+            ).one()
+            config_up = json.loads(row_up[2])
+            assert row_up[0] == curr_mod.NEW_VERSION
+            assert row_up[1] == curr_mod.NEW_CHANGELOG
+            _assert_molp_digest(config_up, curr_mod.NEW_DIGEST)
+            assert config_up["description"] == f"built from {curr_mod.OLD_DIGEST}"
+
+            # 幂等验证：二次 upgrade 不重复改写
+            curr_mod.upgrade()
+            row_up2 = conn.execute(
+                sa.text("SELECT version, changelog, config, updated_at FROM tool_versions WHERE id='v1'")
+            ).one()
+            assert tuple(row_up2) == tuple(row_up)
+
+            curr_mod.downgrade()
+            row_down = conn.execute(
+                sa.text("SELECT version, changelog, config FROM tool_versions WHERE id='v1'")
+            ).one()
+            config_down = json.loads(row_down[2])
+            assert row_down[0] == curr_mod.PREV_VERSION
+            assert row_down[1] == curr_mod.OLD_CHANGELOG
+            _assert_molp_digest(config_down, curr_mod.OLD_DIGEST)
+            assert config_down["description"] == f"built from {curr_mod.OLD_DIGEST}"
+        finally:
+            curr_mod.op = orig_op
+
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_newer_db_tool_version_is_not_downgraded(seed_db, monkeypatch):
+    db, _factory = seed_db
+    monkeypatch.setattr(settings, "AIDD_SYSTEM_USER_ID", None)
+    await _add_admin(db)
+    await seed_platform_tools(db)
+    await db.commit()
+
+    slug = "pocket2mol-pocket-ligand-generation"
+    tool = (await db.execute(select(Tool).where(Tool.slug == slug))).scalar_one()
+    version = (
+        await db.execute(select(ToolVersion).where(ToolVersion.id == tool.current_version_id))
+    ).scalar_one()
+
+    newer_digest = f"sha256:{'9' * 64}"
+    updated_config = json.loads(json.dumps(version.config))
+    updated_config["image"] = f"10.202.2.228:30500/aidd/compute-pocket2mol@{newer_digest}"
+    version.version = "9.9.9"
+    version.changelog = "newer-branch-adaptor"
+    version.config = updated_config
+    await db.commit()
+
+    count_before = await _count(db, Tool)
+    result = await seed_platform_tools(db)
+    await db.commit()
+
+    assert result["created"] == []
+    assert slug in result["existing"]
+    assert await _count(db, Tool) == count_before
+
+    await db.refresh(version)
+    assert version.version == "9.9.9"
+    assert version.changelog == "newer-branch-adaptor"
+    assert version.config["image"].endswith(f"@{newer_digest}")
+
+
+@pytest.mark.asyncio
+async def test_newer_version_with_broken_legacy_config_is_still_repaired(seed_db, monkeypatch):
+    db, _factory = seed_db
+    monkeypatch.setattr(settings, "AIDD_SYSTEM_USER_ID", None)
+    await _add_admin(db)
+    await seed_platform_tools(db)
+    await db.commit()
+
+    slug = "molp-pc-property-prediction"
+    tool = (await db.execute(select(Tool).where(Tool.slug == slug))).scalar_one()
+    version = (
+        await db.execute(select(ToolVersion).where(ToolVersion.id == tool.current_version_id))
+    ).scalar_one()
+
+    version.version = "9.9.9"
+    version.config = {"type": "legacy"}
+    await db.commit()
+
+    result = await seed_platform_tools(db)
+    await db.commit()
+
+    assert slug in result["existing"]
+    await db.refresh(version)
+    assert version.version == "1.1.2"
+    assert version.config.get("type") == "k8s_job"
+    assert "tool_package_manifest" in version.config
