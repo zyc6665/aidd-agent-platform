@@ -88,6 +88,7 @@ export const STAGE_STEP_MAP: Readonly<Record<string, WorkflowStepKey>> = {
   affinity_prediction: 'molecularDockingAndAffinityPrediction',
   'msign-affinity-prediction': 'molecularDockingAndAffinityPrediction',
   'autodock-vina-docking': 'molecularDockingAndAffinityPrediction',
+  'gnina-docking': 'molecularDockingAndAffinityPrediction',
   'boltz2-affinity-prediction': 'molecularDockingAndAffinityPrediction',
   'gmx-mmpbsa': 'molecularDockingAndAffinityPrediction',
   property_prediction: 'propertyPrediction',

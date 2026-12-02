@@ -102,6 +102,7 @@ def test_capability_lookup_by_output() -> None:
         "builtin-ligand-preparation",
         "builtin-rdkit-conformer",
         "autodock-vina-docking",
+        "gnina-docking",
         "pocket2mol-pocket-ligand-generation",
         "lddm-pocket-ligand-generation",
     ]

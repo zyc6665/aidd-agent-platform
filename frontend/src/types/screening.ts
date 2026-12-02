@@ -4,6 +4,49 @@
 /** 契约规定的提交工具 slug（P-23）。 */
 export const VINA_TOOL_SLUG = 'autodock-vina-docking'
 
+/** GNINA（CNN 打分）对接工具的 slug。后端需先导入并发布该工具包后才可用。 */
+export const GNINA_TOOL_SLUG = 'gnina-docking'
+
+/** 对接引擎：AutoDock Vina 或 GNINA（CNN 打分）。 */
+export type DockingEngine = 'vina' | 'gnina'
+
+/** 模板对接模式：MCS 骨架约束或形状叠合。 */
+export type TemplateDockMode = 'mcs' | 'shape'
+
+/** GNINA CNN 打分模式。 */
+export type GninaCnnScoring = 'rescore' | 'refinement' | 'all' | 'none'
+
+/** GNINA 设备模式；非 CUDA 环境会自动或按 `cpu` 走 `--no_gpu`。 */
+export type GninaDevice = 'auto' | 'gpu' | 'cpu'
+
+/** 模板对接与 GNINA 参数（与后端契约完全一致的默认值）。 */
+export interface TemplateDockParams {
+  template_mode: TemplateDockMode
+  core_smarts: string
+  max_core_rmsd: number
+  template_num_confs: number
+  cnn_scoring: GninaCnnScoring
+  autobox_add: number
+  device: GninaDevice
+}
+
+export const TEMPLATE_DOCK_DEFAULTS: TemplateDockParams = {
+  template_mode: 'mcs',
+  core_smarts: '',
+  max_core_rmsd: 2.0,
+  template_num_confs: 10,
+  cnn_scoring: 'rescore',
+  autobox_add: 4.0,
+  device: 'auto'
+}
+
+/** 模板对接 / GNINA 参数的取值范围（用于表单控件与校验）。 */
+export const TEMPLATE_DOCK_RANGES = {
+  max_core_rmsd: { min: 0.1, max: 10 },
+  template_num_confs: { min: 1, max: 100 },
+  autobox_add: { min: 0, max: 20 }
+} as const
+
 /** 与后端 params 完全一致的筛选参数（snake_case）。 */
 export interface ScreeningParams {
   box_size: number

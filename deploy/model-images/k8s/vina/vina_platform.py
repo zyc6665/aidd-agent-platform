@@ -6,6 +6,7 @@ Inputs (standard artifacts, resolved from params.json ``input_files``):
   * ligand_structure@1  -> ligand_sdf (SDF, one or more molecules) OR
     molecule_table@1    -> ligand_smiles (CSV with a SMILES column)
   * binding_pocket@1    -> binding_pocket (optional; PDB/MOL2/SDF defining the box centre)
+  * ligand_structure@1  -> template_ligand (optional SDF/MOL; required for template_dock)
 
 Outputs (result.v2):
   * molecule_table@1  : docking_results (per-molecule stage flags / affinity / RMSD)
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -34,6 +36,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 FEATURE_FAMILIES = ("Donor", "Acceptor", "Aromatic", "Hydrophobe")
+MODES = ("dock", "template_dock")
+TEMPLATE_MODES = ("mcs", "shape")
 
 # 结晶水与溶剂：进受体前必须清掉，否则 mk_prepare_receptor 会把它们当成可配位
 # 残基，Vina 网格里也会多出一堆占据点，盒子中心/打分都被带偏。
@@ -98,6 +102,15 @@ def resolve_input(input_dir: Path, value: str) -> Path:
     raise SystemExit(f"input file not found: {value}")
 
 
+def _is_template_or_reference_key(key: str) -> bool:
+    lowered = key.lower()
+    return "template" in lowered or "reference" in lowered or lowered.startswith("ref_")
+
+
+def _non_screening_ligand_input(key: str) -> bool:
+    return _is_template_or_reference_key(key) or "pocket" in key.lower()
+
+
 def pick_input(
     files: dict[str, str],
     input_dir: Path,
@@ -105,26 +118,44 @@ def pick_input(
     suffixes: tuple[str, ...],
     *,
     allow_fallback: bool = True,
+    exclude_non_screening_ligands: bool = False,
+    exclude_template_inputs: bool = False,
 ) -> Optional[Path]:
+    excluded = set()
     for key, value in files.items():
         low = key.lower()
+        if (
+            (exclude_non_screening_ligands and _non_screening_ligand_input(low))
+            or (exclude_template_inputs and _is_template_or_reference_key(low))
+        ):
+            if Path(value).suffix.lower() in suffixes:
+                try:
+                    excluded.add(resolve_input(input_dir, value).resolve())
+                except SystemExit:
+                    # An unstaged reference cannot be picked up by the file scan.
+                    pass
+            continue
         if any(word in low for word in keywords):
             candidate = resolve_input(input_dir, value)
             if candidate.suffix.lower() in suffixes:
                 return candidate
-    if not allow_fallback:
-        for path in sorted(input_dir.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in suffixes:
-                continue
-            rel = str(path.relative_to(input_dir)).replace("\\", "/").lower()
+    for path in sorted(input_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in suffixes:
+            continue
+        parts = path.relative_to(input_dir).parts
+        if (
+            path.resolve() in excluded
+            or (exclude_non_screening_ligands and any(map(_non_screening_ligand_input, parts)))
+            or (exclude_template_inputs and any(map(_is_template_or_reference_key, parts)))
+        ):
+            continue
+        if not allow_fallback:
+            rel = "/".join(parts).lower()
             if rel.startswith(("protein", "receptor", "ligand")):
                 continue
-            if any(word in rel for word in keywords):
-                return path
-        return None
-    for path in sorted(input_dir.rglob("*")):
-        if path.is_file() and path.suffix.lower() in suffixes:
-            return path
+            if not any(word in rel for word in keywords):
+                continue
+        return path
     return None
 
 
@@ -326,11 +357,18 @@ def ensure_3d(mol, seed: int):
 
 
 def load_ligands(
-    files: dict[str, str], input_dir: Path, seed: int, work: Path
+    files: dict[str, str], input_dir: Path, seed: int, work: Path,
+    *, exclude_non_screening_ligands: bool = False,
 ) -> List[Tuple[str, Any]]:
     from rdkit import Chem
 
-    sdf = pick_input(files, input_dir, ("ligand_sdf", "ligand", "sdf"), (".sdf",))
+    sdf = pick_input(
+        files,
+        input_dir,
+        ("ligand_sdf", "ligand", "sdf"),
+        (".sdf",),
+        exclude_non_screening_ligands=exclude_non_screening_ligands,
+    )
     if sdf is not None:
         supplier = Chem.SDMolSupplier(str(sdf), removeHs=False)
         molecules = []
@@ -342,7 +380,13 @@ def load_ligands(
         if molecules:
             return molecules
 
-    table = pick_input(files, input_dir, ("ligand_smiles", "smiles", "csv"), (".csv",))
+    table = pick_input(
+        files,
+        input_dir,
+        ("ligand_smiles", "smiles", "csv"),
+        (".csv",),
+        exclude_non_screening_ligands=exclude_non_screening_ligands,
+    )
     if table is not None:
         molecules = []
         for molecule_id, smiles in read_smiles_rows(table):
@@ -358,23 +402,186 @@ def load_ligands(
 
 
 def prepare_ligand(mol, work: Path, index: int, seed: int):
-    from rdkit import Chem
-
     prepared = ensure_3d(mol, seed)
     if prepared is None:
         raise RuntimeError("RDKit failed to generate 3D coordinates")
-    sdf = work / f"ligand_{index}.sdf"
-    writer = Chem.SDWriter(str(sdf))
-    writer.write(prepared)
-    writer.close()
-    pdbqt = work / f"ligand_{index}.pdbqt"
-    subprocess.run(
-        ["mk_prepare_ligand.py", "-i", str(sdf), "-o", str(pdbqt)],
-        check=True,
-        capture_output=True,
-        text=True,
+    return prepared, prepare_ligand_pdbqt(prepared, work / f"ligand_{index}.pdbqt")
+
+
+def prepare_ligand_pdbqt(mol, pdbqt: Path, *, add_index_map: bool = False) -> Path:
+    sdf = pdbqt.with_suffix(".sdf")
+    write_pose_sdf(mol, sdf)
+    command = ["mk_prepare_ligand.py", "-i", str(sdf), "-o", str(pdbqt)]
+    if add_index_map:
+        command.append("--add_index_map")
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    return pdbqt
+
+
+def load_template_molecule(path: Path):
+    from rdkit import Chem
+
+    if path.suffix.lower() not in {".sdf", ".mol"}:
+        raise SystemExit(f"template ligand must be SDF/MOL, got: {path.name}")
+    if not path.is_file():
+        raise SystemExit(f"template ligand not found: {path}")
+    if path.suffix.lower() == ".mol":
+        mol = Chem.MolFromMolFile(str(path), removeHs=False)
+        molecules = (mol,) if mol is not None else ()
+    else:
+        molecules = Chem.SDMolSupplier(str(path), removeHs=False)
+    for mol in molecules:
+        if mol is not None and mol.GetNumAtoms() and mol.GetNumConformers() and mol.GetConformer().Is3D():
+            return mol
+    raise SystemExit(f"template ligand has no 3D conformer: {path.name}")
+
+
+def load_template_path(files: dict[str, str], input_dir: Path) -> Optional[Path]:
+    for key, value in files.items():
+        if key.lower() == "template_ligand":
+            return resolve_input(input_dir, value)
+    return None
+
+
+def _shared_template_module() -> Optional[Any]:
+    """Load the shared RDKit template docking helpers if available."""
+    candidates: List[Path] = []
+    configured = os.environ.get("TEMPLATE_DOCKING_MODULE")
+    if configured:
+        candidates.append(Path(configured))
+    shared_dir = os.environ.get("PLATFORM_SHARED_DIR")
+    if shared_dir:
+        candidates.append(Path(shared_dir) / "template_docking.py")
+    candidates.extend(
+        [
+            Path("/opt/aidd/shared/template_docking.py"),
+            Path(__file__).resolve().parents[2] / "shared" / "template_docking.py",
+        ]
     )
-    return prepared, pdbqt
+    for path in candidates:
+        if not path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("aidd_vina_template_docking", path)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(spec.name, None)
+            raise
+        return module
+    return None
+
+
+def _optimized_core_coordinates(conformer, ligand_pdbqt: Path, pose_pdbqt: Path, core_indices):
+    """Apply Vina's core coordinates in the original RDKit atom order.
+
+    Meeko decodes poses in SMILES order, which need not match the atom indices
+    in the shared conformer bundle. Its INDEX MAP connects the input SDF atom
+    indices to PDBQT serials (both one-based); Vina preserves those serials.
+    """
+    from rdkit import Chem
+
+    prefix = "REMARK INDEX MAP "
+    atom_serials = {}
+    for line in ligand_pdbqt.read_text(encoding="utf-8").splitlines():
+        if line.startswith(prefix):
+            try:
+                indices = [int(part) for part in line[len(prefix):].split()]
+            except ValueError as exc:
+                raise RuntimeError(f"invalid REMARK INDEX MAP line: {line!r}") from exc
+            if len(indices) % 2:
+                raise RuntimeError(f"odd number of indices in REMARK INDEX MAP line: {line!r}")
+            atom_serials.update(zip((index - 1 for index in indices[::2]), indices[1::2]))
+    if not atom_serials:
+        raise RuntimeError(f"{ligand_pdbqt.name} has no REMARK INDEX MAP entries")
+    coordinates = {
+        int(line[6:11]): (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        for line in pose_pdbqt.read_text(encoding="utf-8").splitlines()
+        if line.startswith(("ATOM  ", "HETATM"))
+    }
+    pose = Chem.Mol(conformer)
+    pose_conf = pose.GetConformer()
+    for idx in core_indices:
+        point = coordinates.get(atom_serials.get(idx))
+        if point is None or not all(map(math.isfinite, point)):
+            raise RuntimeError(f"optimized PDBQT is missing valid coordinates for core atom {idx}")
+        pose_conf.SetAtomPosition(idx, point)
+    return pose
+
+
+def write_pose_sdf(mol, out_sdf: Path) -> None:
+    from rdkit import Chem
+
+    with Chem.SDWriter(str(out_sdf)) as writer:
+        writer.write(mol)
+
+
+def _template_dock_ligand(
+    vina,
+    template_mol,
+    molecule,
+    *,
+    module,
+    template_mode: str,
+    core_smarts: Optional[str],
+    template_num_confs: int,
+    max_core_rmsd: float,
+    seed: int,
+    work: Path,
+    index: int,
+) -> Tuple[float, Path, Optional[float], int]:
+    bundle = module.generate_template_conformers(
+        template_mol,
+        molecule,
+        mode=template_mode,
+        core_smarts=core_smarts or None,
+        num_confs=template_num_confs,
+        seed=seed,
+    )
+    if not bundle.conformers:
+        raise RuntimeError("template conformer generator returned no conformers")
+    if template_mode == "mcs" and (
+        not bundle.template_atom_indices or not bundle.target_atom_indices
+    ):
+        raise RuntimeError("template conformer generator returned no MCS atom mapping")
+
+    candidates = []
+    for conformer_index, conformer in enumerate(bundle.conformers, start=1):
+        ligand_pdbqt = prepare_ligand_pdbqt(
+            conformer,
+            work / f"ligand_{index}_{conformer_index}.pdbqt",
+            add_index_map=template_mode == "mcs",
+        )
+        vina.set_ligand_from_file(str(ligand_pdbqt))
+        affinity = float(vina.optimize()[0])
+        if not math.isfinite(affinity):
+            continue
+        optimized_path = work / f"optimized_{index}_{conformer_index}.pdbqt"
+        vina.write_pose(str(optimized_path), overwrite=True)
+        core_rmsd = None
+        if template_mode == "mcs":
+            mapped_pose = _optimized_core_coordinates(
+                conformer, ligand_pdbqt, optimized_path, bundle.target_atom_indices
+            )
+            core_rmsd = module.compute_in_place_core_rmsd(
+                template_mol,
+                mapped_pose,
+                bundle.template_atom_indices,
+                bundle.target_atom_indices,
+            )
+            if not math.isfinite(core_rmsd) or core_rmsd > max_core_rmsd:
+                continue
+        candidates.append((affinity, optimized_path, core_rmsd))
+
+    if not candidates:
+        if template_mode == "mcs":
+            raise RuntimeError("no template-docked pose passed max_core_rmsd")
+        raise RuntimeError("Vina produced no template-docked pose")
+    affinity, best_path, core_rmsd = min(candidates, key=lambda item: item[0])
+    return affinity, best_path, core_rmsd, len(candidates)
 
 
 def centroid_of_mol(mol) -> List[float]:
@@ -478,15 +685,14 @@ def resolve_docking_center(
     run_params: dict[str, Any],
     pocket_file: Optional[Path],
     *,
+    mode: str = "dock",
+    template_mol=None,
     receptor_pdb: Optional[Path] = None,
     box_size: float = 22.0,
 ) -> List[float]:
-    """确定对接盒中心的唯一入口；没有可靠来源时直接失败。
-
-    只认两个来源：显式 ``center_x/center_y/center_z``，或口袋文件坐标；
-    两者都没有就 ``SystemExit``，让上游补参数而不是产出假阳性。
-    若传入受体 PDB，还校验中心位于受体包围盒合理邻域内，拦截明显错位/笔误坐标。
-    """
+    """Resolve the box centre without falling back to blind docking."""
+    if mode not in MODES:
+        raise SystemExit(f"invalid mode {mode!r}; expected one of {', '.join(MODES)}")
     explicit = [
         _finite_float(run_params.get("center_x")),
         _finite_float(run_params.get("center_y")),
@@ -496,11 +702,18 @@ def resolve_docking_center(
         center: Optional[List[float]] = [float(value) for value in explicit]
     else:
         center = pocket_center(pocket_file)
+        if center is not None and not all(map(math.isfinite, center)):
+            center = None
+        if center is None and mode == "template_dock" and template_mol is not None:
+            center = centroid_of_mol(template_mol)
 
-    if center is None:
+    if center is None or not all(map(math.isfinite, center)):
+        hint = (
+            "center_x/center_y/center_z, a binding pocket file with coordinates, "
+            "or (template_dock only) a template_ligand"
+        )
         raise SystemExit(
-            "docking box center is undefined: provide center_x/center_y/center_z "
-            "or a binding pocket file with coordinates"
+            f"docking box center is undefined: provide {hint}"
         )
 
     bounds = _receptor_bounds(receptor_pdb)
@@ -532,9 +745,10 @@ def read_pose_scores(pose_pdbqt: Path) -> list[tuple[float, float, float]]:
     return scores
 
 
-def poses_to_sdf(pose_pdbqt: Path, out_sdf: Path, name: str, affinity: float):
+def poses_to_sdf(
+    pose_pdbqt: Path, out_sdf: Path, name: str, affinity: float, *, core_rmsd: Optional[str] = None
+):
     from meeko import PDBQTMolecule, RDKitMolCreate
-    from rdkit import Chem
 
     pdbqt_mol = PDBQTMolecule.from_file(str(pose_pdbqt), is_dlg=False, skip_typing=True)
     mols = RDKitMolCreate.from_pdbqt_mol(pdbqt_mol)
@@ -544,9 +758,9 @@ def poses_to_sdf(pose_pdbqt: Path, out_sdf: Path, name: str, affinity: float):
     mol = mols[0]
     mol.SetProp("_Name", name)
     mol.SetProp("affinity_kcal_mol", f"{affinity:.3f}")
-    writer = Chem.SDWriter(str(out_sdf))
-    writer.write(mol)
-    writer.close()
+    if core_rmsd is not None:
+        mol.SetProp("core_rmsd", core_rmsd)
+    write_pose_sdf(mol, out_sdf)
     return mol
 
 
@@ -592,6 +806,33 @@ def main() -> int:
         value = run_params.get(name)
         return default if value is None or value == "" else value
 
+    mode = str(param("mode", "dock"))
+    if mode not in MODES:
+        raise SystemExit(f"invalid mode {mode!r}; expected one of {', '.join(MODES)}")
+    template_mol = None
+    if mode == "template_dock":
+        template_mode = str(param("template_mode", "mcs"))
+        if template_mode not in TEMPLATE_MODES:
+            raise SystemExit(
+                f"invalid template_mode {template_mode!r}; "
+                f"expected one of {', '.join(TEMPLATE_MODES)}"
+            )
+        core_smarts = str(param("core_smarts", ""))
+        max_core_rmsd = float(param("max_core_rmsd", 2.0))
+        if not math.isfinite(max_core_rmsd) or max_core_rmsd < 0:
+            raise SystemExit("max_core_rmsd must be finite and non-negative")
+        template_num_confs = int(param("template_num_confs", 10))
+        if template_num_confs < 1:
+            raise SystemExit("template_num_confs must be positive")
+
+        template_file = load_template_path(files, input_dir)
+        if template_file is None:
+            raise SystemExit("template_dock mode requires a template_ligand SDF or MOL input")
+        template_mol = load_template_molecule(template_file)
+        template_module = _shared_template_module()
+        if template_module is None:
+            raise SystemExit("template_dock mode requires shared template_docking.py")
+
     box_size = float(param("box_size", 22.0))
     exhaustiveness = int(param("exhaustiveness", 8))
     n_poses = int(param("n_poses", 9))
@@ -604,16 +845,24 @@ def main() -> int:
     if protein is None:
         raise SystemExit("no protein input found")
     pocket_file = pick_input(
-        files, input_dir, ("pocket",), (".pdb", ".mol2", ".sdf"), allow_fallback=False
+        files, input_dir, ("pocket",), (".pdb", ".mol2", ".sdf"),
+        allow_fallback=False, exclude_template_inputs=True,
     )
-    # 在准备受体 / 读配体之前先确定中心：缺中心属于输入错误，应该立刻失败，
-    # 而不是先花几分钟准备受体、最后才发现盒子无处安放。
+    # Resolve before preparing the receptor or reading screened ligands; a missing
+    # centre is an input error, never a reason to fall back to blind docking.
     docking_center = resolve_docking_center(
-        run_params, pocket_file, receptor_pdb=protein, box_size=box_size
+        run_params,
+        pocket_file,
+        mode=mode,
+        template_mol=template_mol,
+        receptor_pdb=protein,
+        box_size=box_size,
     )
 
     receptor_pdbqt, stripped_heterogens = prepare_receptor(protein, work)
-    ligands = load_ligands(files, input_dir, seed, work)
+    ligands = load_ligands(
+        files, input_dir, seed, work, exclude_non_screening_ligands=mode == "template_dock",
+    )
 
     rows: List[Dict[str, Any]] = []
     pose_files: Dict[str, Path] = {}
@@ -640,13 +889,14 @@ def main() -> int:
             "passes": "false",
             "error": "",
         }
+        if mode == "template_dock":
+            row["core_rmsd"] = ""
         if features < min_features:
             row["error"] = "pharmacophore_below_threshold"
             rows.append(row)
             continue
 
         try:
-            _, ligand_pdbqt = prepare_ligand(molecule, work, index, seed)
             center = docking_center
             size = [box_size, box_size, box_size]
             vina = Vina(
@@ -656,28 +906,52 @@ def main() -> int:
                 verbosity=0,
             )
             vina.set_receptor(str(receptor_pdbqt))
-            vina.set_ligand_from_file(str(ligand_pdbqt))
-            vina.compute_vina_maps(center=center, box_size=size)
-            vina.dock(exhaustiveness=exhaustiveness, n_poses=n_poses)
-            pose_file = work / f"poses_{index}.pdbqt"
-            vina.write_poses(str(pose_file), n_poses=n_poses, overwrite=True)
-            pose_scores = read_pose_scores(pose_file)
-            if pose_scores:
-                best, rmsd_lb, rmsd_ub = pose_scores[0]
+            pose_single = work / f"pose_{index}.sdf"
+            if mode == "template_dock":
+                # Build maps for all atom types before loading the first conformer.
+                vina.compute_vina_maps(center=center, box_size=size)
+                best, pose_file, core_rmsd, pose_count = _template_dock_ligand(
+                    vina, template_mol, molecule,
+                    module=template_module,
+                    template_mode=template_mode,
+                    core_smarts=core_smarts,
+                    template_num_confs=template_num_confs,
+                    max_core_rmsd=max_core_rmsd,
+                    seed=seed,
+                    work=work,
+                    index=index,
+                )
+                rmsd_lb = rmsd_ub = None
+                row["core_rmsd"] = f"{core_rmsd:.6f}" if core_rmsd is not None else ""
+                if poses_to_sdf(
+                    pose_file, pose_single, molecule_id, best, core_rmsd=row["core_rmsd"]
+                ) is None:
+                    raise RuntimeError("could not decode the optimized Vina pose")
             else:
-                energies = vina.energies(n_poses=n_poses)
-                best, rmsd_lb, rmsd_ub = float(energies[0][0]), None, None
+                _, ligand_pdbqt = prepare_ligand(molecule, work, index, seed)
+                vina.set_ligand_from_file(str(ligand_pdbqt))
+                vina.compute_vina_maps(center=center, box_size=size)
+                vina.dock(exhaustiveness=exhaustiveness, n_poses=n_poses)
+                pose_file = work / f"poses_{index}.pdbqt"
+                vina.write_poses(str(pose_file), n_poses=n_poses, overwrite=True)
+                pose_scores = read_pose_scores(pose_file)
+                if pose_scores:
+                    best, rmsd_lb, rmsd_ub = pose_scores[0]
+                else:
+                    energies = vina.energies(n_poses=n_poses)
+                    best, rmsd_lb, rmsd_ub = float(energies[0][0]), None, None
+                pose_count = n_poses
             row.update(
                 {
                     "stage_docking": "true",
                     "docking_score": f"{best:.3f}",
                     "rmsd_lb": f"{rmsd_lb:.3f}" if rmsd_lb is not None else "",
                     "rmsd_ub": f"{rmsd_ub:.3f}" if rmsd_ub is not None else "",
-                    "num_poses": n_poses,
+                    "num_poses": pose_count,
                 }
             )
-            pose_single = work / f"pose_{index}.sdf"
-            poses_to_sdf(pose_file, pose_single, molecule_id, best)
+            if mode == "dock":
+                poses_to_sdf(pose_file, pose_single, molecule_id, best)
             if pose_single.is_file():
                 pose_files[molecule_id] = pose_single
         except Exception as exc:  # keep the batch alive; expose the failure per ligand
@@ -737,6 +1011,8 @@ def main() -> int:
         "passes",
         "error",
     ]
+    if mode == "template_dock":
+        fieldnames.append("core_rmsd")
     with table_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()

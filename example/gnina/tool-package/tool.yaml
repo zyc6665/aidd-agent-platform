@@ -1,0 +1,245 @@
+api_version: aidd.platform/tool-package
+kind: ToolPackage
+metadata:
+  slug: gnina-docking
+  name: GNINA 分子对接与重打分
+  version: 1.0.0
+  description: 基于 GNINA 1.3（CNN 打分）的分子对接、模板约束对接、局部优化与原位重打分，支持显式盒子、模板配体自动开盒与口袋中心三种定位方式。
+artifacts:
+  inputs:
+    - name: protein_pdb
+      title: 蛋白结构
+      type: protein_structure@1
+      required: true
+      role_preferences:
+        - prepared_pdb
+        - structure_file
+    - name: binding_pocket
+      title: 结合口袋（可选，未给显式中心与模板配体时用于开盒）
+      type: binding_pocket@1
+      required: false
+    - name: ligand_sdf
+      title: 待对接配体（SDF，可多条记录）
+      type: ligand_structure@1
+      required: false
+      role_preferences:
+        - structure_file
+        - structure_3d_sdf
+    - name: ligand_smiles
+      title: 待对接配体表（CSV，含 SMILES 列；与 ligand_sdf 二选一）
+      type: molecule_table@1
+      required: false
+      role_preferences:
+        - table_file
+    - name: template_ligand
+      title: 模板配体（模板对接必填；常规对接时用于自动开盒）
+      type: ligand_structure@1
+      required: false
+      role_preferences:
+        - structure_file
+        - structure_3d_sdf
+  outputs:
+    - name: docking_results
+      type: molecule_table@1
+      cardinality: one
+      required: true
+    - name: docked_poses
+      type: ligand_structure@1
+      cardinality: one
+      required: true
+    - name: report
+      type: run_report@1
+      cardinality: one
+      required: false
+parameters_schema:
+  type: object
+  properties:
+    mode:
+      type: string
+      enum:
+        - dock
+        - template_dock
+        - minimize
+        - score_only
+      default: dock
+      title: 运行模式
+      description: dock：常规全局对接/筛选；template_dock：按模板母核生成受限初始构象后 --minimize 并按母核 RMSD 过滤；minimize：对输入构象做局部优化；score_only：原位重打分（不移动配体）。
+    cnn_scoring:
+      type: string
+      enum:
+        - rescore
+        - refinement
+        - all
+        - none
+      default: rescore
+      title: CNN 打分方式
+      description: rescore 仅对最终构象重打分（最快）；refinement 在优化过程中使用 CNN；all 全程使用；none 关闭 CNN 只用经验打分函数。
+    exhaustiveness:
+      type: integer
+      minimum: 1
+      maximum: 128
+      default: 8
+      title: 搜索彻底程度
+      description: 越大采样越充分、耗时线性增长；大规模筛选建议 4~8。
+    n_poses:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 9
+      title: 输出构象数
+      description: 每个配体保留的构象数（GNINA --num_modes）。
+    box_size:
+      type: number
+      minimum: 10.0
+      maximum: 40.0
+      default: 22.0
+      title: 盒子边长（Å）
+      description: 显式中心与口袋中心开盒时三轴使用同一边长；模板配体自动开盒时由 --autobox_add 决定外扩量。
+    autobox_add:
+      type: number
+      minimum: 0.0
+      maximum: 20.0
+      default: 4.0
+      title: 自动开盒外扩（Å）
+      description: 以模板配体为参照时，盒子在配体外接盒基础上向各方向外扩的距离。
+    max_core_rmsd:
+      type: number
+      minimum: 0.1
+      maximum: 10.0
+      default: 2.0
+      title: 母核 RMSD 上限（Å）
+      description: 仅 template_dock 生效；超过该值的构象视为丢失模板结合模式而被过滤。
+    template_mode:
+      type: string
+      enum:
+        - mcs
+        - shape
+      default: mcs
+      title: 模板约束方式
+      description: mcs：按模板与配体的最大公共子结构约束；shape：按模板形状对齐，不做母核 RMSD 过滤。
+    core_smarts:
+      type: string
+      default: ""
+      title: 母核 SMARTS
+      description: 留空时由模板与配体自动求 MCS；显式给出可避免大配体上 MCS 计算过慢。
+    template_num_confs:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 10
+      title: 模板构象数
+      description: 仅 template_dock 生效；每个配体生成的受限初始构象数量，最终取母核 RMSD 与打分最优者。
+    seed:
+      type: integer
+      minimum: 0
+      default: 42
+      title: 随机种子
+    device:
+      type: string
+      enum:
+        - auto
+        - gpu
+        - cpu
+      default: auto
+      title: 计算设备
+      description: 默认 auto：检测到 NVIDIA GPU 时用 GPU，否则自动加 --no_gpu 走 CPU（海光 K100 DCU 无 CUDA 后端，按 CPU 运行）。
+    center_x:
+      type: number
+      title: 盒子中心 X
+      description: 与 center_y / center_z 同时给出时优先于模板配体与口袋中心。
+    center_y:
+      type: number
+      title: 盒子中心 Y
+    center_z:
+      type: number
+      title: 盒子中心 Z
+  required: [mode]
+  additionalProperties: false
+adapter:
+  input:
+    - input: protein_pdb
+      method: mount_protein_structure_pdb
+    - input: binding_pocket
+      method: mount_binding_pocket_primary_pdb_and_metadata
+    - input: ligand_sdf
+      method: mount_ligand_structure_sdf
+    - input: ligand_smiles
+      method: mount_molecule_table_csv
+    - input: template_ligand
+      method: mount_reference_ligand_sdf
+  output:
+    - output: docking_results
+      method: collect_generated_molecule_table
+      validator_profile: molecule_table_v1_core
+    - output: docked_poses
+      method: collect_combined_ligand_sdf
+      validator_profile: ligand_structure_v1_core
+    - output: report
+      method: collect_adapter_report_json
+      validator_profile: run_report_v1_core
+exposure:
+  agent: true
+  workflow: true
+  direct_run: true
+runtime:
+  python: "3.11"
+  cuda: "12.4"
+  executor_support:
+    - k8s_job
+  selection_policy: "prefer container image by immutable digest; gnina binary and dependencies bundled in image, no runtime download"
+  artifacts:
+    primary:
+      kind: container
+      image: registry.example/aidd/compute-gnina:1.0.0
+      image_digest: "sha256:3b1c0d9e7a54f2680c9d1b4e6a8f2d5c7e9b1a3d5f708192a4c6e8b0d2f4a6c8"
+      includes:
+        - python
+        - gnina_binary
+        - dependencies
+        - runtime_wrapper
+    fallback:
+      kind: conda_pack
+      uri: artifacts://model-envs/gnina-docking/1.0.0/conda-env.tar.gz
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      includes:
+        - python
+        - dependencies
+  cache_policy:
+    key_fields:
+      - metadata.slug
+      - metadata.version
+      - runtime.artifacts.selected.digest_or_sha256
+    mutable_host_paths_forbidden: true
+variants:
+  - name: nvidia-cuda
+    accelerator: nvidia_cuda
+    executor_types:
+      - container
+    image: registry.example/aidd/compute-gnina@sha256:3b1c0d9e7a54f2680c9d1b4e6a8f2d5c7e9b1a3d5f708192a4c6e8b0d2f4a6c8
+    entrypoint:
+      - /usr/bin/tini
+      - --
+      - /opt/aidd/platform_adaptor/entrypoint.sh
+    resources:
+      cpu: 4
+      memory_mb: 8192
+      gpu_memory_mb: 4096
+      devices:
+        - nvidia.com/gpu
+      driver: ">=535"
+    validation_status: unvalidated
+    hardware_validated: false
+  - name: haiguang-dcu
+    accelerator: haiguang_dcu
+    executor_types:
+      - container
+    image: registry.example/aidd/compute-gnina@sha256:3b1c0d9e7a54f2680c9d1b4e6a8f2d5c7e9b1a3d5f708192a4c6e8b0d2f4a6c8
+    entrypoint:
+      - /usr/bin/tini
+      - --
+      - /opt/aidd/platform_adaptor/entrypoint.sh
+    resources:
+      cpu: 8
+      memory_mb: 16384
+    validation_status: adapted_pending_hardware_validation
+    hardware_validated: false

@@ -74,7 +74,11 @@ test('筛选参数契约：Vina 1.1.0 七个真实参数与默认值', () => {
   ]) {
     assert.ok(screeningTypes.includes(`${key}:`), `ScreeningParams 缺少 ${key}`)
   }
-  assert.ok(!screeningTypes.includes('device:'), 'Vina 1.1.0 不应暴露 device 参数')
+  // GNINA 专属参数（cnn_scoring / device / autobox_add）不属于 Vina 1.1.0 的 ScreeningParams，
+  // 因此只对 ScreeningParams 接口体做断言，而不是整个 screening.ts。
+  const screeningParamsBody = /export interface ScreeningParams \{([\s\S]*?)\n\}/.exec(screeningTypes)?.[1] ?? ''
+  assert.ok(screeningParamsBody.length > 0, '未找到 ScreeningParams 接口')
+  assert.ok(!screeningParamsBody.includes('device:'), 'Vina 1.1.0 不应暴露 device 参数')
 })
 
 test('漏斗真实统计：五层按 stage_pharmacophore/stage_docking/stage_cutoff/passes 计数', () => {

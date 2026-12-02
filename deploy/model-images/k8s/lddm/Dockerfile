@@ -36,10 +36,11 @@ RUN pip install --no-cache-dir --no-deps \
 # 构建上下文中需包含：
 #   - repo/（LPDI-EPFL/lddm 源码，含 checkpoints/lddm.ckpt）
 #   - platform_adaptor/（来自 deploy/kubernetes/model-image-template/platform_adaptor）
-#   - lddm_platform.py 与 platform_run.sh
+#   - lddm_platform.py、lddm_dock_scoring.py 与 platform_run.sh
 COPY repo /opt/aidd/lddm
 COPY platform_adaptor /opt/aidd/platform_adaptor
 COPY lddm_platform.py /opt/aidd/lddm/lddm_platform.py
+COPY lddm_dock_scoring.py /opt/aidd/lddm/lddm_dock_scoring.py
 COPY platform_run.sh /opt/aidd/lddm/platform_run.sh
 
 RUN chmod +x /opt/aidd/platform_adaptor/*.sh /opt/aidd/lddm/platform_run.sh /opt/aidd/lddm/lddm_platform.py \

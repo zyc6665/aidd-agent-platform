@@ -504,6 +504,40 @@ AIDD_TOOL_CAPABILITIES: dict[str, ToolCapability] = {
         ),
         virtual=False,
     ),
+    "gnina-docking": ToolCapability(
+        tool_slug="gnina-docking",
+        capability="gnina-docking",
+        stage="gnina-docking",
+        inputs=(
+            CapabilityInput("protein_structure@1", "protein_pdb"),
+            CapabilityInput("ligand_structure@1", "ligand_sdf", required=False),
+            CapabilityInput("molecule_table@1", "ligand_smiles", required=False),
+            CapabilityInput("binding_pocket@1", "binding_pocket", required=False),
+            CapabilityInput("ligand_structure@1", "template_ligand", required=False),
+        ),
+        outputs=(
+            CapabilityOutput(
+                "molecule_table@1",
+                "artifact",
+                OutputMatch(content_type="molecule_table@1"),
+                path="docking_results",
+            ),
+            CapabilityOutput(
+                "ligand_structure@1",
+                "artifact",
+                OutputMatch(content_type="ligand_structure@1"),
+                path="docked_poses",
+            ),
+            CapabilityOutput(
+                "run_report@1",
+                "artifact",
+                OutputMatch(content_type="run_report@1"),
+                path="report",
+                required=False,
+            ),
+        ),
+        virtual=False,
+    ),
     "boltz2-affinity-prediction": ToolCapability(
         tool_slug="boltz2-affinity-prediction",
         capability="boltz2-affinity-prediction",
@@ -741,6 +775,7 @@ MODEL_FAMILY_BY_SLUG: dict[str, str] = {
     "builtin-toxicity-prediction": "toxicity_prediction",
     "builtin-vina-docking": "docking",
     "autodock-vina-docking": "docking",
+    "gnina-docking": "docking",
     "builtin-molecular-dynamics": "molecular_dynamics",
     "gromacs-md": "molecular_dynamics",
     "msign-affinity-prediction": "affinity",

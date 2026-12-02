@@ -1,0 +1,220 @@
+api_version: aidd.platform/tool-template
+kind: ToolTemplate
+metadata:
+  template_key: gnina-docking
+  slug: gnina-docking
+  name: GNINA CNN Docking & Template Docking
+  version: 1.0.0
+  description: Dock prepared ligands with GNINA CNN scoring, template docking, minimization, or score-only modes.
+  family: drug_discovery
+executor_types: [docker_image, k8s_job]
+input_schema:
+  type: object
+  properties:
+    mode:
+      type: string
+      enum:
+        - dock
+        - template_dock
+        - minimize
+        - score_only
+      default: dock
+      title: 运行模式
+      description: dock：常规全局对接/筛选；template_dock：按模板母核生成受限初始构象后 --minimize 并按母核 RMSD 过滤；minimize：对输入构象做局部优化；score_only：原位重打分（不移动配体）。
+    cnn_scoring:
+      type: string
+      enum:
+        - rescore
+        - refinement
+        - all
+        - none
+      default: rescore
+      title: CNN 打分方式
+      description: rescore 仅对最终构象重打分（最快）；refinement 在优化过程中使用 CNN；all 全程使用；none 关闭 CNN 只用经验打分函数。
+    exhaustiveness:
+      type: integer
+      minimum: 1
+      maximum: 128
+      default: 8
+      title: 搜索彻底程度
+      description: 越大采样越充分、耗时线性增长；大规模筛选建议 4~8。
+    n_poses:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 9
+      title: 输出构象数
+      description: 每个配体保留的构象数（GNINA --num_modes）。
+    box_size:
+      type: number
+      minimum: 10.0
+      maximum: 40.0
+      default: 22.0
+      title: 盒子边长（Å）
+      description: 显式中心与口袋中心开盒时三轴使用同一边长；模板配体自动开盒时由 --autobox_add 决定外扩量。
+    autobox_add:
+      type: number
+      minimum: 0.0
+      maximum: 20.0
+      default: 4.0
+      title: 自动开盒外扩（Å）
+      description: 以模板配体为参照时，盒子在配体外接盒基础上向各方向外扩的距离。
+    max_core_rmsd:
+      type: number
+      minimum: 0.1
+      maximum: 10.0
+      default: 2.0
+      title: 母核 RMSD 上限（Å）
+      description: 仅 template_dock 生效；超过该值的构象视为丢失模板结合模式而被过滤。
+    template_mode:
+      type: string
+      enum:
+        - mcs
+        - shape
+      default: mcs
+      title: 模板约束方式
+      description: mcs：按模板与配体的最大公共子结构约束；shape：按模板形状对齐，不做母核 RMSD 过滤。
+    core_smarts:
+      type: string
+      default: ""
+      title: 母核 SMARTS
+      description: 留空时由模板与配体自动求 MCS；显式给出可避免大配体上 MCS 计算过慢。
+    template_num_confs:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 10
+      title: 模板构象数
+      description: 仅 template_dock 生效；每个配体生成的受限初始构象数量，最终取母核 RMSD 与打分最优者。
+    seed:
+      type: integer
+      minimum: 0
+      default: 42
+      title: 随机种子
+    device:
+      type: string
+      enum:
+        - auto
+        - gpu
+        - cpu
+      default: auto
+      title: 计算设备
+      description: 默认 auto：检测到 NVIDIA GPU 时用 GPU，否则自动加 --no_gpu 走 CPU（海光 K100 DCU 无 CUDA 后端，按 CPU 运行）。
+    center_x:
+      type: number
+      title: 盒子中心 X
+      description: 与 center_y / center_z 同时给出时优先于模板配体与口袋中心。
+    center_y:
+      type: number
+      title: 盒子中心 Y
+    center_z:
+      type: number
+      title: 盒子中心 Z
+  required: [mode]
+  additionalProperties: false
+output_schema:
+  type: object
+  properties:
+    result_version: { const: aidd.platform/result }
+    artifacts: { type: array }
+    summary: { type: object }
+agent_capability:
+  enabled: true
+  capability: molecular_docking
+  stage: docking_scoring
+  inputs:
+    - semantic_type: protein_structure@1
+      field: protein_pdb
+      accepted_extensions: [.pdb, .pdbqt]
+    - semantic_type: ligand_structure@1
+      field: ligand_sdf
+      required: false
+      accepted_extensions: [.sdf, .mol2, .pdbqt]
+    - semantic_type: molecule_table@1
+      field: ligand_smiles
+      required: false
+      accepted_extensions: [.csv]
+    - semantic_type: binding_pocket@1
+      field: binding_pocket
+      required: false
+      accepted_extensions: [.pdb]
+    - semantic_type: ligand_structure@1
+      field: template_ligand
+      required: false
+      accepted_extensions: [.sdf, .mol, .mol2, .pdb]
+  outputs:
+    - semantic_type: ligand_structure@1
+      source: output_files
+      match: { filename_contains_any: [pose, docking, gnina] }
+    - semantic_type: run_report@1
+      source: output_files
+      match: { extension: .json, filename_contains_any: [docking, report] }
+    - semantic_type: molecule_table@1
+      source: output_files
+      match: { extension: .csv, filename_contains_any: [ranking, scores] }
+      required: false
+  defaults:
+    mode: dock
+    exhaustiveness: 8
+artifacts:
+  inputs:
+    - name: protein_pdb
+      type: protein_structure@1
+      required: true
+      role_preferences: [prepared_pdb, structure_file]
+    - name: ligand_sdf
+      type: ligand_structure@1
+      required: false
+      role_preferences: [structure_file, structure_3d_sdf]
+    - name: ligand_smiles
+      type: molecule_table@1
+      required: false
+      role_preferences: [table_file]
+    - name: binding_pocket
+      type: binding_pocket@1
+      required: false
+    - name: template_ligand
+      type: ligand_structure@1
+      required: false
+      role_preferences: [structure_file, structure_3d_sdf]
+  outputs:
+    - name: docked_poses
+      type: ligand_structure@1
+      required: true
+    - name: report
+      type: run_report@1
+      required: true
+    - name: docking_results
+      type: molecule_table@1
+      required: false
+implementation:
+  source: open_source
+  provider: GNINA
+  runtime: gnina
+  project_url: https://github.com/gnina/gnina
+  recommended_executor: docker_image
+  notes: Run gnina with CNN rescoring for docking, template docking, minimization, or score-only evaluation.
+resource_profile:
+  tier: medium
+  cpu: 8
+  memory_gb: 16
+  gpu_required: false
+  gpu_memory_gb: 0
+  expected_minutes: 30
+  timeout_minutes: 240
+  scheduler_hint: future_cluster
+sample_inputs:
+  - name: smoke
+    params: { mode: dock, cnn_scoring: rescore, exhaustiveness: 1, n_poses: 1, box_size: 16.0, seed: 0 }
+smoke_test:
+  name: gnina-docking-smoke
+  params: { mode: dock, cnn_scoring: rescore, exhaustiveness: 1, n_poses: 1, box_size: 16.0, seed: 0 }
+  expected_result_version: aidd.platform/result
+  expected_outputs:
+    - semantic_type: ligand_structure@1
+      role: structure_file
+    - semantic_type: run_report@1
+      role: report_json
+    - semantic_type: molecule_table@1
+      role: table_file
+      required: false

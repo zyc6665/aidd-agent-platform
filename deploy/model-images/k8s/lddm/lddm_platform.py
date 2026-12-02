@@ -12,10 +12,13 @@ LDDM plugs seamlessly into the platform pocket-to-molecule pipeline.
 from __future__ import annotations
 
 import argparse
+import csv
+import importlib.util
 import json
 import os
 import re
 import shlex
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -582,6 +585,17 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_dock_scoring_module():
+    """Load the adjacent module by path (also works with spec-based imports)."""
+    module_path = MODEL_ROOT / "lddm_dock_scoring.py"
+    spec = importlib.util.spec_from_file_location("lddm_dock_scoring", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load dock scoring module: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def cmd_finalize(args: argparse.Namespace) -> int:
     from rdkit import Chem
 
@@ -625,6 +639,36 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             start_ts=args.start_ts,
         )
 
+    dock_summary = None
+    dock_scores_path = None
+    if metadata.get("execution_mode") == "dock":
+        protein = Path(str(metadata.get("protein_pdb") or ""))
+        input_ligand = Path(str(metadata.get("fragment_ligand") or ""))
+        if protein.is_file() and input_ligand.is_file():
+            try:
+                scoring = _load_dock_scoring_module()
+                dock_summary = scoring.score_docked_poses(
+                    protein,
+                    input_ligand,
+                    valid_mols,
+                    atoms_to_dock=metadata.get("atoms_to_dock") or (),
+                )
+            except (ImportError, OSError, ValueError) as exc:
+                # Retain legacy output if the image or inputs cannot support QC.
+                print(f"LDDM dock scoring skipped: {exc}", file=sys.stderr)
+    if dock_summary is not None:
+        rows = [
+            score._replace(mol_index=valid_smiles[score.mol_index - 1][1])
+            for score in dock_summary.scores
+        ]
+        valid_mols = [valid_mols[score.mol_index - 1] for score in dock_summary.scores]
+        valid_smiles = [(row.smiles, row.mol_index) for row in rows]
+        dock_scores_path = artifact_dir / "dock_scores.csv"
+        with dock_scores_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(scoring.DockScore._fields)
+            writer.writerows(rows)
+
     clean_sdf = artifact_dir / "generated_molecules.sdf"
     writer = Chem.SDWriter(str(clean_sdf))
     for mol in valid_mols:
@@ -637,25 +681,36 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     smiles_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     elapsed = round(max(0.0, time.time() - float(args.start_ts)), 3) if args.start_ts else 0.0
+    outputs = {
+        "smiles_file": "artifacts/SMILES.txt",
+        "combined_sdf": "artifacts/generated_molecules.sdf",
+        "molecule_count": len(valid_smiles),
+        "generation_mode": metadata.get("generation_mode"),
+        "execution_mode": metadata.get("execution_mode"),
+        "ref_ligand_source": metadata.get("ref_ligand_source"),
+        "n_steps": metadata.get("n_steps"),
+        "sampler": metadata.get("sampler"),
+        "molecule_size": metadata.get("molecule_size"),
+    }
+    metrics = {
+        "generated_count": len(valid_smiles),
+        "batch_size": metadata.get("batch_size"),
+        "n_steps": metadata.get("n_steps"),
+        "elapsed_seconds": elapsed,
+    }
+    if dock_summary is not None and dock_scores_path is not None:
+        outputs["dock_scores_file"] = "artifacts/dock_scores.csv"
+        metrics.update({
+            "dock_scores_file": "artifacts/dock_scores.csv",
+            "scoring_backend": dock_summary.scoring_backend,
+            "stereo_preserved_count": dock_summary.stereo_preserved_count,
+            "clash_free_count": dock_summary.clash_free_count,
+            "scored_pose_count": dock_summary.scored_pose_count,
+        })
     result_payload = {
         "success": True,
-        "outputs": {
-            "smiles_file": "artifacts/SMILES.txt",
-            "combined_sdf": "artifacts/generated_molecules.sdf",
-            "molecule_count": len(valid_smiles),
-            "generation_mode": metadata.get("generation_mode"),
-            "execution_mode": metadata.get("execution_mode"),
-            "ref_ligand_source": metadata.get("ref_ligand_source"),
-            "n_steps": metadata.get("n_steps"),
-            "sampler": metadata.get("sampler"),
-            "molecule_size": metadata.get("molecule_size"),
-        },
-        "metrics": {
-            "generated_count": len(valid_smiles),
-            "batch_size": metadata.get("batch_size"),
-            "n_steps": metadata.get("n_steps"),
-            "elapsed_seconds": elapsed,
-        },
+        "outputs": outputs,
+        "metrics": metrics,
     }
     write_json(output_dir / "result.json", result_payload)
     return 0

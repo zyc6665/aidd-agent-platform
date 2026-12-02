@@ -17,7 +17,18 @@ import PocketCoordinatePanel, {
 import { useModelOptions } from '@/composables/useModelOptions'
 import { useParameterMemory } from '@/composables/useParameterMemory'
 import type { ToolSchema } from '@/types/models'
-import { SCREENING_PARAM_DEFAULTS, SCREENING_PARAM_RANGES, VINA_TOOL_SLUG } from '@/types/screening'
+import {
+  GNINA_TOOL_SLUG,
+  SCREENING_PARAM_DEFAULTS,
+  SCREENING_PARAM_RANGES,
+  TEMPLATE_DOCK_DEFAULTS,
+  TEMPLATE_DOCK_RANGES,
+  VINA_TOOL_SLUG,
+  type DockingEngine,
+  type GninaCnnScoring,
+  type GninaDevice,
+  type TemplateDockMode
+} from '@/types/screening'
 import { LDDM_GENERATION_TOOL_SLUG } from '@/types/design'
 import type { ScreeningParams } from '@/types/screening'
 import { exportCandidateSet, listCandidateSets } from '@/api/compounds'
@@ -49,16 +60,70 @@ const props = withDefaults(defineProps<{ projectIdOverride?: string }>(), { proj
 const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
-const { selectedSlug, selectedOption, load: loadModels } = useModelOptions('docking', {
+const { options: modelOptions, selectedSlug, selectedOption, load: loadModels } = useModelOptions('docking', {
   defaultSlug: VINA_TOOL_SLUG,
-  includeSlugs: [LDDM_GENERATION_TOOL_SLUG],
+  includeSlugs: [LDDM_GENERATION_TOOL_SLUG, GNINA_TOOL_SLUG],
   initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
 })
 void loadModels()
 
-const workflowMode = ref<'library-vina' | 'single-vina' | 'single-lddm'>('library-vina')
+type WorkflowMode = 'library-vina' | 'single-vina' | 'single-lddm' | 'template-dock'
+
+const workflowMode = ref<WorkflowMode>('library-vina')
 const isLddmDock = computed(() => workflowMode.value === 'single-lddm')
 const isSingleVina = computed(() => workflowMode.value === 'single-vina')
+const isTemplateDock = computed(() => workflowMode.value === 'template-dock')
+
+// 对接引擎：Vina / GNINA。默认沿用 Vina，与既有行为一致。
+const dockingEngine = ref<DockingEngine>(
+  typeof route.query.tool === 'string' && route.query.tool === GNINA_TOOL_SLUG ? 'gnina' : 'vina'
+)
+/** 模板对接固定由 GNINA 执行：进入该工作流后引擎被锁定，不允许切回 Vina。 */
+const dockingEngineLocked = computed(() => isTemplateDock.value)
+const dockingEngineOptions = computed(() => [
+  { label: t('screening.config.engineVina'), value: 'vina', disabled: dockingEngineLocked.value },
+  { label: t('screening.config.engineGnina'), value: 'gnina' }
+])
+/** 后端是否已注册并发布 gnina-docking；未注册时禁止用 GNINA 提交，避免 404。 */
+const gninaRegistered = computed(() => modelOptions.value.some(option => option.slug === GNINA_TOOL_SLUG))
+
+// 模板对接与 GNINA 参数（与后端契约一致）。
+const templateLigandFile = ref<File | null>(null)
+const templateLigandName = ref('')
+const templateMode = ref<TemplateDockMode>(TEMPLATE_DOCK_DEFAULTS.template_mode)
+const coreSmarts = ref(TEMPLATE_DOCK_DEFAULTS.core_smarts)
+const maxCoreRmsd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.max_core_rmsd)
+const templateNumConfs = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.template_num_confs)
+const cnnScoring = ref<GninaCnnScoring>(TEMPLATE_DOCK_DEFAULTS.cnn_scoring)
+const gninaDevice = ref<GninaDevice>(TEMPLATE_DOCK_DEFAULTS.device)
+const autoboxAdd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.autobox_add)
+const templateModeOptions = computed(() => [
+  { label: t('screening.config.templateModeMcs'), value: 'mcs' },
+  { label: t('screening.config.templateModeShape'), value: 'shape' }
+])
+const cnnScoringOptions = computed(() => [
+  { label: t('screening.config.cnnScoringRescore'), value: 'rescore' },
+  { label: t('screening.config.cnnScoringRefinement'), value: 'refinement' },
+  { label: t('screening.config.cnnScoringAll'), value: 'all' },
+  { label: t('screening.config.cnnScoringNone'), value: 'none' }
+])
+const deviceOptions = computed(() => [
+  { label: t('screening.config.deviceAuto'), value: 'auto' },
+  { label: t('screening.config.deviceGpu'), value: 'gpu' },
+  { label: t('screening.config.deviceCpu'), value: 'cpu' }
+])
+const templateParamsValid = computed(() =>
+  typeof maxCoreRmsd.value === 'number' &&
+  Number.isFinite(maxCoreRmsd.value) &&
+  maxCoreRmsd.value >= TEMPLATE_DOCK_RANGES.max_core_rmsd.min &&
+  maxCoreRmsd.value <= TEMPLATE_DOCK_RANGES.max_core_rmsd.max &&
+  typeof templateNumConfs.value === 'number' &&
+  Number.isInteger(templateNumConfs.value) &&
+  templateNumConfs.value >= TEMPLATE_DOCK_RANGES.template_num_confs.min &&
+  templateNumConfs.value <= TEMPLATE_DOCK_RANGES.template_num_confs.max
+)
+const engineToolSlug = computed(() => (dockingEngine.value === 'gnina' ? GNINA_TOOL_SLUG : VINA_TOOL_SLUG))
+const effectiveToolSlug = computed(() => (isLddmDock.value ? selectedSlug.value : engineToolSlug.value))
 
 const projectId = computed(() => {
   if (props.projectIdOverride) return props.projectIdOverride
@@ -589,6 +654,8 @@ const formError = ref('')
 
 const canSubmit = computed(() => {
   if (submitting.value) return false
+  if (!isLddmDock.value && dockingEngine.value === 'gnina' && !gninaRegistered.value) return false
+  if (isTemplateDock.value && (!templateLigandFile.value || !templateParamsValid.value)) return false
   const usesProjectAssets =
     receptorSource.value === 'project' || (!isLddmDock.value && ligandSource.value === 'candidate')
   if (usesProjectAssets && !projectId.value) return false
@@ -752,9 +819,12 @@ function clearLigands(): void {
   preuploadedLigandFilename.value = ''
 }
 
-function setWorkflowMode(mode: 'library-vina' | 'single-vina' | 'single-lddm'): void {
+function setWorkflowMode(mode: WorkflowMode): void {
   workflowMode.value = mode
-  selectedSlug.value = mode === 'single-lddm' ? LDDM_GENERATION_TOOL_SLUG : VINA_TOOL_SLUG
+  // 模板对接由 GNINA（模板约束 + CNN 打分）执行：进入即锁定引擎，
+  // 避免提交 Vina 契约不认识的 template_* / cnn_scoring 等键。
+  if (mode === 'template-dock') dockingEngine.value = 'gnina'
+  selectedSlug.value = mode === 'single-lddm' ? LDDM_GENERATION_TOOL_SLUG : engineToolSlug.value
   if (mode === 'single-vina') {
     if (ligandSource.value !== 'upload') {
       ligandSource.value = 'upload'
@@ -772,7 +842,40 @@ function setWorkflowMode(mode: 'library-vina' | 'single-vina' | 'single-lddm'): 
 function handleWorkflowChange(value: unknown): void {
   // antd RadioGroup: `update:value` 给纯值，`change` 给 RadioChangeEvent（值在 target.value）。
   const next = typeof value === 'string' ? value : (value as { target?: { value?: unknown } } | null)?.target?.value
-  if (next === 'library-vina' || next === 'single-vina' || next === 'single-lddm') setWorkflowMode(next)
+  if (next === 'library-vina' || next === 'single-vina' || next === 'single-lddm' || next === 'template-dock') {
+    setWorkflowMode(next)
+  }
+}
+
+function setDockingEngine(engine: DockingEngine): void {
+  if (dockingEngineLocked.value && engine !== 'gnina') return
+  dockingEngine.value = engine
+  if (!isLddmDock.value) selectedSlug.value = engine === 'gnina' ? GNINA_TOOL_SLUG : VINA_TOOL_SLUG
+}
+
+function handleEngineChange(value: unknown): void {
+  if (value === 'vina' || value === 'gnina') setDockingEngine(value)
+}
+
+// 外部（URL / 记住的上次选择）把 selectedSlug 切到 GNINA 时同步引擎选择。
+watch(
+  selectedSlug,
+  slug => {
+    if (isLddmDock.value || slug === LDDM_GENERATION_TOOL_SLUG) return
+    dockingEngine.value = slug === GNINA_TOOL_SLUG ? 'gnina' : 'vina'
+  },
+  { immediate: true }
+)
+
+function handleTemplateLigandUpload(file: File): boolean {
+  templateLigandFile.value = file
+  templateLigandName.value = file.name
+  return false
+}
+
+function clearTemplateLigand(): void {
+  templateLigandFile.value = null
+  templateLigandName.value = ''
 }
 
 
@@ -826,6 +929,41 @@ async function buildCsvPayload(files: File[]): Promise<File> {
     })
   }
   return new File([output.join('\n')], 'ligands.csv', { type: 'text/csv' })
+}
+
+/** GNINA 契约中与 Vina 表单共用的键（Vina 漏斗参数不在 GNINA schema 里）。 */
+const GNINA_SHARED_PARAM_KEYS = ['box_size', 'exhaustiveness', 'n_poses', 'seed'] as const
+
+/**
+ * 只提交 gnina-docking `parameters_schema` 允许的键（该 schema 为 additionalProperties: false）：
+ * mode / cnn_scoring / box_size / exhaustiveness / n_poses / seed / device，
+ * template_dock 另加 template_mode / core_smarts / max_core_rmsd / template_num_confs / autobox_add，
+ * 填写了口袋中心时再加 center_x / center_y / center_z。
+ */
+function buildGninaParams(): ParameterValues {
+  const submission: ParameterValues = {}
+  for (const key of GNINA_SHARED_PARAM_KEYS) submission[key] = params[key]
+  submission.mode = isTemplateDock.value ? 'template_dock' : 'dock'
+  submission.cnn_scoring = cnnScoring.value
+  submission.device = gninaDevice.value
+  if (isTemplateDock.value) {
+    submission.template_mode = templateMode.value
+    if (coreSmarts.value.trim()) submission.core_smarts = coreSmarts.value.trim()
+    submission.max_core_rmsd = maxCoreRmsd.value
+    submission.template_num_confs = templateNumConfs.value
+    submission.autobox_add = autoboxAdd.value
+  }
+  const [centerX = null, centerY = null, centerZ = null] = vinaPocketValues.value
+  if (
+    canEncodePocketCoordinate(centerX) &&
+    canEncodePocketCoordinate(centerY) &&
+    canEncodePocketCoordinate(centerZ)
+  ) {
+    submission.center_x = centerX
+    submission.center_y = centerY
+    submission.center_z = centerZ
+  }
+  return submission
 }
 
 async function handleSubmit(): Promise<void> {
@@ -910,6 +1048,14 @@ async function handleSubmit(): Promise<void> {
   }
 
   if (vinaPocketInvalid.value) { formError.value = t('screening.config.vinaPocketCenterInvalid'); return }
+  if (dockingEngine.value === 'gnina' && !gninaRegistered.value) {
+    formError.value = t('screening.config.gninaUnavailable')
+    return
+  }
+  if (isTemplateDock.value) {
+    if (!templateLigandFile.value) { formError.value = t('screening.config.needTemplateLigand'); return }
+    if (!templateParamsValid.value) { formError.value = t('screening.config.templateParamsInvalid'); return }
+  }
   // canSubmit 已经拦过一遍；这里再守一次，避免回车/程序化调用绕过按钮禁用。
   if (isSingleVina.value) {
     if (!vinaPocketReady.value) { formError.value = t('screening.config.singleVinaPocketRequired'); return }
@@ -918,6 +1064,10 @@ async function handleSubmit(): Promise<void> {
       return
     }
   }
+  // GNINA 的 parameters_schema 声明了 additionalProperties: false，只能提交它认识的键；
+  // Vina 契约同样没有 mode / template_* / cnn_scoring / device / autobox_add。
+  const submissionParams: ParameterValues =
+    dockingEngine.value === 'gnina' ? buildGninaParams() : { ...params }
   const snapshot = {
     receptorSource: receptorSource.value,
     receptorFile: receptorFile.value,
@@ -930,8 +1080,9 @@ async function handleSubmit(): Promise<void> {
     format: ligandFormat.value,
     inlineRows: [...inlineParsed.value.validRows],
     pocketFile: vinaPocketInput(),
-    slug: selectedSlug.value,
-    params: { ...params }
+    templateFile: templateLigandFile.value,
+    slug: effectiveToolSlug.value,
+    params: submissionParams
   }
   if (snapshot.receptorSource === 'project') {
     if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
@@ -960,6 +1111,7 @@ async function handleSubmit(): Promise<void> {
     else if (snapshot.format === 'csv') uploads.ligand_smiles = (await uploadFile(await buildCsvPayload(snapshot.files))).data.id
     else uploads.ligand_sdf = (await uploadFile(await buildSdfPayload(snapshot.files))).data.id
     if (snapshot.pocketFile) uploads.binding_pocket = (await uploadFile(snapshot.pocketFile)).data.id
+    if (snapshot.templateFile) uploads.template_ligand = (await uploadFile(snapshot.templateFile)).data.id
     const task = await submitToolTask({ toolSlug: snapshot.slug, projectId: snapshot.projectId || undefined, name: `${t('screening.config.screeningTaskName')} ${new Date().toISOString().slice(0, 10)}`, params: snapshot.params, standardInputUploads: uploads })
     vinaMemory.persist({ ...snapshot.params })
     message.success(t('screening.config.success'))
@@ -1026,10 +1178,42 @@ const paramFields = computed(() => [
         <a-radio-button value="single-lddm" data-testid="workflow-single-lddm">
           {{ t('screening.config.workflowSingleLddm') }}
         </a-radio-button>
+        <a-radio-button value="template-dock" data-testid="workflow-template-dock">
+          {{ t('screening.config.workflowTemplateDock') }}
+        </a-radio-button>
       </a-radio-group>
       <p class="screen-config__hint" data-testid="screening-workflow-hint">
         {{ t(`screening.config.workflowHint.${workflowMode}`) }}
       </p>
+
+      <div v-if="!isLddmDock" class="screen-config__engine" data-testid="screening-engine-section">
+        <label class="screen-config__atoms-label" for="screening-engine-select">
+          {{ t('screening.config.dockingEngine') }}
+        </label>
+        <a-select
+          id="screening-engine-select"
+          :value="dockingEngine"
+          :options="dockingEngineOptions"
+          style="width: 260px"
+          data-testid="screening-engine-select"
+          @update:value="handleEngineChange"
+        />
+        <p class="screen-config__hint">{{ t('screening.config.dockingEngineHint') }}</p>
+        <p
+          v-if="dockingEngineLocked"
+          class="screen-config__hint"
+          data-testid="screening-engine-locked-hint"
+        >
+          {{ t('screening.config.templateDockEngineLocked') }}
+        </p>
+        <a-alert
+          v-if="dockingEngine === 'gnina' && !gninaRegistered"
+          type="warning"
+          show-icon
+          :message="t('screening.config.gninaUnavailable')"
+          data-testid="screening-gnina-unavailable"
+        />
+      </div>
     </a-card>
 
     <a-card :title="t('screening.config.inputs')">
@@ -1197,7 +1381,82 @@ const paramFields = computed(() => [
           </template>
         </a-form-item>
 
-        <template v-else>
+        <a-form-item
+          v-if="isTemplateDock"
+          :label="t('screening.config.templateLigand')"
+          required
+          data-testid="screen-template-ligand-section"
+        >
+          <a-upload
+            :before-upload="handleTemplateLigandUpload"
+            :max-count="1"
+            accept=".sdf,.mol"
+            :file-list="[]"
+            :disabled="submitting"
+            data-testid="screen-template-ligand-upload"
+          >
+            <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
+          </a-upload>
+          <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-template-ligand-name">
+            {{ templateLigandName }}
+          </span>
+          <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
+            {{ t('common.clear') }}
+          </a-button>
+          <p class="screen-config__hint">{{ t('screening.config.templateLigandHint') }}</p>
+        </a-form-item>
+
+        <template v-if="isTemplateDock">
+          <a-form-item :label="t('screening.config.templateMode')" data-testid="screen-template-mode">
+            <a-select
+              v-model:value="templateMode"
+              :options="templateModeOptions"
+              :disabled="submitting"
+              style="width: 260px"
+              data-testid="screen-template-mode-select"
+            />
+          </a-form-item>
+
+          <a-form-item v-if="templateMode === 'mcs'" :label="t('screening.config.coreSmarts')" data-testid="screen-template-core-smarts">
+            <a-input
+              v-model:value="coreSmarts"
+              :disabled="submitting"
+              :placeholder="t('screening.config.coreSmartsPlaceholder')"
+              data-testid="screen-template-core-smarts-input"
+            />
+            <p class="screen-config__hint">{{ t('screening.config.coreSmartsHint') }}</p>
+          </a-form-item>
+
+          <a-form-item :label="t('screening.config.maxCoreRmsd')">
+            <a-input-number
+              v-model:value="maxCoreRmsd"
+              :min="TEMPLATE_DOCK_RANGES.max_core_rmsd.min"
+              :max="TEMPLATE_DOCK_RANGES.max_core_rmsd.max"
+              :step="0.1"
+              :disabled="submitting"
+              style="width: 200px"
+              data-testid="screen-template-max-core-rmsd"
+            />
+          </a-form-item>
+
+          <a-form-item :label="t('screening.config.templateNumConfs')">
+            <a-input-number
+              v-model:value="templateNumConfs"
+              :min="TEMPLATE_DOCK_RANGES.template_num_confs.min"
+              :max="TEMPLATE_DOCK_RANGES.template_num_confs.max"
+              :step="1"
+              :disabled="submitting"
+              style="width: 200px"
+              data-testid="screen-template-num-confs"
+            />
+          </a-form-item>
+
+          <p class="screen-config__hint" data-testid="screen-template-pocket-hint">
+            {{ t('screening.config.templatePocketHint') }}
+          </p>
+        </template>
+
+        <template v-if="isLddmDock">
           <a-form-item :label="t('screening.config.dockLigandTitle')" required data-testid="screen-dock-ligand-section">
             <div class="screen-config__files">
               <a-upload
@@ -1321,6 +1580,46 @@ const paramFields = computed(() => [
                 </a-form-item>
               </a-col>
             </a-row>
+
+            <template v-if="dockingEngine === 'gnina'">
+              <a-divider style="margin: 8px 0 16px">{{ t('screening.config.gninaParams') }}</a-divider>
+              <a-row :gutter="12">
+                <a-col :xs="24" :sm="12">
+                  <a-form-item :label="t('screening.config.cnnScoring')">
+                    <a-select
+                      v-model:value="cnnScoring"
+                      :options="cnnScoringOptions"
+                      :disabled="submitting"
+                      data-testid="screening-gnina-cnn-scoring"
+                    />
+                  </a-form-item>
+                </a-col>
+                <a-col :xs="24" :sm="12">
+                  <a-form-item :label="t('screening.config.device')">
+                    <a-select
+                      v-model:value="gninaDevice"
+                      :options="deviceOptions"
+                      :disabled="submitting"
+                      data-testid="screening-gnina-device"
+                    />
+                    <p class="screen-config__hint">{{ t('screening.config.deviceHint') }}</p>
+                  </a-form-item>
+                </a-col>
+                <a-col v-if="isTemplateDock" :xs="24" :sm="12">
+                  <a-form-item :label="t('screening.config.autoboxAdd')">
+                    <a-input-number
+                      v-model:value="autoboxAdd"
+                      :min="TEMPLATE_DOCK_RANGES.autobox_add.min"
+                      :max="TEMPLATE_DOCK_RANGES.autobox_add.max"
+                      :step="0.5"
+                      :disabled="submitting"
+                      style="width: 100%"
+                      data-testid="screening-gnina-autobox-add"
+                    />
+                  </a-form-item>
+                </a-col>
+              </a-row>
+            </template>
           </a-form>
         </a-card>
       </a-col>

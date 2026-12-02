@@ -35,6 +35,7 @@ EXPECTED_TEMPLATE_KEYS = {
     "ligand-preparation",
     "vina-docking",
     "smina-docking",
+    "gnina-docking",
     "docking-rescore",
     "interaction-summary",
     "admet-api",
