@@ -3,48 +3,12 @@ import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
 
 function splitMolstarChunk(id: string): string | undefined {
-  if (!id.includes('/node_modules/molstar/')) return undefined
-
-  if (
-    id.includes('/lib/apps/viewer/') ||
-    id.includes('/lib/mol-plugin-ui/') ||
-    id.includes('/lib/mol-plugin/') ||
-    id.includes('/lib/mol-plugin-state/')
-  ) {
-    return 'molstar-viewer'
-  }
-
-  if (
-    id.includes('/lib/mol-gl/') ||
-    id.includes('/lib/mol-canvas3d/') ||
-    id.includes('/lib/mol-geo/') ||
-    id.includes('/lib/mol-repr/') ||
-    id.includes('/lib/mol-theme/')
-  ) {
-    return 'molstar-rendering'
-  }
-
-  if (
-    id.includes('/lib/mol-model/') ||
-    id.includes('/lib/mol-model-formats/') ||
-    id.includes('/lib/mol-model-props/') ||
-    id.includes('/lib/mol-io/') ||
-    id.includes('/lib/mol-script/')
-  ) {
-    return 'molstar-model'
-  }
-
-  if (
-    id.includes('/lib/mol-data/') ||
-    id.includes('/lib/mol-math/') ||
-    id.includes('/lib/mol-state/') ||
-    id.includes('/lib/mol-task/') ||
-    id.includes('/lib/mol-util/')
-  ) {
-    return 'molstar-core'
-  }
-
-  return 'molstar-extensions'
+  // 注意：不要把 molstar 内部子包拆成多个 chunk。它们之间互相 import，拆开后
+  // 会出现「chunk 循环依赖 + 求值顺序错乱」——实测在 node22/vite7 的生产构建里
+  // 启动即抛 `TypeError: Cannot read properties of undefined (reading 'Select')`，
+  // 整个路由 chunk 加载失败（页面白屏）。统一打成一个 molstar chunk。
+  if (id.includes('/node_modules/molstar/')) return 'molstar'
+  return undefined
 }
 
 // https://vite.dev/config/
