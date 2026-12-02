@@ -968,6 +968,8 @@ async function handleProjectChange(value: unknown) {
 
 /* ── 发送 / 停止 ── */
 let loadToken = 0
+/** 发送代次：只有最近一次发送失败才有资格把草稿塞回输入框。 */
+let sendEpoch = 0
 
 async function handleSend(payload: AgentSendMessagePayload) {
   if (sending.value) {
@@ -979,6 +981,7 @@ async function handleSend(payload: AgentSendMessagePayload) {
   }
 
   const action = ++actionToken
+  const epoch = ++sendEpoch
   const projectId = activeProjectId.value
   sending.value = true
   sendingHint.value = '正在思考…'
@@ -990,7 +993,9 @@ async function handleSend(payload: AgentSendMessagePayload) {
     if (!session) {
       session = await createSession({ announce: false })
       if (!session) {
-        composerBarRef.value?.setContent(content)
+        if (epoch === sendEpoch && (currentSession.value?.id ?? '') === sessionId) {
+          composerBarRef.value?.setContent(content)
+        }
         return
       }
     }
@@ -1034,7 +1039,11 @@ async function handleSend(payload: AgentSendMessagePayload) {
         messages: currentSession.value.messages.filter((item) => item.id !== optimisticId)
       }
     }
-    composerBarRef.value?.setContent(content)
+    // 仅当仍是同一次发送、同一会话时才恢复草稿；否则会把用户已经切走/重新
+    // 编辑过的输入框覆盖成旧内容。
+    if (epoch === sendEpoch && (currentSession.value?.id ?? '') === sessionId) {
+      composerBarRef.value?.setContent(content)
+    }
     // 发送失败但会话仍在运行：本轮没有成功开启，若 done 兜底已停掉 SSE 且当前没有轮询，
     // 必须立刻恢复订阅，否则界面会永远停在 running 且再也收不到更新。
     if (
@@ -1370,9 +1379,12 @@ function handleDiagnoseStep(payload: {
   taskId?: string
   error?: string
 }) {
+  const plan = currentPlans.value.find((item) => item.id === payload.planId)
+  const planHint = `plan_id=${payload.planId}${plan?.version ? ` v${plan.version}` : ''}`
   const taskHint = payload.taskId ? `，任务 #${payload.taskId.slice(0, 8)}，task_id=${payload.taskId}` : ''
-  const prompt = `请诊断失败步骤「${payload.stepTitle}」（step_key=${payload.stepKey}${taskHint}）：请先调用工具读取任务日志并核查上游产物，说明具体失败根因，并视情况给出改参重跑方案草稿。`
-  if (isGenerating.value) {
+  const prompt = `请诊断失败步骤「${payload.stepTitle}」（step_key=${payload.stepKey}，${planHint}${taskHint}）：请先调用工具读取任务日志并核查上游产物，说明具体失败根因，并视情况给出改参重跑方案草稿。`
+  if (isGenerating.value || currentSession.value?.status === 'running') {
+    // 会话正在生成：直接发送会被后端 409 拒绝并丢失这段上下文，先填入输入框。
     composerBarRef.value?.setContent(prompt)
     composerBarRef.value?.focus()
     return
@@ -1380,66 +1392,154 @@ function handleDiagnoseStep(payload: {
   void handleSend({ content: prompt, model: selectedModel.value || undefined })
 }
 
+function normalizeTraceId(value?: string | null): string {
+  return String(value ?? '')
+    .trim()
+    .replace(/^#+/, '')
+}
+
+/** 产物类型 → 工作区页签；仅在没有步骤级输出可匹配时作为兜底。 */
+function artifactTypeTab(artifactType?: string): 'structure' | 'molecules' | 'admet' | null {
+  const text = String(artifactType ?? '').toLowerCase()
+  if (!text) return null
+  if (text.includes('admet') || text.includes('propert')) return 'admet'
+  if (text.includes('pocket') || text.includes('structure') || text.includes('protein')) return 'structure'
+  if (text.includes('molecule') || text.includes('ligand') || text.includes('smiles')) return 'molecules'
+  return null
+}
+
+function findStepByTaskId(
+  plans: AgentPlan[],
+  rawId: string
+): { plan: AgentPlan; step: AgentStep } | null {
+  for (const plan of plans) {
+    const matched = plan.steps.find((step) => normalizeTraceId(step.task_id) === rawId)
+    if (matched) {
+      return { plan, step: matched }
+    }
+  }
+  // 允许用至少 6 位的前缀定位（模型/参数里可能只带短 id），但只做单向
+  // step.task_id.startsWith(rawId)，反向拼接会把两个无关任务误判成同一个。
+  if (rawId.length < 6) {
+    return null
+  }
+  for (const plan of plans) {
+    const matched = plan.steps.find((step) => {
+      const stepTaskId = normalizeTraceId(step.task_id)
+      return Boolean(stepTaskId) && stepTaskId.startsWith(rawId)
+    })
+    if (matched) {
+      return { plan, step: matched }
+    }
+  }
+  return null
+}
+
+function findStepByArtifact(
+  plans: AgentPlan[],
+  target: ToolTraceInspectTarget
+): { plan: AgentPlan; step: AgentStep } | null {
+  const artifactId = normalizeTraceId(target.artifact_id)
+  const versionId = normalizeTraceId(target.version_id)
+  const artifactType = String(target.artifact_type ?? '').toLowerCase()
+  for (const plan of plans) {
+    for (const step of plan.steps) {
+      const refs = step.outputs?.artifacts ?? []
+      const refMatched = refs.some((ref) => {
+        const refArtifactId = normalizeTraceId(ref.artifact_id)
+        const refVersionId = normalizeTraceId(ref.version_id)
+        if (artifactId && refArtifactId === artifactId) return true
+        if (versionId && refVersionId === versionId) return true
+        return false
+      })
+      if (refMatched) {
+        return { plan, step }
+      }
+      const urls = [
+        step.outputs?.download_url,
+        step.outputs?.preview_url,
+        step.outputs?.result_page
+      ].filter((url): url is string => typeof url === 'string')
+      const urlMatched = urls.some((url) => {
+        if (artifactId && url.includes(artifactId)) return true
+        if (versionId && url.includes(versionId)) return true
+        return false
+      })
+      if (urlMatched) {
+        return { plan, step }
+      }
+    }
+  }
+  if (!artifactType) {
+    return null
+  }
+  // 只有类型时按阶段/工具 slug 找最相符的步骤（例如 protein_structure → structure）。
+  const stageTab = artifactTypeTab(artifactType)
+  if (!stageTab) {
+    return null
+  }
+  for (const plan of plans) {
+    const matched = plan.steps.find((step) => {
+      const text = `${step.stage ?? ''} ${step.tool_slug ?? ''} ${step.outputs?.kind ?? ''}`.toLowerCase()
+      if (stageTab === 'structure') return text.includes('structure') || text.includes('pocket') || text.includes('protein')
+      if (stageTab === 'admet') return text.includes('admet') || text.includes('propert')
+      return text.includes('molecule') || text.includes('ligand') || text.includes('generation')
+    })
+    if (matched) {
+      return { plan, step: matched }
+    }
+  }
+  return null
+}
+
 function handleInspectToolTarget(target: ToolTraceInspectTarget) {
   workspaceOpen.value = true
   const plans = currentPlans.value
-  if (target.kind === 'task' && target.taskId) {
-    const rawId = target.taskId.trim()
-    for (const plan of plans) {
-      const matched = plan.steps.find(
-        (step) =>
-          Boolean(step.task_id) &&
-          (step.task_id === rawId || step.task_id!.startsWith(rawId) || rawId.startsWith(step.task_id!))
-      )
-      if (matched) {
-        workspacePlanId.value = plan.id
-        workspaceActiveStepKey.value = matched.key
-        break
-      }
+  if (target.kind === 'task' && target.task_id) {
+    const rawId = normalizeTraceId(target.task_id)
+    const matched = findStepByTaskId(plans, rawId)
+    if (matched) {
+      workspacePlanId.value = matched.plan.id
+      workspaceActiveStepKey.value = matched.step.key
     }
     workspaceFocusTab.value = 'overview'
     workspaceFocusNonce.value += 1
     return
   }
   if (target.kind === 'artifact') {
-    const plan = activePlan.value ?? plans[plans.length - 1]
-    const artId = target.artifactId ?? target.versionId
-    const matchedStep = artId
-      ? plan?.steps.find((step) => {
-          const urls = [
-            step.outputs?.download_url,
-            step.outputs?.preview_url,
-            step.outputs?.result_page
-          ]
-          return urls.some((url) => typeof url === 'string' && url.includes(artId))
-        })
-      : undefined
-    const stageText = `${matchedStep?.stage ?? ''} ${matchedStep?.tool_slug ?? ''}`.toLowerCase()
+    const matched = findStepByArtifact(plans, target)
+    const plan = matched?.plan ?? activePlan.value ?? plans[plans.length - 1]
+    if (matched) {
+      workspacePlanId.value = matched.plan.id
+      workspaceActiveStepKey.value = matched.step.key
+    } else if (plan) {
+      workspacePlanId.value = plan.id
+    }
+    const stageText = `${matched?.step.stage ?? ''} ${matched?.step.tool_slug ?? ''}`.toLowerCase()
     if (
       stageText.includes('admet') ||
       stageText.includes('propert') ||
-      matchedStep?.outputs?.kind === 'properties'
+      matched?.step.outputs?.kind === 'properties'
     ) {
       workspaceFocusTab.value = 'admet'
     } else if (stageText.includes('structure') || stageText.includes('pocket')) {
       workspaceFocusTab.value = 'structure'
-    } else if (matchedStep) {
+    } else if (matched) {
       workspaceFocusTab.value = 'molecules'
     } else {
+      const fallbackTab = artifactTypeTab(target.artifact_type)
       const hasAdmet = plan?.steps.some(
         (step) => step.stage === 'admet' || step.outputs?.kind === 'properties'
       )
       workspaceFocusTab.value =
-        target.toolName === 'query_molecule_table' && hasAdmet ? 'admet' : 'molecules'
-    }
-    if (plan) {
-      workspacePlanId.value = plan.id
+        fallbackTab ??
+        (target.tool_name === 'query_molecule_table' && hasAdmet ? 'admet' : 'molecules')
     }
     workspaceFocusNonce.value += 1
     return
   }
-  if (target.planId) {
-    workspacePlanId.value = target.planId
+  if (target.plan_id) {
+    workspacePlanId.value = normalizeTraceId(target.plan_id)
   }
   workspaceFocusTab.value = 'overview'
   workspaceFocusNonce.value += 1
@@ -2102,6 +2202,17 @@ onBeforeUnmount(() => {
 .composer-dock__inner {
   max-width: 840px;
   margin: 0 auto;
+}
+
+/*
+ * 中等桌面宽度下，AppShell 的下载气泡固定在视口右下角（right: 20px / bottom: 20px），
+ * 工作区关闭时会话区铺满右侧，气泡会压住输入框的发送/停止按钮。这里给输入区
+ * 预留右侧安全区；窄屏（<= @screen-md）气泡本身隐藏，无需留白。
+ */
+@media (min-width: 769px) and (max-width: 1500px) {
+  .composer-dock {
+    padding-right: calc(@spacing-lg + 64px);
+  }
 }
 
 @keyframes thinking-orb {

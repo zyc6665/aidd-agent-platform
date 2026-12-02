@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { nextTick } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -42,6 +42,12 @@ const workbenchApi = vi.hoisted(() => ({
   getAgentTools: vi.fn(),
   sendAgentMessage: vi.fn()
 }))
+
+const taskApi = vi.hoisted(() => ({
+  getTaskLogs: vi.fn()
+}))
+
+vi.mock('@/api/tasks', () => taskApi)
 
 vi.mock('@/api/agent', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/agent')>()
@@ -1804,6 +1810,21 @@ describe('AgentWorkbench 工具目录兜底', () => {
     expect(agentPageRule).toContain('height: 100vh;')
     expect(agentPageRule).not.toContain('calc(100vh - 42px)')
     expect(mobileBlock).toContain('height: calc(100vh - 56px);')
+
+    // 下载气泡与徽标必须走主题变量，不能写死白色 / 阴影色，否则暗色主题下会失效。
+    const downloadBtnRule = appShell.match(/^\.topbar-download-btn\s*\{[^}]*\}/m)?.[0] ?? ''
+    const badgeRule = appShell.match(/^\.topbar-download-badge\s*\{[^}]*\}/m)?.[0] ?? ''
+    expect(downloadBtnRule).toContain('box-shadow: @shadow-md;')
+    expect(downloadBtnRule).not.toMatch(/#fff|rgba\(/)
+    expect(badgeRule).toContain('color: @text-inverse;')
+    expect(badgeRule).not.toMatch(/#fff|rgba\(/)
+    expect(appShell).toContain('box-shadow: @shadow-lg;')
+
+    // 中等桌面宽度下右下角下载气泡会压在发送按钮上，composer 必须有右侧安全区。
+    const dockRule = workbench.match(
+      /@media \(min-width: 769px\) and \(max-width: 1500px\)\s*\{[^}]*\.composer-dock\s*\{[^}]*\}[^}]*\}/
+    )?.[0] ?? ''
+    expect(dockRule).toContain('padding-right: calc(@spacing-lg + 64px);')
   })
 })
 
@@ -2065,17 +2086,631 @@ describe('ToolCallTrace 与工具调用状态合并', () => {
       expect(emitted).toHaveLength(2)
       expect(emitted?.[0]?.[0]).toEqual({
         kind: 'task',
-        taskId: 'd0de3f36',
-        toolName: 'get_task_logs'
+        task_id: 'd0de3f36',
+        tool_name: 'get_task_logs'
       })
       expect(emitted?.[1]?.[0]).toEqual({
         kind: 'artifact',
-        artifactId: 'art-123',
-        versionId: undefined,
-        toolName: 'query_molecule_table'
+        artifact_id: 'art-123',
+        version_id: undefined,
+        artifact_type: undefined,
+        tool_name: 'query_molecule_table'
       })
       // 点击跳转按钮不应意外展开调用参数详情
       expect(wrapper.find('[data-testid="tool-trace-detail"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('只有成功且目标可靠的调用才显示跳转，优先服务端 target 并剥离 # 前缀', async () => {
+    const wrapper = mount(ToolCallTrace, {
+      props: {
+        toolCalls: [
+          {
+            id: 'tc-running-target',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'running',
+            target: { kind: 'task', task_id: 'task-running' }
+          },
+          {
+            id: 'tc-error-target',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'error',
+            target: { kind: 'task', task_id: 'task-error' }
+          },
+          {
+            id: 'tc-server-task',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'done',
+            arguments: { task_id: 'arguments-task' },
+            target: { kind: 'task', task_id: '#server-task' }
+          },
+          {
+            id: 'tc-server-artifact',
+            name: 'query_molecule_table',
+            label: '筛选与统计分子数据表',
+            status: 'done',
+            target: {
+              kind: 'artifact',
+              artifact_id: '#art-9',
+              version_id: '#ver-9',
+              artifact_type: 'molecule_table'
+            }
+          },
+          {
+            id: 'tc-arg-hash',
+            name: 'get_task_detail',
+            label: '读取任务详情',
+            status: 'done',
+            arguments: { task_id: '#task-from-args' }
+          },
+          {
+            id: 'tc-no-target',
+            name: 'inspect_artifact_table',
+            label: '预览产物数据表',
+            status: 'done',
+            arguments: {}
+          }
+        ],
+        streaming: false
+      }
+    })
+    try {
+      // 含运行中的调用时轨迹默认展开，无需手动切换
+      const jumpButtons = wrapper.findAll('[data-testid="tool-trace-jump"]')
+      // 运行中 / 失败 / 拿不到可靠 id 的调用都不渲染跳转，避免跳到错误目标。
+      expect(jumpButtons).toHaveLength(3)
+
+      await jumpButtons[0]!.trigger('click')
+      await jumpButtons[1]!.trigger('click')
+      await jumpButtons[2]!.trigger('click')
+      const emitted = wrapper.emitted('inspectTarget')
+      expect(emitted?.[0]?.[0]).toEqual({
+        kind: 'task',
+        task_id: 'server-task',
+        tool_name: 'get_task_logs'
+      })
+      expect(emitted?.[1]?.[0]).toEqual({
+        kind: 'artifact',
+        artifact_id: 'art-9',
+        version_id: 'ver-9',
+        artifact_type: 'molecule_table',
+        tool_name: 'query_molecule_table'
+      })
+      expect(emitted?.[2]?.[0]).toEqual({
+        kind: 'task',
+        task_id: 'task-from-args',
+        tool_name: 'get_task_detail'
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('工具轨迹具备 aria-controls、逐行 aria-label 与屏幕阅读器状态文本', async () => {
+    const wrapper = mount(ToolCallTrace, {
+      props: {
+        toolCalls: [
+          {
+            id: 'tc-a11y-done',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'done',
+            arguments: { task_id: 'task-a11y' }
+          },
+          {
+            id: 'tc-a11y-running',
+            name: 'get_compute_overview',
+            label: '查看集群算力',
+            status: 'running'
+          }
+        ],
+        streaming: true
+      }
+    })
+    try {
+      const toggle = wrapper.get('[data-testid="tool-trace-toggle"]')
+      const list = wrapper.get('[data-testid="tool-trace-list"]')
+      expect(toggle.attributes('aria-controls')).toBe(list.attributes('id'))
+      expect(list.attributes('id')).toBeTruthy()
+
+      const rows = wrapper.findAll('.tool-trace__row')
+      expect(rows).toHaveLength(2)
+      expect(rows[0]!.attributes('aria-label')).toContain('读取任务执行日志（get_task_logs）')
+      expect(rows[0]!.attributes('aria-label')).toContain('已完成')
+      expect(rows[1]!.attributes('aria-label')).toContain('查看集群算力（get_compute_overview）')
+      expect(rows[1]!.attributes('aria-label')).toContain('执行中')
+      expect(rows[0]!.text()).toContain('已完成')
+      expect(rows[1]!.text()).toContain('执行中')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('WorkspacePanel 导航定位', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    taskApi.getTaskLogs.mockResolvedValue({ data: { items: [] } })
+  })
+
+  it('同 step.key 跨方案按 planId 定位，重复 focusNonce 仍触发日志刷新', async () => {
+    const planA = makePlan({
+      id: 'plan-a',
+      version: 2,
+      intent: '方案甲',
+      status: 'failed',
+      approved: true,
+      steps: [
+        {
+          key: 's1',
+          title: '步骤甲',
+          tool_slug: 'tool-a',
+          tool_name: 'Tool A',
+          stage: 'molecules',
+          status: 'failed',
+          task_id: 'task-plan-a'
+        }
+      ]
+    })
+    const planB = makePlan({
+      id: 'plan-b',
+      version: 3,
+      intent: '方案乙',
+      status: 'success',
+      approved: true,
+      steps: [
+        {
+          key: 's1',
+          title: '步骤乙',
+          tool_slug: 'tool-b',
+          tool_name: 'Tool B',
+          stage: 'molecules',
+          status: 'success',
+          task_id: 'task-plan-b'
+        }
+      ]
+    })
+    const session = makeSession({
+      status: 'failed',
+      plans: [planA, planB],
+      active_plan_id: 'plan-b'
+    })
+    const wrapper = mount(WorkspacePanel, {
+      props: {
+        session,
+        open: true,
+        planId: 'plan-a',
+        activeStepKey: 's1',
+        focusTab: 'overview',
+        focusNonce: 1
+      },
+      global: { stubs: { AdmetChart: admetChartStub, MoleculeViewer: true, Smiles2DCell: true } }
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.get('.overview-summary__intent').text()).toBe('方案甲')
+      expect(taskApi.getTaskLogs).toHaveBeenLastCalledWith(
+        'task-plan-a',
+        expect.anything(),
+        expect.anything()
+      )
+
+      // step.key 相同但换方案：必须切到 plan-b 的步骤乙并读取它自己的任务日志。
+      await wrapper.setProps({ planId: 'plan-b', focusNonce: 2 })
+      await flushPromises()
+      expect(wrapper.get('.overview-summary__intent').text()).toBe('方案乙')
+      expect(taskApi.getTaskLogs).toHaveBeenLastCalledWith(
+        'task-plan-b',
+        expect.anything(),
+        expect.anything()
+      )
+
+      // 同一方案、同一步骤、同一页签，仅 focusNonce 变化也要重新导航（重复点击 AI 诊断）。
+      const callsBefore = taskApi.getTaskLogs.mock.calls.length
+      await wrapper.setProps({ focusNonce: 3 })
+      await flushPromises()
+      expect(taskApi.getTaskLogs.mock.calls.length).toBe(callsBefore + 1)
+      expect(taskApi.getTaskLogs).toHaveBeenLastCalledWith(
+        'task-plan-b',
+        expect.anything(),
+        expect.anything()
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('AgentWorkbench 诊断提示与发送守卫', () => {
+  const composerSpies = {
+    setContent: vi.fn(),
+    focus: vi.fn(),
+    clearContextRefs: vi.fn()
+  }
+  const composerRecordingStub = {
+    name: 'ComposerBar',
+    emits: ['send', 'stop'],
+    template: '<div data-testid="agent-composer-stub"></div>',
+    methods: composerSpies
+  }
+  const messageStreamStub = {
+    name: 'MessageStream',
+    emits: [
+      'diagnose-step',
+      'inspect-target',
+      'open-step',
+      'open-workspace',
+      'suggestion',
+      'content-resize',
+      'approve',
+      'reject',
+      'request-changes',
+      'update-plan',
+      'retry-step'
+    ],
+    template: '<div data-testid="message-stream-stub"></div>'
+  }
+  const workspacePanelStub = {
+    name: 'WorkspacePanel',
+    props: ['session', 'open', 'loading', 'activeStepKey', 'planId', 'focusTab', 'focusNonce'],
+    template:
+      '<div data-testid="workspace-panel-stub" ' +
+      ':data-open="String(open)" ' +
+      ':data-plan-id="planId || \'\'" ' +
+      ':data-step-key="activeStepKey || \'\'" ' +
+      ':data-focus-tab="focusTab || \'\'" ' +
+      ':data-focus-nonce="String(focusNonce)"></div>'
+  }
+  const sessionListStub = {
+    name: 'SessionList',
+    emits: ['select', 'delete', 'rename', 'toggle-collapse'],
+    template: '<div data-testid="session-list-stub"></div>'
+  }
+
+  class SilentEventSource {
+    static instances: SilentEventSource[] = []
+    readonly url: string
+    closed = false
+    onerror: ((event?: unknown) => void) | null = null
+
+    constructor(url: string) {
+      this.url = url
+      SilentEventSource.instances.push(this)
+    }
+
+    addEventListener() {}
+
+    close() {
+      this.closed = true
+    }
+  }
+
+  function mountWorkbench() {
+    return mount(AgentWorkbench, {
+      global: {
+        stubs: {
+          ...antdStubs,
+          AAvatar: true,
+          ASpin: true,
+          SessionList: sessionListStub,
+          WelcomeHero: true,
+          MessageStream: messageStreamStub,
+          ComposerBar: composerRecordingStub,
+          StickyRunBar: true,
+          WorkspacePanel: workspacePanelStub,
+          StepRetryModal: true,
+          RouterLink: routerLinkStub
+        }
+      }
+    })
+  }
+
+  function planWithFailedStep() {
+    return makePlan({
+      id: 'plan-a',
+      version: 3,
+      status: 'failed',
+      approved: true,
+      steps: [
+        {
+          key: 'a1',
+          title: 'ADMET 预测',
+          tool_slug: 'molp-pc',
+          tool_name: 'MolP-PC',
+          stage: 'admet',
+          status: 'failed',
+          task_id: 'task-abcdef123456',
+          error: 'SMILES column missing'
+        }
+      ]
+    })
+  }
+
+  function primeSession(session: AgentSession) {
+    workbenchApi.getAgentSessions.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: session.id,
+            project_id: session.project_id,
+            title: session.title,
+            status: session.status,
+            created_at: session.created_at,
+            updated_at: session.updated_at
+          }
+        ]
+      }
+    })
+    workbenchApi.getAgentSession.mockResolvedValue({ data: session })
+    workbenchApi.getAgentContext.mockResolvedValue({ data: { targets: [], proteins: [], tools: [] } })
+    workbenchApi.getAgentModels.mockResolvedValue({ data: { items: [], default_model: '' } })
+    workbenchApi.getAgentTools.mockResolvedValue({ data: { items: [] } })
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    composerSpies.setContent.mockReset()
+    composerSpies.focus.mockReset()
+    composerSpies.clearContextRefs.mockReset()
+    SilentEventSource.instances = []
+  })
+
+  afterEach(() => {
+    const scope = globalThis as unknown as { EventSource?: typeof EventSource }
+    if (scope.EventSource === (SilentEventSource as unknown as typeof EventSource)) {
+      delete scope.EventSource
+    }
+  })
+
+  function installEventSource() {
+    const scope = globalThis as unknown as { EventSource?: typeof EventSource }
+    scope.EventSource = SilentEventSource as unknown as typeof EventSource
+  }
+
+  it('诊断提示包含 plan_id 与版本号，空闲会话直接发送', async () => {
+    const plan = planWithFailedStep()
+    const session = makeSession({
+      status: 'awaiting_approval',
+      plan,
+      plans: [plan],
+      messages: [makeMessage({ id: 'assistant-plan', kind: 'plan', plan_id: 'plan-a' })]
+    })
+    primeSession(session)
+    workbenchApi.sendAgentMessage.mockResolvedValue({ data: session })
+
+    const wrapper = mountWorkbench()
+    try {
+      await flushPromises()
+      await flushPromises()
+
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('diagnose-step', {
+        planId: 'plan-a',
+        stepKey: 'a1',
+        stepTitle: 'ADMET 预测',
+        taskId: 'task-abcdef123456',
+        error: 'SMILES column missing'
+      })
+      await flushPromises()
+
+      expect(workbenchApi.sendAgentMessage).toHaveBeenCalledTimes(1)
+      const [sessionId, payload] = workbenchApi.sendAgentMessage.mock.calls[0]!
+      expect(sessionId).toBe('session-1')
+      expect(payload.content).toContain('plan_id=plan-a v3')
+      expect(payload.content).toContain('step_key=a1')
+      expect(payload.content).toContain('task_id=task-abcdef123456')
+      expect(composerSpies.setContent).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('会话运行中诊断只填入输入框并聚焦，不再发送触发 409', async () => {
+    installEventSource()
+    const plan = planWithFailedStep()
+    const running = makeSession({
+      status: 'running',
+      plan,
+      plans: [plan],
+      messages: [makeMessage({ id: 'assistant-plan', kind: 'plan', plan_id: 'plan-a' })]
+    })
+    primeSession(running)
+
+    const wrapper = mountWorkbench()
+    try {
+      await flushPromises()
+      await flushPromises()
+
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('diagnose-step', {
+        planId: 'plan-a',
+        stepKey: 'a1',
+        stepTitle: 'ADMET 预测',
+        taskId: 'task-abcdef123456'
+      })
+      await nextTick()
+
+      expect(workbenchApi.sendAgentMessage).not.toHaveBeenCalled()
+      expect(composerSpies.setContent).toHaveBeenCalledTimes(1)
+      const prompt = composerSpies.setContent.mock.calls[0]![0] as string
+      expect(prompt).toContain('plan_id=plan-a v3')
+      expect(prompt).toContain('task_id=task-abcdef123456')
+      expect(composerSpies.focus).toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      SilentEventSource.instances = []
+    }
+  })
+
+  it('发送失败恢复最近一次草稿，但会话已切走时旧失败不得覆盖输入框', async () => {
+    const session = makeSession({ status: 'idle' })
+    primeSession(session)
+    workbenchApi.sendAgentMessage.mockRejectedValueOnce(new Error('network down'))
+
+    const wrapper = mountWorkbench()
+    try {
+      await flushPromises()
+      await flushPromises()
+
+      wrapper.findComponent({ name: 'ComposerBar' }).vm.$emit('send', {
+        content: '请补充一个结合口袋分析',
+        model: 'group/hy4'
+      })
+      await flushPromises()
+
+      expect(composerSpies.setContent).toHaveBeenCalledWith('请补充一个结合口袋分析')
+      expect(composerSpies.setContent).toHaveBeenCalledTimes(1)
+
+      // 第二次：发送在途时切走会话，迟到的失败不得把旧草稿塞回新会话输入框。
+      composerSpies.setContent.mockClear()
+      let rejectSend!: (error: Error) => void
+      workbenchApi.sendAgentMessage.mockImplementationOnce(
+        () =>
+          new Promise<never>((_resolve, reject) => {
+            rejectSend = reject
+          })
+      )
+      const session2 = makeSession({ id: 'session-2', title: '另一个会话', status: 'idle' })
+      workbenchApi.getAgentSession.mockImplementation(async (id: string) =>
+        id === 'session-2' ? { data: session2 } : { data: session }
+      )
+
+      wrapper.findComponent({ name: 'ComposerBar' }).vm.$emit('send', {
+        content: '这条消息会失败',
+        model: 'group/hy4'
+      })
+      await nextTick()
+
+      wrapper.findComponent({ name: 'SessionList' }).vm.$emit('select', 'session-2')
+      await flushPromises()
+      expect(wrapper.findComponent({ name: 'WorkspacePanel' }).props('session')).toMatchObject({
+        id: 'session-2'
+      })
+
+      rejectSend(new Error('network down'))
+      await flushPromises()
+      expect(composerSpies.setContent).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('工具跳转按 task 前缀与产物 id 跨方案定位，并落到正确页签', async () => {
+    const planA = makePlan({
+      id: 'plan-a',
+      version: 2,
+      status: 'failed',
+      approved: true,
+      steps: [
+        {
+          key: 'a1',
+          title: '预测蛋白结构',
+          tool_slug: 'boltz2',
+          tool_name: 'Boltz2',
+          stage: 'structure',
+          status: 'success',
+          task_id: 'task-plan-a-123',
+          outputs: {
+            kind: 'structure',
+            artifacts: [{ artifact_id: 'art-struct-1', version_id: 'ver-struct-1', artifact_type: 'protein_structure' }]
+          }
+        }
+      ]
+    })
+    const planB = makePlan({
+      id: 'plan-b',
+      version: 3,
+      status: 'success',
+      approved: true,
+      steps: [
+        {
+          key: 'b1',
+          title: 'ADMET 预测',
+          tool_slug: 'molp-pc',
+          tool_name: 'MolP-PC',
+          stage: 'admet',
+          status: 'success',
+          task_id: 'task-plan-b-123',
+          outputs: { kind: 'properties' }
+        },
+        {
+          key: 'b2',
+          title: '生成候选分子',
+          tool_slug: 'molecule-gen',
+          tool_name: 'MoleculeGen',
+          stage: 'molecules',
+          status: 'success',
+          task_id: 'task-plan-b-456',
+          outputs: {
+            kind: 'molecules',
+            artifacts: [{ artifact_id: 'art-mol-1', version_id: 'ver-mol-1', artifact_type: 'molecule_table' }]
+          }
+        }
+      ]
+    })
+    const session = makeSession({
+      status: 'failed',
+      plans: [planA, planB],
+      active_plan_id: 'plan-b',
+      messages: [makeMessage({ id: 'assistant-plan', kind: 'plan', plan_id: 'plan-b' })]
+    })
+    primeSession(session)
+
+    const wrapper = mountWorkbench()
+    try {
+      await flushPromises()
+      await flushPromises()
+      const panel = () => wrapper.findComponent({ name: 'WorkspacePanel' })
+
+      // 带 # 前缀的短任务 id：剥离后按单向前缀匹配到 plan-b 的第一个任务。
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('inspect-target', {
+        kind: 'task',
+        task_id: '#task-plan-b'
+      })
+      await nextTick()
+      expect(panel().props('open')).toBe(true)
+      expect(panel().props('planId')).toBe('plan-b')
+      expect(panel().props('activeStepKey')).toBe('b1')
+      expect(panel().props('focusTab')).toBe('overview')
+
+      // 产物 id 精确命中 plan-a 的结构步骤。
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('inspect-target', {
+        kind: 'artifact',
+        artifact_id: 'art-struct-1',
+        version_id: 'ver-struct-1',
+        artifact_type: 'protein_structure',
+        tool_name: 'query_molecule_table'
+      })
+      await nextTick()
+      expect(panel().props('planId')).toBe('plan-a')
+      expect(panel().props('activeStepKey')).toBe('a1')
+      expect(panel().props('focusTab')).toBe('structure')
+
+      // 产物 id 精确命中 plan-b 的分子步骤，即使同时声明了蛋白质类型也以命中步骤为准。
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('inspect-target', {
+        kind: 'artifact',
+        artifact_id: 'art-mol-1',
+        version_id: 'ver-mol-1',
+        artifact_type: 'protein_structure'
+      })
+      await nextTick()
+      expect(panel().props('planId')).toBe('plan-b')
+      expect(panel().props('activeStepKey')).toBe('b2')
+      expect(panel().props('focusTab')).toBe('molecules')
+
+      // 只有类型、没有可匹配 id：按阶段兜底到结构步骤，仍不造假具体产物。
+      wrapper.findComponent({ name: 'MessageStream' }).vm.$emit('inspect-target', {
+        kind: 'artifact',
+        artifact_id: 'unknown-art',
+        artifact_type: 'protein_structure'
+      })
+      await nextTick()
+      expect(panel().props('planId')).toBe('plan-a')
+      expect(panel().props('activeStepKey')).toBe('a1')
+      expect(panel().props('focusTab')).toBe('structure')
     } finally {
       wrapper.unmount()
     }

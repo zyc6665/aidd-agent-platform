@@ -9,6 +9,7 @@
       class="tool-trace__head"
       data-testid="tool-trace-toggle"
       :aria-expanded="expanded"
+      :aria-controls="expanded ? listId : undefined"
       @click="toggle"
     >
       <span class="tool-trace__badge" :class="{ 'is-active': isRunning }" aria-hidden="true">
@@ -35,7 +36,7 @@
       </span>
     </button>
 
-    <div v-if="expanded" class="tool-trace__body" data-testid="tool-trace-list">
+    <div v-if="expanded" :id="listId" class="tool-trace__body" data-testid="tool-trace-list">
       <div
         v-for="(call, index) in toolCalls"
         :key="call.id || `${index}-${call.name}`"
@@ -48,6 +49,7 @@
             type="button"
             class="tool-trace__row"
             :aria-expanded="isCallOpen(call, index)"
+            :aria-label="`${call.label || call.name}（${call.name}），${statusText(call.status)}`"
             @click="toggleCall(call, index)"
           >
             <span class="tool-trace__status" aria-hidden="true">
@@ -55,6 +57,7 @@
               <CloseCircleOutlined v-else-if="call.status === 'error'" />
               <CheckOutlined v-else />
             </span>
+            <span class="tool-trace__sr-only">{{ statusText(call.status) }}</span>
 
             <span class="tool-trace__label">{{ call.label || call.name }}</span>
             <code class="tool-trace__slug">{{ call.name }}</code>
@@ -69,13 +72,14 @@
           </button>
 
           <button
-            v-if="resolveInspectTarget(call)"
+            v-if="jumpTargets[index]"
             type="button"
             class="tool-trace__jump"
             data-testid="tool-trace-jump"
-            @click.stop="emit('inspectTarget', resolveInspectTarget(call)!.target)"
+            :aria-label="`${jumpTargets[index]!.label}：${call.label || call.name}`"
+            @click.stop="emit('inspectTarget', jumpTargets[index]!.target)"
           >
-            {{ resolveInspectTarget(call)!.label }}
+            {{ jumpTargets[index]!.label }}
           </button>
         </div>
 
@@ -103,16 +107,9 @@ import {
   LoadingOutlined,
   ToolOutlined
 } from '@ant-design/icons-vue'
-import type { AgentToolCallTrace } from '@/api/agent'
+import type { AgentToolCallTrace, ToolTraceInspectTarget } from '@/api/agent'
 
-export interface ToolTraceInspectTarget {
-  kind: 'task' | 'artifact' | 'overview'
-  taskId?: string
-  artifactId?: string
-  versionId?: string
-  planId?: string
-  toolName: string
-}
+export type { ToolTraceInspectTarget } from '@/api/agent'
 
 const props = withDefaults(
   defineProps<{
@@ -126,40 +123,88 @@ const emit = defineEmits<{
   inspectTarget: [target: ToolTraceInspectTarget]
 }>()
 
+let traceSeq = 0
+const listId = `tool-trace-list-${++traceSeq}`
+
+function cleanTraceId(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .replace(/^#+/, '')
+}
+
+/**
+ * 解析单次工具调用的工作区跳转目标。
+ *
+ * 只有成功（done）的调用才允许跳转；优先使用后端 ``call.target``（工具执行
+ * 成功后由 ``extract_trace_target`` 写入），仅在其缺失时回退到调用参数。
+ * 参数里的 id 可能带 ``#`` 前缀，统一剥离；拿不到可靠 id 时不渲染跳转，
+ * 避免跳到错误的任务/产物。
+ */
 function resolveInspectTarget(
   call: AgentToolCallTrace
 ): { label: string; target: ToolTraceInspectTarget } | null {
-  const args = call.arguments
-  if (!args || typeof args !== 'object') {
-    if (call.name === 'get_session_steps') {
-      return {
-        label: '打开总览',
-        target: { kind: 'overview', toolName: call.name }
-      }
-    }
+  if (call.status !== 'done') {
     return null
   }
-  if ((call.name === 'get_task_detail' || call.name === 'get_task_logs') && args.task_id) {
-    return {
-      label: '查看日志',
-      target: {
-        kind: 'task',
-        taskId: String(args.task_id),
-        toolName: call.name
+  const serverTarget = call.target
+  if (serverTarget && typeof serverTarget === 'object') {
+    if (serverTarget.kind === 'task') {
+      const taskId = cleanTraceId(serverTarget.task_id)
+      if (taskId) {
+        return {
+          label: '查看日志',
+          target: { kind: 'task', task_id: taskId, tool_name: call.name }
+        }
+      }
+    } else if (serverTarget.kind === 'artifact') {
+      const artifactId = cleanTraceId(serverTarget.artifact_id) || undefined
+      const versionId = cleanTraceId(serverTarget.version_id) || undefined
+      if (artifactId || versionId) {
+        return {
+          label: '打开产物',
+          target: {
+            kind: 'artifact',
+            artifact_id: artifactId,
+            version_id: versionId,
+            artifact_type: serverTarget.artifact_type || undefined,
+            tool_name: call.name
+          }
+        }
+      }
+    } else if (serverTarget.kind === 'overview') {
+      return {
+        label: '打开总览',
+        target: {
+          kind: 'overview',
+          plan_id: cleanTraceId(serverTarget.plan_id) || undefined,
+          tool_name: call.name
+        }
       }
     }
   }
-  if (
-    (call.name === 'inspect_artifact_table' || call.name === 'query_molecule_table') &&
-    (args.artifact_id || args.version_id)
-  ) {
-    return {
-      label: '打开产物',
-      target: {
-        kind: 'artifact',
-        artifactId: args.artifact_id ? String(args.artifact_id) : undefined,
-        versionId: args.version_id ? String(args.version_id) : undefined,
-        toolName: call.name
+
+  const args = call.arguments
+  if ((call.name === 'get_task_detail' || call.name === 'get_task_logs') && args?.task_id) {
+    const taskId = cleanTraceId(args.task_id)
+    if (taskId) {
+      return {
+        label: '查看日志',
+        target: { kind: 'task', task_id: taskId, tool_name: call.name }
+      }
+    }
+  }
+  if (call.name === 'inspect_artifact_table' || call.name === 'query_molecule_table') {
+    const artifactId = cleanTraceId(args?.artifact_id) || undefined
+    const versionId = cleanTraceId(args?.version_id) || undefined
+    if (artifactId || versionId) {
+      return {
+        label: '打开产物',
+        target: {
+          kind: 'artifact',
+          artifact_id: artifactId,
+          version_id: versionId,
+          tool_name: call.name
+        }
       }
     }
   }
@@ -168,12 +213,20 @@ function resolveInspectTarget(
       label: '打开总览',
       target: {
         kind: 'overview',
-        planId: args.plan_id ? String(args.plan_id) : undefined,
-        toolName: call.name
+        plan_id: cleanTraceId(args?.plan_id) || undefined,
+        tool_name: call.name
       }
     }
   }
   return null
+}
+
+const jumpTargets = computed(() => props.toolCalls.map((call) => resolveInspectTarget(call)))
+
+function statusText(status: AgentToolCallTrace['status']): string {
+  if (status === 'running') return '执行中'
+  if (status === 'error') return '执行失败'
+  return '已完成'
 }
 
 const isRunning = computed(
@@ -402,6 +455,19 @@ function formatArgs(args?: Record<string, unknown>): string {
   .is-error & {
     color: @error-color;
   }
+}
+
+/* 仅供屏幕阅读器：视觉上隐藏，不参与布局。 */
+.tool-trace__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .tool-trace__label {

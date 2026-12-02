@@ -675,7 +675,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   color: @text-secondary;
   font-size: @font-size-xs;
   font-weight: @font-weight-medium;
-  box-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.08);
+  box-shadow: @shadow-md;
   pointer-events: auto;
   cursor: pointer;
   transition: all @transition-fast;
@@ -688,6 +688,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
     transform: translateY(-2px);
     border-color: @accent-color;
     color: @accent-color;
+    box-shadow: @shadow-lg;
   }
 
   &.has-error {
@@ -733,7 +734,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   border: 2px solid @bg-body;
   border-radius: 999px;
   background: @accent-color;
-  color: #fff;
+  color: @text-inverse;
   font-size: 10px;
   font-weight: @font-weight-semibold;
   line-height: 1;

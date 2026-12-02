@@ -366,7 +366,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AppstoreOutlined,
   ArrowRightOutlined,
@@ -941,30 +941,39 @@ watch(
   () => resetStepLogs()
 )
 
-watch(
-  [() => props.focusTab, () => props.focusNonce],
-  ([tab]) => {
-    if (tab) {
-      activeTab.value = tab
-    }
-  },
-  { immediate: true }
-)
+/*
+ * 外部定位统一入口：planId / activeStepKey / focusTab / focusNonce 任一变化
+ * 都走同一个异步 locator，并在 await 之后校验序号，防止旧的异步导航覆盖
+ * 新一次导航（例如连续点击不同产物跳转）。同一 step.key 跨方案、重复
+ * focusNonce 也能触发（数组 getter 每次依赖变化都会重新执行）。
+ */
+let navigationSeq = 0
 
 watch(
-  () => props.activeStepKey,
-  (stepKey) => {
+  () => [props.planId, props.activeStepKey, props.focusTab, props.focusNonce] as const,
+  async () => {
+    const seq = ++navigationSeq
+    if (props.focusTab) {
+      activeTab.value = props.focusTab
+    }
+    const stepKey = props.activeStepKey
     if (!stepKey) {
       return
     }
     if (!props.focusTab || props.focusTab === 'overview') {
       activeTab.value = 'overview'
     }
-    const step = plan.value?.steps.find((item) => item.key === stepKey)
-    if (step) {
-      logStepKey.value = step.key
-      void loadLogs(step)
+    // 等一次渲染，让 plan computed 先跟上新的 planId，再在该方案内定位步骤。
+    await nextTick()
+    if (seq !== navigationSeq) {
+      return
     }
+    const step = plan.value?.steps.find((item) => item.key === stepKey)
+    if (!step) {
+      return
+    }
+    logStepKey.value = step.key
+    void loadLogs(step)
   },
   { immediate: true }
 )

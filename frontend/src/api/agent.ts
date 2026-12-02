@@ -40,6 +40,13 @@ export interface AgentMetric {
   source?: string
 }
 
+export interface AgentStepArtifactRef {
+  artifact_id?: string
+  version_id?: string | null
+  artifact_type?: string | null
+  version?: number | null
+}
+
 export interface AgentStepOutputs {
   kind?: AgentOutputKind
   metrics?: AgentMetric[]
@@ -54,6 +61,8 @@ export interface AgentStepOutputs {
   filename?: string
   /** 后端可选的输出摘要文本。 */
   summary?: string
+  /** 该步骤产出的产物 id 清单（工具轨迹跳转据此精确定位）。 */
+  artifacts?: AgentStepArtifactRef[]
 }
 
 export interface AgentStep {
@@ -130,6 +139,22 @@ export interface AgentContextRef {
   meta?: string
 }
 
+/**
+ * 工具调用可跳转的工作区目标。
+ * 字段与后端 ``extract_trace_target`` 的 snake_case 结构逐字一致；前端只在
+ * 展示/跳转时补一个可选的 ``tool_name``，不要改回 camelCase。
+ */
+export interface ToolTraceInspectTarget {
+  kind: 'task' | 'artifact' | 'overview'
+  task_id?: string
+  artifact_id?: string
+  version_id?: string
+  artifact_type?: string
+  plan_id?: string
+  /** 前端补充：触发该跳转的工具名，用于产物无步骤匹配时选择默认页签。 */
+  tool_name?: string
+}
+
 export interface AgentToolCallTrace {
   id: string
   name: string
@@ -140,6 +165,8 @@ export interface AgentToolCallTrace {
   started_at?: string
   finished_at?: string | null
   duration_ms?: number
+  /** 后端在工具成功执行后给出的可靠跳转目标；缺失时前端才回退 arguments。 */
+  target?: ToolTraceInspectTarget | null
 }
 
 export interface AgentMessage {
