@@ -2,15 +2,21 @@
 
 只依赖平台已有的 ``httpx``。地址走内网网关（``127.0.0.1``），不触公网，
 离线合规扫描允许 loopback 地址。
+
+工作台需要把「思考过程」和「正文」分开呈现：
+- 网关 ``group/workbuddy`` / ``group/hy4`` 原生返回 ``delta.reasoning_content``；
+- 部分模型把 ``思考...`` 混在 ``delta.content`` 里，这里用轻状态机拆开；
+- 因此对外暴露 :func:`chat_stream_events`，逐步 yield ``reasoning`` / ``content`` 事件。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -19,6 +25,61 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_API_KEY = "magpie"
 DEFAULT_MODEL = "group/workbuddy"
+# 思考链也计入 max_tokens：默认给足 4096，否则推理稍长就会把正文挤空。
+DEFAULT_MAX_TOKENS = 4096
+# 单次流读取的硬上限：网关完全不发数据时也不能无限挂住会话。
+STREAM_READ_TIMEOUT_SECONDS = 120.0
+
+# 工作台可选的模型清单（与 GET /agent/models 的返回逐字一致）。
+CURATED_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "group/workbuddy",
+        "label": "WorkBuddy",
+        "tag": "深度思考",
+        "supports_reasoning": True,
+        "description": "均衡推理与工具链编排，支持实时思考过程",
+    },
+    {
+        "id": "group/hy4",
+        "label": "Hy4",
+        "tag": "深度思考",
+        "supports_reasoning": True,
+        "description": "中文推理强化，支持实时思考过程",
+    },
+    {
+        "id": "group/opus",
+        "label": "Opus",
+        "tag": "高精度",
+        "supports_reasoning": False,
+        "description": "复杂科研解读与多维结果分析",
+    },
+]
+
+
+def list_curated_models(configured_model: str | None = None) -> list[dict[str, Any]]:
+    """返回工作台模型清单的副本，避免调用方修改模块常量。
+
+    当前部署通过 ``AGENT_LLM_MODEL`` 配置的模型即使不在内置三项里，也必须
+    出现在清单中，否则前端无法选择、后端白名单又会把它静默回退。
+    """
+    items = [dict(item) for item in CURATED_MODELS]
+    configured = str(configured_model or "").strip()
+    if configured and all(item.get("id") != configured for item in items):
+        items.append(
+            {
+                "id": configured,
+                "label": configured,
+                "tag": "部署配置",
+                "supports_reasoning": True,
+                "description": "当前部署通过 AGENT_LLM_MODEL 指定的默认模型",
+            }
+        )
+    return items
+
+
+def model_ids(configured_model: str | None = None) -> set[str]:
+    """返回与 ``GET /agent/models`` 完全一致的可选模型 id 集合。"""
+    return {str(item.get("id")) for item in list_curated_models(configured_model)}
 
 
 def llm_settings() -> dict[str, Any]:
@@ -30,12 +91,25 @@ def llm_settings() -> dict[str, Any]:
     }
 
 
+def _normalize_content_parts(value: Any) -> str:
+    """少数网关把 content 返回成分段数组，拼成字符串。"""
+    if isinstance(value, list):
+        return "".join(
+            str(part.get("text") or "")
+            for part in value
+            if isinstance(part, dict)
+        )
+    if value is None:
+        return ""
+    return str(value)
+
+
 async def chat(
     messages: list[dict[str, str]],
     *,
     model: str | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 2048,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> str:
     """调用一次对话补全，返回助手文本。网络/上游错误直接抛出，由调用方降级。"""
     cfg = llm_settings()
@@ -60,10 +134,7 @@ async def chat(
     if not choices:
         raise RuntimeError(f"LLM 返回空 choices: {str(data)[:300]}")
     message = choices[0].get("message") or {}
-    content = message.get("content") or ""
-    if isinstance(content, list):  # 少数网关返回分段内容
-        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    return str(content)
+    return _normalize_content_parts(message.get("content"))
 
 
 async def chat_stream(
@@ -71,7 +142,7 @@ async def chat_stream(
     *,
     model: str | None = None,
     temperature: float = 0.3,
-    max_tokens: int = 2048,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ):
     """流式对话：按 SSE 逐段 yield 文本增量（异步生成器）。失败时直接抛异常。"""
     cfg = llm_settings()
@@ -107,14 +178,254 @@ async def chat_stream(
                 if not choices:
                     continue
                 delta = choices[0].get("delta") or {}
-                text = delta.get("content")
-                if isinstance(text, list):
-                    text = "".join(part.get("text", "") for part in text if isinstance(part, dict))
+                text = _normalize_content_parts(delta.get("content"))
                 if text:
-                    yield str(text)
+                    yield text
 
 
-_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
+class _ThinkTagSplitter:
+    """把混在正文里的 ``思考...`` 标签拆成 reasoning / content 两路。
+
+    SSE 分块可能把 ``"<thi"`` / ``"nk>"`` 切到两个 delta 里，所以遇到
+    "可能是标签前缀" 的尾巴要先扣住，等下一个分块再判。
+    """
+
+    # 用相邻字符串拼接书写，避免源码里出现完整的 XML 风格标签。
+    _OPEN_TAGS = ("<" "think>", "<" "thinking>")
+    _CLOSE_TAGS = ("</" "think>", "</" "thinking>")
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._in_reasoning = False
+
+    @staticmethod
+    def _partial_suffix(text: str, tag: str) -> int:
+        lowered = text.lower()
+        tag_lower = tag.lower()
+        for length in range(min(len(lowered), len(tag_lower) - 1), 0, -1):
+            if tag_lower.startswith(lowered[-length:]):
+                return length
+        return 0
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self._buffer += chunk
+        events: list[tuple[str, str]] = []
+        while self._buffer:
+            lowered = self._buffer.lower()
+            tags = self._CLOSE_TAGS if self._in_reasoning else self._OPEN_TAGS
+            found_index = -1
+            found_tag = ""
+            for tag in tags:
+                index = lowered.find(tag.lower())
+                if index != -1 and (found_index == -1 or index < found_index):
+                    found_index = index
+                    found_tag = tag
+            if found_index != -1:
+                if found_index:
+                    events.append(
+                        ("reasoning" if self._in_reasoning else "content",
+                         self._buffer[:found_index])
+                    )
+                self._buffer = self._buffer[found_index + len(found_tag):]
+                self._in_reasoning = not self._in_reasoning
+                continue
+            hold = 0
+            for tag in tags:
+                hold = max(hold, self._partial_suffix(self._buffer, tag))
+            if hold:
+                if len(self._buffer) > hold:
+                    events.append(
+                        ("reasoning" if self._in_reasoning else "content",
+                         self._buffer[:-hold])
+                    )
+                    self._buffer = self._buffer[-hold:]
+                # 余下全是「可能是标签前缀」的尾巴：等下一块，绝不能原地循环。
+                break
+            else:
+                events.append(
+                    ("reasoning" if self._in_reasoning else "content", self._buffer)
+                )
+                self._buffer = ""
+        return events
+
+    def finish(self) -> list[tuple[str, str]]:
+        if not self._buffer:
+            return []
+        kind = "reasoning" if self._in_reasoning else "content"
+        text = self._buffer
+        self._buffer = ""
+        return [(kind, text)]
+
+
+_STREAM_END = object()
+
+
+async def _next_stream_line(
+    iterator: Any,
+    cancel_event: Any | None,
+    timeout: float,
+) -> Any:
+    """等待下一行 SSE；同时监听取消事件，并给单次读取加硬超时。
+
+    直接 ``async for`` 在网关完全不发数据时只能等 httpx 的 180s 读超时，
+    期间 stop/cancel 无法唤醒协程。这里把「读下一行」与「取消事件」竞速，
+    任何一方先完成都会立即返回。
+    """
+    next_task = asyncio.ensure_future(iterator.__anext__())
+    tasks: set[asyncio.Future[Any]] = {next_task}
+    cancel_task: asyncio.Future[Any] | None = None
+    if cancel_event is not None:
+        cancel_task = asyncio.ensure_future(cancel_event.wait())
+        tasks.add(cancel_task)
+    try:
+        done, _pending = await asyncio.wait(
+            tasks,
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise asyncio.TimeoutError("LLM 流式读取超时")
+        if cancel_task is not None and cancel_task in done and cancel_task.result():
+            next_task.cancel()
+            try:
+                await next_task
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+            return _STREAM_END
+        try:
+            return next_task.result()
+        except StopAsyncIteration:
+            return _STREAM_END
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class ToolCallingUnsupportedError(RuntimeError):
+    """上游网关或模型不支持 OpenAI tools 参数时抛出，由调度层回退单次模式。"""
+
+
+async def chat_stream_events(
+    messages: list[dict[str, Any]],
+    *,
+    model: str | None = None,
+    temperature: float = 0.2,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    cancel_event: Any | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """流式调用对话补全，把思考与正文拆成事件字典。
+
+    事件形状：``{"type": "reasoning"|"content", "text": "..."}``。
+    传入 ``cancel_event``（``asyncio.Event`` 兼容对象）时，一旦被 set 就尽快退出。
+    """
+    cfg = llm_settings()
+    tool_calls_acc: dict[int, dict[str, Any]] = {}
+    payload: dict[str, Any] = {
+        "model": model or cfg["model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if tools:
+        payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    splitter = _ThinkTagSplitter()
+
+    def _cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
+    if _cancelled():
+        return
+    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+        async with client.stream(
+            "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
+        ) as resp:
+            if tools and getattr(resp, "status_code", None) in (400, 422):
+                body = (await resp.aread()).decode("utf-8", errors="replace")
+                raise ToolCallingUnsupportedError(
+                    f"模型或网关不支持 tools 参数（HTTP {resp.status_code}）: {body[:300]}"
+                )
+            resp.raise_for_status()
+            iterator = resp.aiter_lines().__aiter__()
+            while True:
+                line = await _next_stream_line(
+                    iterator,
+                    cancel_event,
+                    STREAM_READ_TIMEOUT_SECONDS,
+                )
+                if line is _STREAM_END:
+                    break
+                if not line or not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if not chunk:
+                    continue
+                if chunk == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(chunk)
+                except (ValueError, TypeError):
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index") or 0)
+                    slot = tool_calls_acc.setdefault(
+                        idx,
+                        {
+                            "id": "",
+                            "type": str(tc.get("type") or "function"),
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        slot["type"] = str(tc["type"])
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            slot["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments") is not None:
+                            slot["function"]["arguments"] += str(fn["arguments"])
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                reasoning_text = _normalize_content_parts(reasoning)
+                if reasoning_text:
+                    yield {"type": "reasoning", "text": reasoning_text}
+                content = _normalize_content_parts(delta.get("content"))
+                if content:
+                    for kind, text in splitter.feed(content):
+                        if text:
+                            yield {"type": kind, "text": text}
+    if not _cancelled():
+        for kind, text in splitter.finish():
+            if text:
+                yield {"type": kind, "text": text}
+        if tool_calls_acc:
+            ordered = [tool_calls_acc[idx] for idx in sorted(tool_calls_acc)]
+            for pos, item in enumerate(ordered):
+                if not item.get("id"):
+                    item["id"] = f"call_{pos}"
+            yield {"type": "tool_calls", "tool_calls": ordered}
+
+
+_FENCE_RE = re.compile(r"```[a-zA-Z_0-9-]*\s*(.*?)```", re.S)
 
 
 def extract_json(text: str) -> dict[str, Any] | None:

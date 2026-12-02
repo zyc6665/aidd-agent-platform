@@ -20,6 +20,46 @@ from app.models.tasks import Task
 from app.models.tools import Tool
 
 SEQUENCE_PREVIEW = 120
+MAX_SCHEMA_FIELDS = 20
+MAX_DEFAULT_STRING = 120
+
+STAGE_ORDER = ("structure", "pocket", "generation", "admet", "affinity", "docking", "other")
+
+
+def classify_stage(slug: str | None, category: str | None = None) -> str:
+    """把工具归类到前端工作台的阶段轴。
+
+    优先按 slug 的语义关键词判断，其次按工具 ``category`` 兜底；
+    无法归类时返回 ``other``，前端会把它放在「其他」分组。
+    """
+    text = (slug or "").lower()
+    category_text = (category or "").lower()
+    combined = f"{text} {category_text}"
+
+    if any(keyword in combined for keyword in ("affinity", "msign", "binding-free-energy")):
+        return "affinity"
+    if any(keyword in combined for keyword in ("docking", "vina", "smina", "autodock")):
+        return "docking"
+    if any(
+        keyword in combined
+        for keyword in ("structure-prediction", "structure_prediction", "boltz2-structure", "therapainter")
+    ):
+        return "structure"
+    if "pocket" in combined and "ligand-generation" not in combined:
+        return "pocket"
+    if any(
+        keyword in combined
+        for keyword in ("ligand-generation", "molecule-generation", "molecule_generation")
+    ):
+        return "generation"
+    if any(
+        keyword in combined
+        for keyword in ("molp-pc", "admet", "toxicity", "property-prediction", "property_prediction")
+    ):
+        return "admet"
+    if category_text in {"structure", "pocket", "generation", "admet", "affinity", "docking"}:
+        return category_text
+    return "other"
 
 
 def _manifest(tool_config: Any) -> dict[str, Any]:
@@ -32,6 +72,38 @@ def _manifest(tool_config: Any) -> dict[str, Any]:
         return {}
     manifest = tool_config.get("tool_package_manifest") or {}
     return manifest if isinstance(manifest, dict) else {}
+
+
+def _compact_params_schema(schema: Any) -> dict[str, dict[str, Any]]:
+    """把完整 JSON-Schema 压成前端参数表单需要的精简字段。
+
+    只保留 ``type/title/description/default/minimum/maximum/enum``；
+    大示例（长序列、长字符串默认值等）直接剔除，避免上下文体积失控。
+    """
+    if not isinstance(schema, dict):
+        return {}
+    properties = schema.get("properties") or {}
+    if not isinstance(properties, dict):
+        return {}
+    compact: dict[str, dict[str, Any]] = {}
+    for name, spec in list(properties.items())[:MAX_SCHEMA_FIELDS]:
+        if not isinstance(spec, dict):
+            continue
+        item: dict[str, Any] = {}
+        for key in ("type", "title", "description", "default", "minimum", "maximum", "enum"):
+            if key not in spec:
+                continue
+            value = spec[key]
+            if key == "default" and isinstance(value, str) and len(value) > MAX_DEFAULT_STRING:
+                continue
+            if key == "description" and isinstance(value, str):
+                value = value[:200]
+            if key == "enum" and isinstance(value, list) and len(value) > 50:
+                value = value[:50]
+            item[key] = value
+        if item:
+            compact[str(name)] = item
+    return compact
 
 
 async def build_tool_catalog(db: AsyncSession) -> list[dict[str, Any]]:
@@ -58,6 +130,7 @@ async def build_tool_catalog(db: AsyncSession) -> list[dict[str, Any]]:
                 "name": tool.name,
                 "category": tool.category,
                 "description": (tool.description or "")[:200],
+                "stage": classify_stage(tool.slug, tool.category),
                 "inputs": [
                     {
                         "name": item.get("name"),
@@ -71,10 +144,48 @@ async def build_tool_catalog(db: AsyncSession) -> list[dict[str, Any]]:
                     for item in (artifacts.get("outputs") or [])
                 ],
                 "params": sorted((params_schema.get("properties") or {}).keys()),
+                "params_schema": _compact_params_schema(params_schema),
+                "required": [
+                    str(item)
+                    for item in (params_schema.get("required") or [])
+                    if str(item).strip()
+                ],
             }
         )
     catalog.sort(key=lambda item: item["slug"])
     return catalog
+
+
+async def load_parameter_schemas(
+    db: AsyncSession, slugs: set[str] | list[str]
+) -> dict[str, dict[str, Any]]:
+    """返回 ``{tool_slug: 完整 parameters_schema}``，供后端校验使用。
+
+    ``build_tool_catalog`` 里的 ``params_schema`` 为了控制 prompt 体积只保留前
+    ``MAX_SCHEMA_FIELDS`` 个字段；审批/重跑校验必须拿真实工具版本里的完整
+    schema，否则第 20 个以后的参数违规会被静默放行。
+    """
+    wanted = {str(slug) for slug in slugs if str(slug or "").strip()}
+    if not wanted:
+        return {}
+    rows = await db.execute(
+        select(Tool)
+        .options(selectinload(Tool.current_version))
+        .where(Tool.slug.in_(wanted))
+    )
+    schemas: dict[str, dict[str, Any]] = {}
+    for tool in rows.scalars().all():
+        version = tool.current_version
+        if version is None:
+            continue
+        config = version.config
+        manifest = _manifest(config)
+        schema = manifest.get("parameters_schema") or (
+            config.get("parameters_schema") if isinstance(config, dict) else {}
+        ) or {}
+        if isinstance(schema, dict) and schema:
+            schemas[str(tool.slug)] = schema
+    return schemas
 
 
 async def build_project_context(db: AsyncSession, project_id: str) -> dict[str, Any]:
@@ -95,6 +206,7 @@ async def build_project_context(db: AsyncSession, project_id: str) -> dict[str, 
         for protein in rows.scalars().all():
             proteins.append(
                 {
+                    "id": protein.id,
                     "protein_id": protein.id,
                     "target_name": target.name,
                     "name": protein.name,
@@ -110,15 +222,31 @@ async def build_project_context(db: AsyncSession, project_id: str) -> dict[str, 
     )
     artifact_summary = {str(kind): int(count) for kind, count in artifact_rows.all()}
 
+    recent_artifact_rows = await db.execute(
+        select(Artifact)
+        .where(Artifact.project_id == project_id)
+        .order_by(Artifact.created_at.desc())
+        .limit(12)
+    )
+    recent_artifacts = [
+        {
+            "id": artifact.id,
+            "name": artifact.name,
+            "standard_type": artifact.standard_type,
+            "task_id": artifact.source_task_id,
+        }
+        for artifact in recent_artifact_rows.scalars().all()
+    ]
+
     task_rows = await db.execute(
-        select(Task.name, Task.status)
+        select(Task.id, Task.name, Task.status)
         .where(Task.project_id == project_id)
         .order_by(Task.created_at.desc())
         .limit(8)
     )
     recent_tasks = [
-        {"name": (name or "")[:60], "status": str(status)}
-        for name, status in task_rows.all()
+        {"id": str(task_id), "name": (name or "")[:60], "status": str(status)}
+        for task_id, name, status in task_rows.all()
     ]
 
     return {
@@ -133,11 +261,13 @@ async def build_project_context(db: AsyncSession, project_id: str) -> dict[str, 
                 "name": target.name,
                 "target_type": target.target_type,
                 "gene_name": target.gene_name,
+                "uniprot_id": target.uniprot_id,
             }
             for target in targets
         ],
         "proteins": proteins,
         "artifact_summary": artifact_summary,
+        "recent_artifacts": recent_artifacts,
         "recent_tasks": recent_tasks,
         "tools": await build_tool_catalog(db),
     }

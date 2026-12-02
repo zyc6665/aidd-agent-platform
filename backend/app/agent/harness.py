@@ -1,0 +1,374 @@
+"""多轮原生工具调用 Agent Harness（流式推理 + 工具执行 + 方案暂存）。
+
+单轮对话中允许模型在 ``MAX_ROUNDS`` / ``MAX_TOOL_CALLS`` 预算内连续自主检索
+会话步骤、任务日志、集群算力、项目产物与数据表内容，再给出真实有据的回答，
+或者通过 ``propose_plan`` / ``propose_step_retry`` 暂存待人工审批方案。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import re
+import time
+from typing import Any
+
+from app.agent import llm, plan as plan_mod, tools as tools_mod
+
+MAX_ROUNDS = 6
+MAX_TOOL_CALLS = 12
+_PROGRESS_INTERVAL_SEC = 0.25
+_PROGRESS_CHAR_DELTA = 80
+_SUGGESTIONS_LINE_RE = re.compile(r"(?:^|\n)\s*\[SUGGESTIONS\]\s*(\[.*\])\s*$", re.S)
+_LEADING_MODE_TAG_RE = re.compile(r"^\s*(?:\[MODE:(?:CHAT|PLAN)\]|【[^】]*\[MODE:(?:CHAT|PLAN)\][^】]*】)\s*")
+
+HARNESS_SYSTEM_PROMPT = f"""你是「{plan_mod.PLATFORM_BRAND_NAME}」的药物发现研究与执行调度智能体。
+你可以调用只读诊断工具检索平台数据库、K8s 算力状态与产物数据表，也可以调用方案提议工具生成待人工审批的工作流。
+
+工作准则：
+1. 事实严谨：严禁凭空猜测任务报错原因、日志行、表格列名、分子数量、任务 ID、文件路径或 GPU 负载。
+   当用户询问任务为什么失败、查看日志、检查生成分子/ADMET 产物表列名或数值、查询当前步骤进度或集群状态时，
+   必须先调用对应工具（如 get_session_steps / get_task_detail / get_task_logs / list_project_artifacts / inspect_artifact_table / get_compute_overview）拿回真实证据，再作回答。
+2. 方案生成与重跑：
+   - 当用户希望新建计算流程（结构预测 → 口袋预测 → 分子生成 → 亲和力/对接 → ADMET 等）时，调用 propose_plan。
+   - 若用户要求修复失败步骤或基于已有方案改参重跑，先查清失败原因，再调用 propose_step_retry。
+   - propose_plan / propose_step_retry 只会把方案暂存为「待审批」，不会直接提交计算任务；若返回 validation_errors，请根据报错修正 tool_slug 或 params 后重试调用。
+   - 方案暂存成功后，用 1~3 句简洁中文向用户概括方案要点与参数即可，不要在正文里贴原始 JSON 或 plan_json 代码块。
+3. 普通问答与结果解读：
+   - 用清晰简洁的中文 Markdown 回答，直接引用工具返回的真实指标、列名与数值。
+   - 若适合提供后续点击建议，可在回复最后另起一行附加：
+     [SUGGESTIONS] ["建议一", "建议二"]"""
+
+
+@dataclass
+class HarnessResult:
+    """单轮多步骤 tool-calling 调度结果。"""
+
+    kind: str
+    content: str
+    reasoning: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    plan_data: dict[str, Any] | None = None
+    issues: list[str] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list)
+    unsupported_tools: bool = False
+    stopped: bool = False
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_args_preview(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            return {"raw": raw_args[:300]}
+    return {}
+
+
+def _extract_suggestions(text: str) -> tuple[str, list[str]]:
+    if not text:
+        return "", []
+    cleaned = _LEADING_MODE_TAG_RE.sub("", text, count=1)
+    match = _SUGGESTIONS_LINE_RE.search(cleaned)
+    if not match:
+        return cleaned.strip(), []
+    suggestions: list[str] = []
+    try:
+        parsed = json.loads(match.group(1))
+        if isinstance(parsed, list):
+            suggestions = [
+                str(item).strip()[:80]
+                for item in parsed
+                if isinstance(item, str) and item.strip()
+            ][:4]
+    except (ValueError, TypeError):
+        suggestions = []
+    body = cleaned[: match.start()].strip()
+    return body, suggestions
+
+
+def _clean_streaming_preview(text: str) -> str:
+    """流式预览时剥离意外前缀与尾部建议标记，保持单调非递减展示。"""
+    cleaned = _LEADING_MODE_TAG_RE.sub("", text)
+    idx = cleaned.find("\n[SUGGESTIONS]")
+    if idx != -1:
+        cleaned = cleaned[:idx]
+    elif cleaned.lstrip().startswith("[SUGGESTIONS]"):
+        return ""
+    return cleaned
+
+
+def build_harness_messages(
+    context: dict[str, Any],
+    user_message: str,
+    history: list[dict[str, str]] | None = None,
+    results: str = "",
+    context_refs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """构造面向原生 Tool-Calling 的多轮对话初始消息数组。"""
+    compact = {
+        "可用工具（propose_plan 只能选这些 tool_slug）": plan_mod._compact_tools_for_prompt(
+            context.get("tools")
+        ),
+        "项目": context.get("project"),
+        "靶点": context.get("targets"),
+        "蛋白（只需给 protein_id，序列由平台自动注入）": context.get("proteins"),
+        "已有产物统计": context.get("artifact_summary"),
+        "最近产物": context.get("recent_artifacts"),
+        "最近任务": context.get("recent_tasks"),
+    }
+    ref_block = plan_mod._format_context_refs(context_refs)
+    user_parts = []
+    if ref_block:
+        user_parts.append("【用户本次显式引用的上下文（最高优先级）】\n" + ref_block)
+    user_parts.append(
+        "【项目上下文（来自平台数据库，可直接引用，需要细节请调只读工具）】\n"
+        + json.dumps(compact, ensure_ascii=False, separators=(",", ":"))[
+            : plan_mod.MAX_PROMPT_CONTEXT_CHARS
+        ]
+    )
+    if results:
+        user_parts.append("【本会话当前步骤产出摘要】\n" + results[:6000])
+    user_parts.append("【用户本次请求】\n" + user_message)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": HARNESS_SYSTEM_PROMPT}
+    ]
+    for item in (history or [])[-10:]:
+        role = item.get("role")
+        if role in {"user", "assistant"} and item.get("content"):
+            messages.append({"role": role, "content": str(item["content"])[:4000]})
+    messages.append({"role": "user", "content": "\n\n".join(user_parts)})
+    return messages
+
+
+async def run_agent_turn(
+    tool_ctx: tools_mod.ToolContext,
+    messages: list[dict[str, Any]],
+    *,
+    model: str | None = None,
+    max_tokens: int = 4096,
+    cancel_event: Any | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> HarnessResult:
+    """执行多轮流式 LLM + 工具调用循环，返回整理后的会话回复或暂存方案。"""
+    convo = list(messages)
+    trace_entries: list[dict[str, Any]] = []
+    content_chunks: list[str] = []
+    reasoning_buf = ""
+    stopped = False
+
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
+    def _snapshot_content(current_round: str = "") -> str:
+        joined = "\n\n".join(part for part in [*content_chunks, current_round] if part)
+        return _clean_streaming_preview(joined)
+
+    async def _emit(current_round: str = "") -> None:
+        if on_progress is None:
+            return
+        await on_progress(
+            {
+                "content": _snapshot_content(current_round),
+                "reasoning": reasoning_buf,
+                "tool_calls": [dict(item) for item in trace_entries],
+            }
+        )
+
+    for round_idx in range(MAX_ROUNDS + 1):
+        if _is_cancelled():
+            stopped = True
+            break
+
+        # 若已达到最大工具调用轮次或数量预算，最后一轮禁用工具强制汇总收尾。
+        allow_tools = (
+            round_idx < MAX_ROUNDS and len(trace_entries) < MAX_TOOL_CALLS
+        )
+        round_tools = tools_mod.TOOL_SCHEMAS if allow_tools else None
+        round_content = ""
+        round_tool_calls: list[dict[str, Any]] = []
+        last_push_time = time.monotonic()
+        last_push_chars = 0
+
+        try:
+            async for event in llm.chat_stream_events(
+                convo,
+                model=model,
+                max_tokens=max_tokens,
+                cancel_event=cancel_event,
+                tools=round_tools,
+            ):
+                if _is_cancelled():
+                    stopped = True
+                    break
+                ev_type = event.get("type")
+                if ev_type == "reasoning":
+                    reasoning_buf += str(event.get("text") or "")
+                elif ev_type == "content":
+                    round_content += str(event.get("text") or "")
+                elif ev_type == "tool_calls":
+                    raw_tcs = event.get("tool_calls") or []
+                    if isinstance(raw_tcs, list):
+                        round_tool_calls = list(raw_tcs)
+                    continue
+                total_len = len(reasoning_buf) + len(round_content)
+                now = time.monotonic()
+                if (
+                    now - last_push_time >= _PROGRESS_INTERVAL_SEC
+                    or total_len - last_push_chars >= _PROGRESS_CHAR_DELTA
+                ):
+                    await _emit(round_content)
+                    last_push_time = now
+                    last_push_chars = total_len
+        except llm.ToolCallingUnsupportedError:
+            if round_idx == 0 and not trace_entries and not reasoning_buf and not content_chunks:
+                return HarnessResult(
+                    kind="chat",
+                    content="",
+                    reasoning="",
+                    tool_calls=[],
+                    unsupported_tools=True,
+                )
+            break
+
+        if round_content.strip():
+            content_chunks.append(round_content.strip())
+        await _emit()
+
+        if stopped or _is_cancelled():
+            stopped = True
+            break
+
+        if not round_tool_calls:
+            break
+
+        # 将助手带 tool_calls 的消息追加到上下文（严格遵守 OpenAI 工具对话格式）
+        convo.append(
+            {
+                "role": "assistant",
+                "content": round_content or "",
+                "tool_calls": round_tool_calls,
+            }
+        )
+
+        for tc in round_tool_calls:
+            if _is_cancelled():
+                stopped = True
+                break
+            call_id = str(tc.get("id") or f"call_{len(trace_entries)}")
+            fn = tc.get("function") or {}
+            tool_name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments") or "{}"
+
+            if len(trace_entries) >= MAX_TOOL_CALLS:
+                limit_err = {"error": f"已达到单轮工具调用上限（{MAX_TOOL_CALLS} 次）"}
+                convo.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps(limit_err, ensure_ascii=False),
+                    }
+                )
+                continue
+
+            trace_item: dict[str, Any] = {
+                "id": call_id,
+                "name": tool_name,
+                "label": tools_mod.TOOL_LABELS.get(tool_name, tool_name),
+                "status": "running",
+                "arguments": _parse_args_preview(raw_args),
+                "result_preview": "",
+                "started_at": _now_iso(),
+                "finished_at": None,
+                "duration_ms": 0,
+            }
+            trace_entries.append(trace_item)
+            await _emit()
+
+            t0 = time.monotonic()
+            result = await tools_mod.execute_tool(tool_ctx, tool_name, raw_args)
+            duration_ms = max(1, int((time.monotonic() - t0) * 1000))
+
+            failed = bool(
+                result.get("error")
+                or (result.get("ok") is False and result.get("validation_errors"))
+            )
+            trace_item["status"] = "error" if failed else "done"
+            trace_item["finished_at"] = _now_iso()
+            trace_item["duration_ms"] = duration_ms
+            trace_item["result_preview"] = tools_mod.summarize_tool_result(
+                tool_name, result
+            )
+            await _emit()
+
+            convo.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                }
+            )
+
+        if stopped:
+            break
+
+    raw_joined = "\n\n".join(content_chunks).strip()
+    body, suggestions = _extract_suggestions(raw_joined)
+
+    # 优先使用工具明确暂存的方案；若模型未调工具但仍退化吐出 plan_json，兜底解析。
+    if tool_ctx.staged_plan is not None:
+        return HarnessResult(
+            kind="plan",
+            content=body or str(tool_ctx.staged_plan.get("narrative") or ""),
+            reasoning=reasoning_buf,
+            tool_calls=trace_entries,
+            plan_data=tool_ctx.staged_plan,
+            issues=list(tool_ctx.staged_issues),
+            suggestions=[],
+            stopped=stopped,
+        )
+
+    if "```plan_json" in raw_joined or "[MODE:PLAN]" in raw_joined:
+        parser = plan_mod.StreamModeParser()
+        parser.feed(raw_joined)
+        parser.finish()
+        if parser.mode == "plan" and parser.plan_json:
+            raw = llm.extract_json(parser.plan_json)
+            if isinstance(raw, dict):
+                raw.setdefault("mode", "plan")
+                cleaned_visible = parser.visible_text.strip()
+                if cleaned_visible:
+                    raw.setdefault("reply", cleaned_visible)
+            plan_data, issues = plan_mod.normalize_plan(
+                raw, tool_ctx.project_context, tool_ctx.user_message
+            )
+            if plan_data.get("mode") == "plan" and (plan_data.get("steps") or []):
+                return HarnessResult(
+                    kind="plan",
+                    content=parser.visible_text.strip() or body,
+                    reasoning=reasoning_buf,
+                    tool_calls=trace_entries,
+                    plan_data=plan_data,
+                    issues=issues,
+                    suggestions=[],
+                    stopped=stopped,
+                )
+
+    return HarnessResult(
+        kind="chat",
+        content=body,
+        reasoning=reasoning_buf,
+        tool_calls=trace_entries,
+        suggestions=suggestions,
+        stopped=stopped,
+    )

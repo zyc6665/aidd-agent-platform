@@ -21,6 +21,8 @@ from typing import Any
 from app.agent.context import classify_stage
 
 MAX_STEPS = 6
+PLATFORM_BRAND_NAME = "先声药业 AI 药物研发平台"
+MAX_PROMPT_CONTEXT_CHARS = 254_000
 
 # 平台里跑药物发现主流程常用的四个默认工具；只在模型未给出可用计划时兜底。
 DEFAULT_TOOL_BY_STAGE = {
@@ -62,27 +64,33 @@ STAGES = [
     },
 ]
 
-SYSTEM_PROMPT = """你是「中国医药 AIDD 平台」里的药物发现智能体。你每次回复只能选择一种模式，并且必须以模式标签开头：
+SYSTEM_PROMPT = (
+    f"你是「{PLATFORM_BRAND_NAME}」里的药物发现智能体。"
+    """你每次回复只能选择一种模式，并且首行第一字符必须直接以模式标签开头（禁止在标签前添加「模式一」「模式二」「【】」等任何文字或符号）：
 
-【模式一 [MODE:CHAT]】用户在提问、寒暄、讨论思路、问某个工具/产物是什么，或追问已有结果——直接输出 Markdown 回答，不要给执行计划。
-【模式二 [MODE:PLAN]】用户希望你真正去算东西（预测结构、找口袋、生成分子、算 ADMET、做对接等）——先写 1~3 句中文方案说明，然后输出一个 ```plan_json 代码块，块内是可执行的工具链 JSON。
+对话模式：首行直接以 [MODE:CHAT] 开头。适用于提问、寒暄、讨论思路、问某个工具/产物是什么，或追问已有结果——直接输出 Markdown 回答，不要给执行计划。
+方案模式：首行直接以 [MODE:PLAN] 开头。适用于希望你真正去算东西（预测结构、找口袋、生成分子、算 ADMET、做对接等）——在 [MODE:PLAN] 后先写 1~3 句中文方案说明，然后输出一个 ```plan_json 代码块，块内是可执行的工具链 JSON。
 
 硬性规则：
-- 只能用「可用工具」里列出的 tool_slug，不能臆造工具名；没有合适工具就说明原因并改用 CHAT。
+- 只能用「可用工具」里列出的 tool_slug，不能臆造工具名；没有合适工具就说明原因并改用 [MODE:CHAT]。
 - 每个参数必须来自该工具的参数列表，拿不准就不给（留空对象 {}）。
 - 步骤按数据流顺序排列，前一步的产物会按类型自动接到后一步；需要多个分子生成分支时才拆多步。
 - 不要编造文件路径、artifact id、任务 id、耗时。
-- plan_json 代码块之外不要再输出 JSON；CHAT 模式不要输出 JSON。"""
+- ```plan_json 代码块之外不要再输出 JSON；[MODE:CHAT] 模式不要输出 plan_json。"""
+)
 
 PLAN_PROTOCOL = """【单次回复协议（必须遵守）】
-1. 普通对话：[MODE:CHAT] 后直接写 Markdown。若给出可继续点击的建议，在正文末尾另起一行输出：
+1. 禁止在标签外包一层括号或中文前缀（正确：`[MODE:PLAN] 说明...`，错误：`【模式二 [MODE:PLAN]】...`）。
+2. 普通对话：首行直接写 `[MODE:CHAT]` 后接 Markdown。若给出可继续点击的建议，在正文末尾另起一行输出：
 [SUGGESTIONS] ["建议一", "建议二"]
-2. 需要执行工具链：[MODE:PLAN] 后先写中文方案说明，再输出 ```plan_json 代码块，块内严格是：
-{"intent": "...", "protein_id": "uuid 或 null", "steps": [{"key": "step1", "tool_slug": "...", "title": "...", "detail": "...", "params": {}}]}
-3. tool_slug 只能取「可用工具」里出现过的值，否则该步骤会被丢弃；不要臆造工具。
-4. 只给 protein_id：需要蛋白序列的步骤（如结构预测），平台会按 protein_id 自动注入完整序列，
+3. 需要执行工具链：首行直接写 `[MODE:PLAN]` 后接中文方案说明，再输出 ```plan_json 代码块，块内严格是：
+{"mode": "plan", "intent": "...", "protein_id": "uuid 或 null", "steps": [{"key": "step1", "tool_slug": "...", "title": "...", "detail": "...", "params": {}}]}
+4. tool_slug 只能取「可用工具」里出现过的值，否则该步骤会被丢弃；不要臆造工具。
+5. 只给 protein_id：需要蛋白序列的步骤（如结构预测），平台会按 protein_id 自动注入完整序列，
    不要在 params 里写 sequence；params 只放该工具参数 schema 允许的键（如 sampling_steps、n_samples）。
-5. 上游产物自动按语义类型传给下游（结构→口袋→分子表→ADMET），不需要你写文件路径。
+6. 上游产物自动按语义类型传给下游（结构→口袋→分子表→ADMET），不需要你写文件路径。
+7. protein_id 必须属于用户点名的靶点：先按 targets 的 name / gene_name / uniprot_id 匹配，
+   再取该靶点下的 protein；用户没点名时才用默认靶点。不要因为蛋白条数多就随便挑一个。
 """
 
 PLAN_SHAPE = {
@@ -140,6 +148,15 @@ class StreamModeParser:
     MODE_TAG_CHAT = "[MODE:CHAT]"
     MODE_TAG_PLAN = "[MODE:PLAN]"
     SUGGESTIONS_MARKER = "[SUGGESTIONS]"
+    PLAN_FENCE_MARKER = "```plan_json"
+    _WRAPPED_MODE_RE = re.compile(
+        r"^[\s\*#_`>\-【\[（(]*(?:模式[一二12]\s*[：:\- ]*)?\[mode:(chat|plan)\](?:\s*[】\]）)\*_：:\-]+)?",
+        re.I,
+    )
+    _DECORATION_HEAD_RE = re.compile(
+        r"^[\s\*#_`>\-【\[（(]*(?:模|模式|模式[一二12])?[\s：:\-【\[（(]*$",
+        re.I,
+    )
 
     def __init__(self) -> None:
         self.mode: str | None = None  # chat | plan
@@ -172,21 +189,23 @@ class StreamModeParser:
         if self.mode is None:
             stripped = self._head.lstrip()
             self._head = ""
+            wrapped = self._WRAPPED_MODE_RE.match(stripped)
+            if wrapped:
+                self.mode = wrapped.group(1).lower()
+                rest = stripped[wrapped.end() :].lstrip()
+                return self._finish_dispatch_rest(rest)
             if stripped.startswith("{"):
                 self.mode = "plan"
                 self._in_json = True
                 return self._feed_plan_json(stripped)
             self.mode = "chat"
-            self.visible_text += stripped
-            return stripped
+            emitted = self._feed_chat(stripped)
+            emitted += self._flush_chat_end()
+            self._promote_embedded_plan_from_visible()
+            return emitted
         if self.mode == "chat":
-            tail = self._chat_buffer
-            self._chat_buffer = ""
-            if self._in_suggestions:
-                self._suggestion_buffer += tail
-                self.suggestions = self._parse_suggestions(self._suggestion_buffer)
-                return ""
-            self.visible_text += tail
+            tail = self._flush_chat_end()
+            self._promote_embedded_plan_from_visible()
             return tail
         if self._in_json:
             if self._json_buffer:
@@ -198,7 +217,70 @@ class StreamModeParser:
         self.visible_text += tail
         return tail
 
+    def _finish_dispatch_rest(self, rest: str) -> str:
+        if self.mode == "chat":
+            emitted = self._feed_chat(rest)
+            emitted += self._flush_chat_end()
+            self._promote_embedded_plan_from_visible()
+            return emitted
+        emitted = self._feed_plan(rest)
+        if self._in_json:
+            if self._json_buffer:
+                self.plan_json = self._json_buffer.strip()
+                self._json_buffer = ""
+            return emitted
+        tail = self._pending
+        self._pending = ""
+        self.visible_text += tail
+        return emitted + tail
+
+    def _flush_chat_end(self) -> str:
+        tail = self._chat_buffer
+        self._chat_buffer = ""
+        if self._in_suggestions:
+            self._suggestion_buffer += tail
+            self.suggestions = self._parse_suggestions(self._suggestion_buffer)
+            return ""
+        self.visible_text += tail
+        return tail
+
+    def _promote_embedded_plan_from_visible(self) -> None:
+        """兜底：chat 模式下仍残留 ```plan_json 块时，剥离源码并切为 plan。"""
+        if self.mode != "chat" or not self.visible_text:
+            return
+        match = re.search(r"```plan_json\b\s*(.*?)```", self.visible_text, re.I | re.S)
+        if match is None:
+            match = re.search(r"```plan_json\b\s*(.*)$", self.visible_text, re.I | re.S)
+        if match is None:
+            return
+        self.plan_json = match.group(1).strip()
+        self._json_closed = True
+        before = self.visible_text[: match.start()].rstrip()
+        before = self._WRAPPED_MODE_RE.sub("", before).lstrip()
+        self.visible_text = before
+        self.mode = "plan"
+
     # --------------------------------------------------------------- mode
+    @classmethod
+    def _waiting_wrapped_mode(cls, stripped: str) -> bool:
+        if "\n" in stripped or len(stripped) >= 36:
+            return False
+        if cls._DECORATION_HEAD_RE.match(stripped):
+            return True
+        prefix_match = re.match(
+            r"^[\s\*#_`>\-【\[（(]*(?:模式[一二12]\s*[：:\- ]*)?(.*)$",
+            stripped,
+        )
+        if not prefix_match:
+            return False
+        tail = prefix_match.group(1).lower()
+        if not tail:
+            return True
+        return any(
+            tag.startswith(tail)
+            for tag in (cls.MODE_TAG_CHAT.lower(), cls.MODE_TAG_PLAN.lower())
+        )
+
     def _detect_mode(self) -> str:
         while True:
             stripped = self._head.lstrip()
@@ -218,6 +300,20 @@ class StreamModeParser:
                 if tag_lower.startswith(lowered):
                     # 还在收模式标签，继续等
                     return ""
+            wrapped = self._WRAPPED_MODE_RE.match(stripped)
+            if wrapped:
+                # 诸如「【模式二 [MODE:PLAN]」：等右括号「】」到达后再切入正文，避免把「】」漏给用户。
+                if (
+                    stripped.startswith("【")
+                    and "】" not in stripped[: wrapped.end()]
+                    and wrapped.end() == len(stripped)
+                    and len(stripped) < 40
+                ):
+                    return ""
+                self.mode = wrapped.group(1).lower()
+                self._head = ""
+                rest = stripped[wrapped.end() :].lstrip()
+                return self._feed_chat(rest) if self.mode == "chat" else self._feed_plan(rest)
             if stripped.startswith("```"):
                 result = self._detect_fence(stripped)
                 if result is None:
@@ -229,6 +325,8 @@ class StreamModeParser:
                 self._head = ""
                 self._in_json = True
                 return self._feed_plan_json(stripped)
+            if self._waiting_wrapped_mode(stripped):
+                return ""
             self.mode = "chat"
             self._head = ""
             return self._feed_chat(stripped)
@@ -256,15 +354,33 @@ class StreamModeParser:
             self._suggestion_buffer += self._chat_buffer
             self._chat_buffer = ""
             return ""
-        index = self._chat_buffer.upper().find(self.SUGGESTIONS_MARKER.upper())
-        if index >= 0:
-            visible = self._chat_buffer[:index].rstrip()
-            self._suggestion_buffer = self._chat_buffer[index + len(self.SUGGESTIONS_MARKER):]
+        lowered = self._chat_buffer.lower()
+        sugg_idx = lowered.find(self.SUGGESTIONS_MARKER.lower())
+        plan_idx = lowered.find(self.PLAN_FENCE_MARKER.lower())
+        if plan_idx >= 0 and (sugg_idx == -1 or plan_idx < sugg_idx):
+            before = self._chat_buffer[:plan_idx].rstrip()
+            before = self._WRAPPED_MODE_RE.sub("", before).lstrip()
+            rest = self._chat_buffer[plan_idx + len(self.PLAN_FENCE_MARKER) :]
+            if rest.startswith("\r\n"):
+                rest = rest[2:]
+            elif rest.startswith("\n"):
+                rest = rest[1:]
+            self.visible_text += before
+            self._chat_buffer = ""
+            self.mode = "plan"
+            self._in_json = True
+            return before + self._feed_plan_json(rest)
+        if sugg_idx >= 0:
+            visible = self._chat_buffer[:sugg_idx].rstrip()
+            self._suggestion_buffer = self._chat_buffer[sugg_idx + len(self.SUGGESTIONS_MARKER) :]
             self._chat_buffer = ""
             self._in_suggestions = True
             self.visible_text += visible
             return visible
-        hold = self._partial_suffix(self._chat_buffer, self.SUGGESTIONS_MARKER)
+        hold = max(
+            self._partial_suffix(self._chat_buffer, self.SUGGESTIONS_MARKER),
+            self._partial_suffix(self._chat_buffer, self.PLAN_FENCE_MARKER),
+        )
         if hold:
             visible = self._chat_buffer[:-hold]
             self._chat_buffer = self._chat_buffer[-hold:]
@@ -407,6 +523,31 @@ def _format_context_refs(context_refs: list[dict[str, Any]] | None) -> str:
     return "\n".join(lines)
 
 
+def _compact_tools_for_prompt(raw_tools: Any) -> list[dict[str, Any]]:
+    """精简提示词里的工具目录，避免冗长 UI Schema 挤占靶点、蛋白与产物上下文。"""
+    if not isinstance(raw_tools, list):
+        return []
+    compacted: list[dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {
+            "slug": item.get("slug"),
+            "name": item.get("name"),
+            "stage": item.get("stage"),
+            "description": str(item.get("description") or "")[:120],
+            "params": item.get("params") or [],
+        }
+        if item.get("required"):
+            entry["required"] = item.get("required")
+        if item.get("input_types"):
+            entry["input_types"] = item.get("input_types")
+        if item.get("output_types"):
+            entry["output_types"] = item.get("output_types")
+        compacted.append(entry)
+    return compacted
+
+
 def build_prompt(
     context: dict[str, Any],
     user_message: str,
@@ -419,10 +560,10 @@ def build_prompt(
     ``context_refs`` 为用户在输入框里 @ 引用的项目对象，放在最前面强提醒，
     避免被超长的项目上下文淹没。
     """
-    # 顺序很重要：可用工具必须排在最前面。早前把「可用工具」放在末尾再整体截断，
-    # 项目里产物一多就会把它截掉，模型看不到工具清单、误判「平台没有口袋预测工具」。
+    # 顺序很重要：可用工具必须排在最前面；同时对工具字段做紧凑化并给足 254K 字符预算，
+    # 避免项目靶点、蛋白、已有产物与最近任务被截断。
     compact = {
-        "可用工具（tool_slug 只能取这里的值）": context.get("tools"),
+        "可用工具（tool_slug 只能取这里的值）": _compact_tools_for_prompt(context.get("tools")),
         "项目": context.get("project"),
         "靶点": context.get("targets"),
         "蛋白（只需给 protein_id，序列由平台注入）": context.get("proteins"),
@@ -436,7 +577,9 @@ def build_prompt(
         user_parts.append("【用户本次显式引用的上下文（最高优先级）】\n" + ref_block)
     user_parts.append(
         "【项目上下文（来自平台数据库，可直接作为上下文引用）】\n"
-        + json.dumps(compact, ensure_ascii=False, indent=1)[:26000]
+        + json.dumps(compact, ensure_ascii=False, separators=(",", ":"))[
+            :MAX_PROMPT_CONTEXT_CHARS
+        ]
     )
     user_parts.append(PLAN_PROTOCOL)
     if results:
@@ -451,12 +594,16 @@ def build_prompt(
     return messages
 
 
-CHAT_SYSTEM_PROMPT = """你是「中国医药 AIDD 平台」里的药物发现智能体，用中文简洁回答用户。
-你可以看到当前项目的靶点、蛋白、已有产物和平台可用工具；如果消息里给了「本会话已经跑出来的结果」，
+CHAT_SYSTEM_PROMPT = (
+    f"你是「{PLATFORM_BRAND_NAME}」里的药物发现智能体，用中文简洁回答用户。\n"
+    """你可以看到当前项目的靶点、蛋白、已有产物和平台可用工具；如果消息里给了「本会话已经跑出来的结果」，
 要直接引用其中的指标、表格行列数和具体数值做分析（例如分子数、置信度、ADMET 列名与取值），不要说看不到。
 不要编造文件路径、任务 id 或不存在的产物；不确定就直说。回答控制在 300 字以内，可用短列表。"""
+)
 
-SUMMARY_SYSTEM_PROMPT = """你是「中国医药 AIDD 平台」的科研总结专家。请基于智能体工作流各步骤的真实产出，写一份专业、克制的 AIDD 科研总结报告，必须包含：
+SUMMARY_SYSTEM_PROMPT = (
+    f"你是「{PLATFORM_BRAND_NAME}」的科研总结专家。"
+    """请基于智能体工作流各步骤的真实产出，写一份专业、克制的 AIDD 科研总结报告，必须包含：
 1. 靶点结构评估：结构置信度、pLDDT、pTM 的解读与可信度判断；
 2. 口袋评估：口袋数量/残基覆盖与成药性；
 3. 候选分子概览：候选分子数量、代表性分子与筛选建议；
@@ -464,6 +611,7 @@ SUMMARY_SYSTEM_PROMPT = """你是「中国医药 AIDD 平台」的科研总结�
 5. 下一步建议：2~3 条可执行建议。
 不要编造数据；只使用下面给出的真实步骤结果。报告末尾另起一行输出可一键追问/执行的建议：
 [SUGGESTIONS] ["建议一", "建议二"]"""
+)
 
 
 def build_summary_prompt(
@@ -802,6 +950,38 @@ def _clean_steps(raw_steps: Any, catalog: dict[str, dict[str, Any]], issues: lis
     return steps
 
 
+def match_protein_by_message(context: dict[str, Any], user_message: str) -> str | None:
+    """按用户点名的靶点/蛋白，确定性地挑 protein_id。
+
+    LLM 常在多靶点项目里挑错蛋白（例如项目里同时有凝血酶和 RIPK1 时选了凝血酶），
+    这里是后端规则兜底：先按靶点的 name / gene_name / uniprot_id 命中，再按蛋白名命中。
+    """
+    msg = (user_message or "").lower()
+    if not msg:
+        return None
+    proteins = context.get("proteins") or []
+    targets = context.get("targets") or []
+    for target in targets:
+        keys = [target.get("name"), target.get("gene_name"), target.get("uniprot_id")]
+        hit = next(
+            (str(k).strip() for k in keys if k and len(str(k).strip()) >= 3 and str(k).strip().lower() in msg),
+            None,
+        )
+        if not hit:
+            continue
+        for protein in proteins:
+            if protein.get("target_name") == target.get("name"):
+                return protein.get("protein_id")
+        for protein in proteins:
+            if protein.get("target_id") and protein.get("target_id") == target.get("id"):
+                return protein.get("protein_id")
+    for protein in proteins:
+        name = str(protein.get("name") or "").strip()
+        if len(name) >= 3 and name.lower() in msg:
+            return protein.get("protein_id")
+    return None
+
+
 def normalize_plan(
     raw: dict[str, Any] | None, context: dict[str, Any], user_message: str = ""
 ) -> tuple[dict[str, Any], list[str]]:
@@ -819,8 +999,20 @@ def normalize_plan(
             return fallback, issues
         return {"mode": "chat", "reply": "我在，但这次没能生成回复，请再说一次。", "intent": "", "protein_id": None, "steps": []}, issues
 
-    mode = "plan" if str(raw.get("mode") or "").strip().lower() == "plan" else "chat"
+    raw_mode = str(raw.get("mode") or "").strip().lower()
+    raw_steps = raw.get("steps")
+    # 有的模型不写 mode，只给 steps；不能因此把它当成闲聊（会把整条流水线丢掉）。
+    has_steps = isinstance(raw_steps, list) and len(raw_steps) > 0
+    if raw_mode == "plan":
+        mode = "plan"
+    elif raw_mode == "chat":
+        mode = "chat"
+    else:
+        mode = "plan" if has_steps else "chat"
     reply = str(raw.get("reply") or raw.get("narrative") or "").strip()
+    # 去掉模型偶尔带出来的「（模式：PLAN）」或「【模式二 [MODE:PLAN]】」之类前缀
+    reply = StreamModeParser._WRAPPED_MODE_RE.sub("", reply).strip()
+    reply = re.sub(r"^[（(]\s*模式\s*[:：]\s*[A-Za-z]+\s*[）)]\s*", "", reply).strip()
 
     if mode == "chat":
         if not reply:
@@ -841,6 +1033,11 @@ def normalize_plan(
     if protein_id and protein_id not in {item["protein_id"] for item in proteins}:
         issues.append("模型选择的 protein_id 不在本项目内，已改用默认蛋白")
         protein_id = None
+    matched_protein = match_protein_by_message(context, user_message)
+    if matched_protein and matched_protein != protein_id:
+        if protein_id:
+            issues.append("你点名的靶点与模型选的蛋白不一致，已按你点名的靶点校正")
+        protein_id = matched_protein
     if not protein_id and proteins:
         protein_id = proteins[0].get("protein_id")
 
