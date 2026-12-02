@@ -22,4 +22,26 @@ describe('docking pose catalog helpers', () => {
     expect(poses).toHaveLength(1)
     expect(poses[0]).toMatchObject({ pose_id: 'mol,one', rank: 1, minimized_affinity: -8.2, cnn_score: 0.7, __recordIndex: 0 })
   })
+  it('resolves duplicate molecule_ids via disambiguated pose_id and falls back by ordinal for legacy SDFs', () => {
+    const withPoseId = dockingPosesFromCsv(
+      'molecule_id,pose_id,smiles,rank,passes,minimized_affinity\ndup,dup#1,CCO,2,true,-5.0\ndup,,CC,,false,\ndup,dup#3,CCC,1,true,-7.0',
+      ['dup#1', 'dup#3']
+    )
+    expect(withPoseId).toMatchObject([
+      { pose_id: 'dup#1', rank: 2, __recordIndex: 0 },
+      { pose_id: 'dup#3', rank: 1, __recordIndex: 1 },
+    ])
+    const catalog = sortDockingPoseCatalog(withPoseId)
+    expect(resolveDockingPose(catalog, 'pose-1')?.pose.pose_id).toBe('dup#3')
+    expect(resolveDockingPose(catalog, 'pose-2')?.pose.pose_id).toBe('dup#1')
+
+    const legacyDuplicate = dockingPosesFromCsv(
+      'molecule_id,smiles,rank,passes,minimized_affinity\ndup,CCO,2,true,-5.0\ndup,CCC,1,true,-7.0',
+      ['dup', 'dup']
+    )
+    expect(legacyDuplicate).toMatchObject([
+      { pose_id: 'dup', rank: 2, __recordIndex: 0 },
+      { pose_id: 'dup', rank: 1, __recordIndex: 1 },
+    ])
+  })
 })

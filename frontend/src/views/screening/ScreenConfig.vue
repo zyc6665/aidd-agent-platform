@@ -45,6 +45,7 @@ import { formatAtomIndices, parseAtomIndices, type FragmentMolecule } from '@/do
 import { parseAndNormalizeLigandUpload } from '@/domain/molecules/ligand-upload'
 import {
   extractProteinHetatmPocketGeometry,
+  parsePocketGeometry,
   parseReferenceLigandGeometry,
   type PocketGeometry
 } from '@/domain/pockets/pocket-geometry'
@@ -432,7 +433,8 @@ const vinaPocketId = ref<string>()
 const canEncodePocketCoordinate = (value: number | null): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= vinaPocketBounds.min && value <= vinaPocketBounds.max
 const vinaPocketValues = computed(() => vinaPocketAxes.map(axis => vinaPocketCoordinates[axis]))
-const vinaPocketInvalid = computed(() => !pocketFile.value && vinaPocketValues.value.some(value => value != null) &&
+const vinaPocketInvalid = computed(() => (dockingEngine.value === 'gnina' || !pocketFile.value) &&
+  vinaPocketValues.value.some(value => value != null) &&
   !vinaPocketValues.value.every(canEncodePocketCoordinate))
 const vinaPocketReady = computed(() => Boolean(pocketFile.value) || vinaPocketValues.value.every(canEncodePocketCoordinate))
 /** GNINA 的坐标只能通过 params 提交，口袋 PDB 不会进入 binding_pocket 槽。 */
@@ -440,8 +442,10 @@ const gninaCenterReady = computed(() => vinaPocketValues.value.every(canEncodePo
 /** GNINA 常规对接（非模板对接）必须显式给出对接盒中心。 */
 const isGninaDock = computed(() => dockingEngine.value === 'gnina' && !isTemplateDock.value)
 const vinaPocketSequence = useRequestSequence()
+const pocketUploadSequence = useRequestSequence()
 
 function clearVinaPocket(): void {
+  pocketUploadSequence.next()
   pocketFile.value = null
   pocketName.value = ''
   vinaPocketId.value = undefined
@@ -746,8 +750,22 @@ async function handleReceptorUpload(file: File): Promise<boolean> {
 
 function handlePocketUpload(file: File): boolean {
   clearVinaPocket()
+  const seq = pocketUploadSequence.next()
   pocketFile.value = file
   pocketName.value = file.name
+  const lower = file.name.toLowerCase()
+  if (lower.endsWith('.pdb') || lower.endsWith('.ent')) {
+    void file.text().then(text => {
+      if (!pocketUploadSequence.isCurrent(seq) || pocketFile.value !== file) return
+      const geometry = parsePocketGeometry(text)
+      if (!geometry) return
+      vinaPocketCoordinates.x = Number(geometry.center.x.toFixed(2))
+      vinaPocketCoordinates.y = Number(geometry.center.y.toFixed(2))
+      vinaPocketCoordinates.z = Number(geometry.center.z.toFixed(2))
+    }).catch(() => {
+      // 口袋 PDB 解析失败不影响文件选择，用户仍可手动填写对接中心。
+    })
+  }
   return false
 }
 
@@ -1589,7 +1607,7 @@ const visibleParamFields = computed(() =>
                 :max="vinaPocketBounds.max"
                 :placeholder="axis.toUpperCase()"
                 :aria-label="t(`modelParams.labels.center_${axis}`)"
-                :disabled="submitting || Boolean(pocketFile)"
+                :disabled="submitting || (dockingEngine !== 'gnina' && Boolean(pocketFile))"
                 :status="vinaPocketInvalid ? 'error' : undefined"
                 style="width: 100%"
                 @change="vinaPocketId = undefined"

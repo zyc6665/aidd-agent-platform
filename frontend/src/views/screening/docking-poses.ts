@@ -3,12 +3,17 @@ import { parseCsvPreview } from '@/domain/tasks/csv-result'
 
 export function dockingPosesFromCsv(csvText: string, sdfTitles: readonly string[]): PoseMetadata[] {
   const { rows } = parseCsvPreview(csvText)
-  return rows.flatMap(row => {
+  const passing = rows.flatMap(row => {
     const rank = Number(row.rank)
     if (row.passes?.trim().toLowerCase() !== 'true' || !Number.isInteger(rank) || rank <= 0) return []
-    const moleculeId = (row.molecule_id || row.pose_id || `pose-${rank}`).trim()
-    return [{
-      pose_id: moleculeId,
+    return [{ row, rank }]
+  })
+  const canFallbackByOrder = passing.length > 0 && passing.length === sdfTitles.length
+  return passing.map(({ row, rank }, ordinal) => {
+    const poseId = (row.pose_id || row.molecule_id || `pose-${rank}`).trim()
+    const matchedIndex = findUniquePoseByTitle(sdfTitles, poseId)
+    return {
+      pose_id: poseId,
       rank,
       docking_score: metric(row.docking_score),
       rmsd_lb: metric(row.rmsd_lb),
@@ -18,8 +23,8 @@ export function dockingPosesFromCsv(csvText: string, sdfTitles: readonly string[
       cnn_score: metric(row.cnn_score),
       cnn_affinity: metric(row.cnn_affinity),
       core_rmsd: metric(row.core_rmsd),
-      __recordIndex: findUniquePoseByTitle(sdfTitles, moleculeId) ?? -1,
-    } as PoseMetadata & { __recordIndex: number }]
+      __recordIndex: matchedIndex ?? (canFallbackByOrder ? ordinal : -1),
+    } as PoseMetadata & { __recordIndex: number }
   })
 }
 

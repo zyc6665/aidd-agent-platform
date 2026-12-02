@@ -2768,7 +2768,7 @@ export default {
       vinaPocketCenterHint: '可选择已保存的口袋、输入中心坐标（Å）或上传口袋 PDB；Vina 需要明确的对接中心。',
       gninaPocketCenter: '对接中心 (Å)',
       gninaPocketCenterHint: 'GNINA 常规对接需要完整的 X/Y/Z 对接中心；口袋 PDB 不会上传到 binding_pocket 槽，请直接填写坐标。',
-      gninaPocketFileIgnored: 'GNINA 模式不会把口袋 PDB 上传到 binding_pocket 槽，只会使用 X/Y/Z 中心坐标。请填写对接中心。',
+      gninaPocketFileIgnored: 'GNINA 模式不会上传口袋 PDB 文件，已尝试提取几何质心回填下方 X/Y/Z 坐标，可微调后提交。',
       gninaDockCenterRequired: 'GNINA 对接需要完整的 X/Y/Z 对接中心。',
       templatePocketCenterHint: '模板对接可留空：GNINA 将用模板配体自动定盒；也可填写 X/Y/Z 中心坐标覆盖。口袋 PDB 不会上传到 binding_pocket 槽。',
       singleVinaPocketRequired: '单分子 Vina 对接必须指定口袋文件或完整的 X/Y/Z 中心坐标。',

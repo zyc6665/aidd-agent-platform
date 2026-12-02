@@ -1134,4 +1134,68 @@ describe('ScreenConfig input sources', () => {
     expect(wrapper.find('[data-testid="screening-gnina-cnn-scoring"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="screening-gnina-unavailable"]').exists()).toBe(true)
   })
+
+  it('GNINA 上传口袋 PDB 自动提取质心回填坐标并允许继续编辑与提交', async () => {
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    submitToolTaskMock.mockResolvedValue({ id: 'task-gnina-pocket-centroid' })
+
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const uploads = wrapper.findAllComponents(AUploadStub)
+    await (uploads[0]!.props('beforeUpload') as (f: File) => Promise<boolean>)(
+      makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
+    )
+    const vm = wrapper.vm as unknown as {
+      ligandSource: string
+      inlineText: string
+      vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+    }
+    vm.ligandSource = 'inline'
+    vm.inlineText = 'CCO\tethanol'
+    await flushPromises()
+
+    // 未填中心前不可提交
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeDefined()
+
+    // 上传口袋 PDB（两原子质心为 (10, 20, 30)）
+    const pocketUpload = uploads[uploads.length - 1]!
+    const pocketPdb = [
+      'ATOM      1  CA  GLY A   1       8.000  18.000  28.000  1.00  0.00           C',
+      'ATOM      2  CA  GLY A   2      12.000  22.000  32.000  1.00  0.00           C',
+      'END'
+    ].join('\n')
+    ;(pocketUpload.props('beforeUpload') as (f: File) => boolean)(makeTextFile('pocket.pdb', pocketPdb))
+    await flushPromises()
+
+    expect(vm.vinaPocketCoordinates).toEqual({ x: 10, y: 20, z: 30 })
+    expect(wrapper.find('[data-testid="screening-gnina-pocket-file-ignored"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screening-gnina-center-required"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeUndefined()
+
+    // GNINA 下坐标输入框保持可编辑，微调后提交只传 params.center_* 不上传 pocket.pdb
+    vm.vinaPocketCoordinates.x = 11.5
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      params: Record<string, unknown>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.params).toMatchObject({ center_x: 11.5, center_y: 20, center_z: 30 })
+    expect(payload.standardInputUploads).not.toHaveProperty('binding_pocket')
+  })
 })

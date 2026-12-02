@@ -1277,6 +1277,7 @@ def main() -> int:
     for index, (molecule_id, molecule) in enumerate(ligands, start=1):
         row: Dict[str, Any] = {
             "molecule_id": molecule_id,
+            "pose_id": "",
             "smiles": smiles_of(molecule),
             "mode": mode,
             "minimized_affinity": "",
@@ -1378,6 +1379,25 @@ def main() -> int:
             row["error"] = str(exc)[:500]
         rows.append(row)
 
+    # Assign a unique pose_id per kept pose so 3D viewers can resolve duplicate molecule_ids.
+    kept_id_counts: Dict[str, int] = {}
+    for index in kept_poses:
+        mol_id = str(rows[index - 1]["molecule_id"])
+        kept_id_counts[mol_id] = kept_id_counts.get(mol_id, 0) + 1
+    used_pose_ids: set[str] = set()
+    for index, pose_mol in kept_poses.items():
+        row = rows[index - 1]
+        mol_id = str(row["molecule_id"])
+        pose_id = mol_id if kept_id_counts.get(mol_id, 0) == 1 else f"{mol_id}#{index}"
+        suffix = 2
+        while pose_id in used_pose_ids:
+            pose_id = f"{mol_id}#{index}_{suffix}"
+            suffix += 1
+        used_pose_ids.add(pose_id)
+        row["pose_id"] = pose_id
+        pose_mol.SetProp("_Name", pose_id)
+        pose_mol.SetProp("pose_id", pose_id)
+
     poses_path = output_dir / "artifacts" / "docked_poses.sdf"
     from rdkit import Chem
 
@@ -1391,6 +1411,7 @@ def main() -> int:
                 row = rows[index - 1]
                 row["error"] = f"pose_write_failed: {exc}"[:500]
                 row["passes"] = "false"
+                row["pose_id"] = ""
     finally:
         pose_writer.close()
     if not poses_path.is_file():
@@ -1411,6 +1432,7 @@ def main() -> int:
     table_path = output_dir / "artifacts" / "docking_results.csv"
     fieldnames = [
         "molecule_id",
+        "pose_id",
         "smiles",
         "mode",
         "minimized_affinity",

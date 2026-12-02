@@ -549,11 +549,17 @@ def test_main_keeps_distinct_poses_for_duplicate_molecule_ids(tmp_path, monkeypa
     assert gnina.main() == 0
     poses = list(Chem.SDMolSupplier(str(output / "artifacts" / "docked_poses.sdf")))
     assert [pose.GetProp("molecule_id") for pose in poses] == ["duplicate", "duplicate"]
+    assert [pose.GetProp("_Name") for pose in poses] == ["duplicate#1", "duplicate#3"]
+    assert [pose.GetProp("pose_id") for pose in poses] == ["duplicate#1", "duplicate#3"]
     assert [Chem.MolToSmiles(pose) for pose in poses] == ["CCO", "CCC"]
     assert [float(pose.GetProp("minimizedAffinity")) for pose in poses] == [-5.0, -7.0]
     with (output / "artifacts" / "docking_results.csv").open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
-    assert [(row["passes"], row["rank"]) for row in rows] == [("true", "2"), ("false", ""), ("true", "1")]
+    assert [(row["passes"], row["rank"], row["pose_id"]) for row in rows] == [
+        ("true", "2", "duplicate#1"),
+        ("false", "", ""),
+        ("true", "1", "duplicate#3"),
+    ]
 
 
 def test_gnina_dockerfile_uses_vendored_libtorch_and_runtime_libraries():

@@ -2789,7 +2789,7 @@ export default {
       vinaPocketCenterHint: 'Select a stored pocket, enter its center in Å, or upload a pocket PDB. Vina requires an explicit docking center.',
       gninaPocketCenter: 'Docking center (Å)',
       gninaPocketCenterHint: 'GNINA docking needs complete X/Y/Z center coordinates. A pocket PDB is not uploaded to the binding_pocket slot; enter the center directly.',
-      gninaPocketFileIgnored: 'GNINA does not upload a pocket PDB to the binding_pocket slot; only the X/Y/Z center is used. Enter the docking center.',
+      gninaPocketFileIgnored: 'GNINA does not upload a pocket PDB file; its geometric centroid is extracted into X/Y/Z below and can be adjusted before submitting.',
       gninaDockCenterRequired: 'GNINA docking requires complete X/Y/Z center coordinates.',
       templatePocketCenterHint: 'Optional for template docking: GNINA derives the box from the template ligand, or you can override it with X/Y/Z center coordinates. A pocket PDB is not uploaded to the binding_pocket slot.',
       singleVinaPocketRequired: 'Single-ligand Vina docking requires a pocket file or complete X/Y/Z center coordinates.',
