@@ -673,6 +673,13 @@ const workflowSingleLabel = computed(() =>
     ? t('screening.config.workflowSingleGeneric')
     : t('screening.config.workflowSingleVina')
 )
+const workflowHintText = computed(() => {
+  if (dockingEngine.value === 'gnina') {
+    if (workflowMode.value === 'library-vina') return t('screening.config.workflowHint.library-gnina')
+    if (workflowMode.value === 'single-vina') return t('screening.config.workflowHint.single-gnina')
+  }
+  return t(`screening.config.workflowHint.${workflowMode.value}`)
+})
 const pocketLabel = computed(() =>
   isGninaDock.value ? t('screening.config.gninaPocketCenter') : t('screening.config.pocket')
 )
@@ -1248,7 +1255,7 @@ const visibleParamFields = computed(() =>
         </a-radio-button>
       </a-radio-group>
       <p class="screen-config__hint" data-testid="screening-workflow-hint">
-        {{ t(`screening.config.workflowHint.${workflowMode}`) }}
+        {{ workflowHintText }}
       </p>
 
       <div v-if="!isLddmDock" class="screen-config__engine" data-testid="screening-engine-section">
@@ -1718,11 +1725,21 @@ const visibleParamFields = computed(() =>
               <strong>{{ t('screening.config.gninaRuleTemplateBox') }}</strong>
               <span>
                 {{
-                  t('screening.config.gninaRuleTemplateBoxHint', {
-                    mode: templateMode === 'mcs'
-                      ? t('screening.config.templateModeMcs')
-                      : t('screening.config.templateModeShape')
-                  })
+                  gninaCenterReady
+                    ? t('screening.config.gninaRuleTemplateExplicitBoxHint', {
+                      mode: templateMode === 'mcs'
+                        ? t('screening.config.templateModeMcs')
+                        : t('screening.config.templateModeShape'),
+                      x: vinaPocketCoordinates.x ?? '-',
+                      y: vinaPocketCoordinates.y ?? '-',
+                      z: vinaPocketCoordinates.z ?? '-',
+                      size: params.box_size
+                    })
+                    : t('screening.config.gninaRuleTemplateBoxHint', {
+                      mode: templateMode === 'mcs'
+                        ? t('screening.config.templateModeMcs')
+                        : t('screening.config.templateModeShape')
+                    })
                 }}
               </span>
             </li>

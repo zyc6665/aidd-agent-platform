@@ -8,7 +8,7 @@
       <div class="tool-meta">
         <h2 class="overview-title">{{ t('tools.toolInfo') }}</h2>
         <div class="tool-tags">
-          <a-tag v-if="tool.category" color="gold">{{ tool.category }}</a-tag>
+          <a-tag v-if="tool.category" color="gold">{{ categoryLabel(tool.category) }}</a-tag>
           <a-tag v-for="tag in tool.tags" :key="tag.id" :color="tag.color">
             {{ tag.name }}
           </a-tag>
@@ -55,12 +55,18 @@
   } from '@ant-design/icons-vue'
   import type { Tool } from '@/types/models'
   import { formatToolMetricCount as formatNumber } from '@/domain/tools'
+  import { modelFamilyLabelKey } from '@/domain/tools/model-families'
 
   defineProps<{
     tool: Tool
   }>()
 
   const { t } = useI18n()
+
+  const categoryLabel = (category?: string | null) => {
+    const key = modelFamilyLabelKey(category)
+    return key ? t(key) : (category || '')
+  }
 </script>
 
 <style scoped lang="less">

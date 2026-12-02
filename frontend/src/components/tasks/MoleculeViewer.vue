@@ -715,7 +715,14 @@ async function loadEntryStructure(
     },
     { state: { isGhost: true } },
   )
+  const rawText = (data as any)?.obj?.data
+  if (typeof rawText === 'string' && rawText.trim().length === 0) {
+    return null
+  }
   const trajectory = await currentViewer.plugin.builders.structure.parseTrajectory(data, entry.format)
+  if (!trajectory || ((trajectory as any)?.obj && !(trajectory as any)?.obj?.data)) {
+    return null
+  }
   // 容错读取帧数：真实 trajectory 在 `.obj.data.frameCount`，mock/异常/非有限值统一退化为 1（单帧）。
   const frameCount = normalizeFrameCount((trajectory as any)?.obj?.data?.frameCount)
 
@@ -1677,6 +1684,9 @@ async function renderScene() {
       }
       if (props.voxelGrid?.boxes.length) await addVoxelGrid(currentViewer, props.voxelGrid)
       if (seq !== renderSeq || disposed) return
+      if (!loadedEntries.length && !props.voxelGrid?.boxes.length && props.scene.entries.length) {
+        error.value = t('tasks.visualizationEmptyStructure')
+      }
       sequenceChains.value = collectPolymerSequences(currentViewer)
       if (!isCompact.value && sequenceChains.value.length) sequenceOpen.value = true
       currentViewer.handleResize()
