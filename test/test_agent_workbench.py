@@ -4724,4 +4724,150 @@ async def test_send_message_harness_persists_tool_calls_trace(api_client, db_env
     assert assistant_msg["tool_calls"][0]["status"] == "done"
 
 
+@pytest.mark.asyncio
+async def test_agent_tool_query_molecule_table_filters_sorts_stats_and_isolation(db_env, seed_base, monkeypatch):
+    from app.agent import tools as tools_mod
+
+    async with db_env.factory() as db:
+        proj_other = Project(
+            id="project-2",
+            organization_id="org-1",
+            created_by="user-1",
+            name="其他项目",
+            goal="分子表隔离",
+            status="active",
+        )
+        db.add(proj_other)
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-p1-mol",
+            version_id="ver-p1-mol",
+            project_id="project-1",
+            standard_type="molecule_table",
+            name="admet_result.csv",
+            filename="admet_result.csv",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-p2-mol",
+            version_id="ver-p2-mol",
+            project_id="project-2",
+            standard_type="molecule_table",
+            name="secret_admet.csv",
+            filename="secret_admet.csv",
+        )
+        sess = AgentSession(
+            id="sess-query-mol",
+            project_id="project-1",
+            user_id="user-1",
+            title="分子统计测试",
+            status="idle",
+            state={"steps": []},
+        )
+        db.add(sess)
+        await db.commit()
+
+    async def fake_read_table(_db, version_id: str, max_rows: int = 50):
+        assert version_id == "ver-p1-mol"
+        assert max_rows == tools_mod.MAX_QUERY_ROWS
+        cols = ["mol_id", "smiles", "QED", "MW", "hERG_risk"]
+        rows = [
+            ["m1", "CCO", "0.52", "310.2", "0.10"],
+            ["m2", "c1ccccc1O", "0.70", "380.0", "0.15"],
+            ["m3", "CC(=O)Oc1ccccc1C(=O)O", "0.88", "410.5", "0.08"],
+            ["m4", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C", "0.81", "395.0", "0.12"],
+            ["m5", "CCN(CC)CC", "0.91", "460.0", "0.25"],  # MW > 420, filtered out
+            ["m6", "CCC(=O)O", "not_a_number", "290.0", "0.05"],
+        ]
+        return cols, rows, len(rows), False
+
+    monkeypatch.setattr(tools_mod, "_read_table", fake_read_table)
+
+    async with db_env.factory() as db:
+        sess = await db.get(AgentSession, "sess-query-mol")
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_id="sess-query-mol",
+            session=sess,
+            project_context={"tools": [], "proteins": []},
+            user_message="筛选高 QED 小分子",
+        )
+        res = await tools_mod.execute_tool(
+            ctx,
+            "query_molecule_table",
+            {
+                "artifact_id": "art-p1-mol",
+                "filters": [
+                    {"column": "qed", "op": ">=", "value": 0.65},
+                    {"column": "mw", "op": "<=", "value": 420},
+                ],
+                "sort_by": "qed",
+                "sort_order": "desc",
+                "top_k": 2,
+            },
+        )
+        assert res["total_rows"] == 6
+        assert res["scanned_rows"] == 6
+        assert res["matched_rows"] == 3
+        assert [r["mol_id"] for r in res["rows"]] == ["m3", "m4"]
+        # matched QEDs: 0.70, 0.88, 0.81 -> mean = 0.7967, median = 0.81
+        qed_stats = res["column_stats"]["QED"]
+        assert qed_stats["count"] == 3
+        assert qed_stats["min"] == 0.7
+        assert qed_stats["max"] == 0.88
+        assert qed_stats["mean"] == 0.7967
+        assert qed_stats["median"] == 0.81
+
+        iso = await tools_mod.execute_tool(ctx, "query_molecule_table", {"artifact_id": "art-p2-mol"})
+        assert iso.get("error")
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_get_tool_schema_returns_full_schema_and_handles_unknown(db_env, seed_base):
+    from app.agent import tools as tools_mod
+    from app.agent.context import build_tool_catalog
+
+    async with db_env.factory() as db:
+        catalog = await build_tool_catalog(db)
+        sess = AgentSession(
+            id="sess-schema",
+            project_id="project-1",
+            user_id="user-1",
+            title="工具规范测试",
+            status="idle",
+            state={"steps": []},
+        )
+        db.add(sess)
+        await db.commit()
+
+    async with db_env.factory() as db:
+        sess = await db.get(AgentSession, "sess-schema")
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_id="sess-schema",
+            session=sess,
+            project_context={"tools": catalog, "proteins": []},
+            user_message="查工具参数",
+        )
+        ok = await tools_mod.execute_tool(
+            ctx, "get_tool_schema", {"tool_slug": "demo-required-params"}
+        )
+        assert ok["slug"] == "demo-required-params"
+        assert ok["required"] == ["mode"]
+        assert ok["param_count"] == 2
+        props = ok["parameters_schema"]["properties"]
+        assert props["mode"]["enum"] == ["fast", "accurate"]
+        assert props["count"]["minimum"] == 1
+        assert props["count"]["maximum"] == 8
+
+        bad = await tools_mod.execute_tool(
+            ctx, "get_tool_schema", {"tool_slug": "unknown-tool"}
+        )
+        assert bad.get("error")
+        assert "boltz2-structure-prediction" in (bad.get("available_slugs") or [])
+
+
+
 

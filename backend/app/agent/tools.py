@@ -15,7 +15,9 @@ import copy
 from dataclasses import dataclass, field
 import inspect
 import json
+import math
 import re
+import statistics
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -31,6 +33,7 @@ from app.services.k8s_compute import build_k8s_compute_overview
 
 MAX_TOOL_OUTPUT_CHARS = 16_000
 MAX_TRACE_PREVIEW_CHARS = 240
+MAX_QUERY_ROWS = 5_000
 _TASK_PREFIX_RE = re.compile(r"^[0-9a-fA-F-]{6,36}$")
 
 TOOL_LABELS: dict[str, str] = {
@@ -40,6 +43,8 @@ TOOL_LABELS: dict[str, str] = {
     "get_compute_overview": "查看集群与 GPU 算力状态",
     "list_project_artifacts": "检索项目产物资产",
     "inspect_artifact_table": "预览产物数据表内容",
+    "query_molecule_table": "筛选与统计分子数据表",
+    "get_tool_schema": "查询工具完整参数规范",
     "propose_plan": "生成可执行工作流方案",
     "propose_step_retry": "提议失败步骤重跑方案",
 }
@@ -159,6 +164,82 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "description": "最多预览多少行，默认 20，最大 50。",
                     },
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_molecule_table",
+            "description": "对项目内的分子表/ADMET 报告/评估表（最多扫描前 5000 行）进行多条件过滤、排序 Top-K 与数值列分布统计（min/max/mean/median），适用于百/千级分子筛选与构效统计。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "artifact_id": {
+                        "type": "string",
+                        "description": "产物 ID（与 version_id 二选一）。",
+                    },
+                    "version_id": {
+                        "type": "string",
+                        "description": "产物版本 ID（与 artifact_id 二选一）。",
+                    },
+                    "filters": {
+                        "type": "array",
+                        "description": "可选过滤条件列表（AND 逻辑），每项包含 column、op、value。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "column": {"type": "string"},
+                                "op": {
+                                    "type": "string",
+                                    "enum": [">=", "<=", ">", "<", "==", "!=", "contains"],
+                                },
+                                "value": {},
+                            },
+                            "required": ["column", "op", "value"],
+                        },
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "description": "可选，按该列名排序（优先数值比较）。",
+                    },
+                    "sort_order": {
+                        "type": "string",
+                        "enum": ["desc", "asc"],
+                        "description": "排序方向，默认 desc。",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "返回前多少条匹配分子，默认 15，最大 50。",
+                    },
+                    "select_columns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，指定输出列名列表（留空自动挑选 ID/SMILES 及关键指标列）。",
+                    },
+                    "stats_columns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，指定需要统计 min/max/mean/median 的数值列名（留空自动挑选关键数值列）。",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_tool_schema",
+            "description": "按 tool_slug 查询某个平台工具的完整 JSON-Schema 参数规范、默认值、枚举项与数值上下限，调用 propose_plan 或 propose_step_retry 填参前可先核对。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool_slug": {
+                        "type": "string",
+                        "description": "目标工具的 slug（必须来自可用工具清单）。",
+                    },
+                },
+                "required": ["tool_slug"],
             },
         },
     },
@@ -291,6 +372,14 @@ def summarize_tool_result(name: str, result: dict[str, Any]) -> str:
     if name == "inspect_artifact_table":
         cols = result.get("columns") or []
         return f"表共 {result.get('total_rows', 0)} 行 × {len(cols)} 列"
+    if name == "query_molecule_table":
+        return (
+            f"命中 {result.get('matched_rows', 0)}/{result.get('total_rows', 0)} 条，"
+            f"展示 Top {len(result.get('rows') or [])}，"
+            f"统计 {len(result.get('column_stats') or {})} 项指标"
+        )
+    if name == "get_tool_schema":
+        return f"工具 {result.get('slug')} 共 {result.get('param_count', 0)} 个参数"
     if name in {"propose_plan", "propose_step_retry"}:
         steps = result.get("steps") or []
         return f"已生成 {len(steps)} 步待审批方案"
@@ -635,38 +724,37 @@ async def _tool_list_project_artifacts(
     return {"project_id": ctx.project_id, "artifacts": items}
 
 
-async def _tool_inspect_artifact_table(
-    ctx: ToolContext, args: dict[str, Any]
-) -> dict[str, Any]:
-    artifact_id = str(args.get("artifact_id") or "").strip()
-    version_id = str(args.get("version_id") or "").strip()
-    max_rows = _clamp_int(args.get("max_rows"), 20, 1, 50)
-    if not artifact_id and not version_id:
+async def _resolve_project_artifact_version(
+    ctx: ToolContext, artifact_id: str, version_id: str
+) -> tuple[Artifact, ArtifactVersion]:
+    cleaned_art = str(artifact_id or "").strip()
+    cleaned_ver = str(version_id or "").strip()
+    if not cleaned_art and not cleaned_ver:
         raise ValueError("必须提供 artifact_id 或 version_id")
 
     art_row: Artifact | None = None
     ver_row: ArtifactVersion | None = None
-    if version_id:
+    if cleaned_ver:
         pair = (
             await ctx.db.execute(
                 select(ArtifactVersion, Artifact)
                 .join(Artifact, ArtifactVersion.artifact_id == Artifact.id)
-                .where(ArtifactVersion.id == version_id, Artifact.project_id == ctx.project_id)
+                .where(ArtifactVersion.id == cleaned_ver, Artifact.project_id == ctx.project_id)
             )
         ).first()
         if pair is None:
-            raise ValueError(f"当前项目中未找到产物版本: {version_id}")
+            raise ValueError(f"当前项目中未找到产物版本: {cleaned_ver}")
         ver_row, art_row = pair[0], pair[1]
     else:
         art_row = (
             await ctx.db.execute(
                 select(Artifact).where(
-                    Artifact.id == artifact_id, Artifact.project_id == ctx.project_id
+                    Artifact.id == cleaned_art, Artifact.project_id == ctx.project_id
                 )
             )
         ).scalar_one_or_none()
         if art_row is None:
-            raise ValueError(f"当前项目中未找到产物: {artifact_id}")
+            raise ValueError(f"当前项目中未找到产物: {cleaned_art}")
         target_vid = art_row.latest_version_id
         if target_vid:
             ver_row = await ctx.db.get(ArtifactVersion, target_vid)
@@ -681,6 +769,16 @@ async def _tool_inspect_artifact_table(
             ).scalar_one_or_none()
     if ver_row is None:
         raise ValueError("该产物尚未生成任何可用版本")
+    return art_row, ver_row
+
+
+async def _tool_inspect_artifact_table(
+    ctx: ToolContext, args: dict[str, Any]
+) -> dict[str, Any]:
+    artifact_id = str(args.get("artifact_id") or "").strip()
+    version_id = str(args.get("version_id") or "").strip()
+    max_rows = _clamp_int(args.get("max_rows"), 20, 1, 50)
+    art_row, ver_row = await _resolve_project_artifact_version(ctx, artifact_id, version_id)
 
     try:
         columns, rows, total_rows, truncated = await _read_table(
@@ -711,6 +809,248 @@ async def _tool_inspect_artifact_table(
         "rows": rows,
         "total_rows": total_rows,
         "truncated": truncated,
+    }
+
+
+_PRIORITY_METRIC_TOKENS = (
+    "qed",
+    "sa",
+    "mw",
+    "logp",
+    "tpsa",
+    "herg",
+    "ames",
+    "hia",
+    "cyp",
+    "affinity",
+    "score",
+    "dock",
+    "pic50",
+)
+
+
+def _resolve_column(columns: list[str], target: str) -> str | None:
+    cleaned = str(target or "").strip()
+    if not cleaned:
+        return None
+    if cleaned in columns:
+        return cleaned
+    lowered = cleaned.lower()
+    return next((col for col in columns if col.lower() == lowered), None)
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(parsed) or math.isinf(parsed):
+        return None
+    return parsed
+
+
+def _matches_filter(cell: Any, op: str, expected: Any) -> bool:
+    if op == "contains":
+        return str(expected or "").strip().lower() in str(cell or "").lower()
+    if op in {">=", "<=", ">", "<"}:
+        lhs = _to_float(cell)
+        rhs = _to_float(expected)
+        if lhs is None or rhs is None:
+            return False
+        if op == ">=":
+            return lhs >= rhs
+        if op == "<=":
+            return lhs <= rhs
+        if op == ">":
+            return lhs > rhs
+        return lhs < rhs
+    if op in {"==", "!="}:
+        lhs_f = _to_float(cell)
+        rhs_f = _to_float(expected)
+        if lhs_f is not None and rhs_f is not None:
+            equal = lhs_f == rhs_f
+        else:
+            equal = str(cell or "").strip().lower() == str(expected or "").strip().lower()
+        return equal if op == "==" else not equal
+    raise ValueError(f"不支持的过滤操作符: {op}")
+
+
+def _compute_numeric_stats(
+    rows: list[dict[str, str]], col: str
+) -> dict[str, Any] | None:
+    vals = [v for row in rows if (v := _to_float(row.get(col))) is not None]
+    if not vals:
+        return None
+    return {
+        "count": len(vals),
+        "min": round(min(vals), 4),
+        "max": round(max(vals), 4),
+        "mean": round(statistics.mean(vals), 4),
+        "median": round(statistics.median(vals), 4),
+    }
+
+
+async def _tool_query_molecule_table(
+    ctx: ToolContext, args: dict[str, Any]
+) -> dict[str, Any]:
+    artifact_id = str(args.get("artifact_id") or "").strip()
+    version_id = str(args.get("version_id") or "").strip()
+    top_k = _clamp_int(args.get("top_k"), 15, 1, 50)
+    art_row, ver_row = await _resolve_project_artifact_version(ctx, artifact_id, version_id)
+
+    columns, raw_rows, total_rows, truncated = await _read_table(
+        ctx.db, str(ver_row.id), max_rows=MAX_QUERY_ROWS
+    )
+    if not columns:
+        raise ValueError("该产物表为空或不是可解析的数据表格式")
+
+    row_dicts = [
+        {col: (raw[idx] if idx < len(raw) else "") for idx, col in enumerate(columns)}
+        for raw in raw_rows
+    ]
+
+    raw_filters = args.get("filters") or []
+    if not isinstance(raw_filters, list):
+        raise ValueError("filters 必须是条件对象数组")
+    resolved_filters: list[tuple[str, str, Any]] = []
+    for cond in raw_filters:
+        if not isinstance(cond, dict):
+            raise ValueError("filters 中的每一项必须是 JSON 对象")
+        col = _resolve_column(columns, str(cond.get("column") or ""))
+        if col is None:
+            raise ValueError(f"过滤列名不存在: {cond.get('column')}（可用列: {', '.join(columns[:20])}）")
+        op = str(cond.get("op") or "==").strip()
+        resolved_filters.append((col, op, cond.get("value")))
+
+    matched = [
+        row
+        for row in row_dicts
+        if all(_matches_filter(row.get(col), op, val) for col, op, val in resolved_filters)
+    ]
+
+    sort_col = None
+    if args.get("sort_by"):
+        sort_col = _resolve_column(columns, str(args["sort_by"]))
+        if sort_col is None:
+            raise ValueError(f"排序列名不存在: {args.get('sort_by')}")
+        reverse = str(args.get("sort_order") or "desc").strip().lower() != "asc"
+        numeric_sortable: list[tuple[float, dict[str, str]]] = []
+        text_sortable: list[tuple[str, dict[str, str]]] = []
+        missing_rows: list[dict[str, str]] = []
+        for row in matched:
+            raw_val = row.get(sort_col)
+            num_val = _to_float(raw_val)
+            if num_val is not None:
+                numeric_sortable.append((num_val, row))
+            elif str(raw_val or "").strip():
+                text_sortable.append((str(raw_val).strip().lower(), row))
+            else:
+                missing_rows.append(row)
+        numeric_sortable.sort(key=lambda pair: pair[0], reverse=reverse)
+        text_sortable.sort(key=lambda pair: pair[0], reverse=reverse)
+        matched = (
+            [pair[1] for pair in numeric_sortable]
+            + [pair[1] for pair in text_sortable]
+            + missing_rows
+        )
+
+    # 计算数值分布统计（min/max/mean/median）
+    req_stats = args.get("stats_columns")
+    stats_targets: list[str] = []
+    if isinstance(req_stats, list) and req_stats:
+        for name in req_stats:
+            resolved = _resolve_column(columns, str(name))
+            if resolved and resolved not in stats_targets:
+                stats_targets.append(resolved)
+    else:
+        ordered_candidates: list[str] = []
+        for col in [sort_col, *(c for c, _, _ in resolved_filters)]:
+            if col and col not in ordered_candidates:
+                ordered_candidates.append(col)
+        for col in columns:
+            if col not in ordered_candidates and any(tok in col.lower() for tok in _PRIORITY_METRIC_TOKENS):
+                ordered_candidates.append(col)
+        for col in columns:
+            if col not in ordered_candidates:
+                ordered_candidates.append(col)
+        stats_targets = ordered_candidates
+
+    column_stats: dict[str, dict[str, Any]] = {}
+    for col in stats_targets:
+        computed = _compute_numeric_stats(matched, col)
+        if computed is not None:
+            column_stats[col] = computed
+        if len(column_stats) >= 10:
+            break
+
+    req_select = args.get("select_columns")
+    if isinstance(req_select, list) and req_select:
+        selected_columns = [
+            resolved
+            for name in req_select
+            if (resolved := _resolve_column(columns, str(name))) is not None
+        ]
+        if not selected_columns:
+            selected_columns = columns[:12]
+    else:
+        picked: list[str] = []
+        for col in columns:
+            if col.lower() in {"id", "mol_id", "molecule_id", "name", "smiles"} and col not in picked:
+                picked.append(col)
+        for col in [sort_col, *(c for c, _, _ in resolved_filters), *column_stats.keys(), *columns]:
+            if col and col not in picked:
+                picked.append(col)
+            if len(picked) >= 12:
+                break
+        selected_columns = picked
+
+    projected_rows = [
+        {col: row.get(col, "") for col in selected_columns}
+        for row in matched[:top_k]
+    ]
+    return {
+        "artifact_id": str(art_row.id),
+        "version_id": str(ver_row.id),
+        "name": art_row.name,
+        "filename": ver_row.filename,
+        "total_rows": total_rows,
+        "scanned_rows": len(row_dicts),
+        "matched_rows": len(matched),
+        "truncated": truncated or total_rows > len(row_dicts),
+        "all_columns": columns,
+        "selected_columns": selected_columns,
+        "rows": projected_rows,
+        "column_stats": column_stats,
+    }
+
+
+async def _tool_get_tool_schema(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    slug = str(args.get("tool_slug") or "").strip()
+    catalog = [t for t in (ctx.project_context.get("tools") or []) if isinstance(t, dict)]
+    meta = next((t for t in catalog if str(t.get("slug") or "") == slug), None)
+    if meta is None:
+        return {
+            "error": f"工具不存在或不可用: {slug or '未填写'}",
+            "available_slugs": [str(t.get("slug")) for t in catalog if t.get("slug")],
+        }
+    full_schemas = await load_parameter_schemas(ctx.db, {slug})
+    raw_schema = full_schemas.get(slug) if isinstance(full_schemas, dict) else None
+    schema = raw_schema if isinstance(raw_schema, dict) else (meta.get("params_schema") or {})
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    param_count = len(props) if props else len(meta.get("params") or [])
+    required = schema.get("required") if isinstance(schema.get("required"), list) else (meta.get("required") or [])
+    return {
+        "slug": slug,
+        "name": meta.get("name") or slug,
+        "stage": meta.get("stage"),
+        "description": meta.get("description") or "",
+        "required": [str(x) for x in required],
+        "inputs": meta.get("input_types") or [],
+        "outputs": meta.get("output_types") or [],
+        "param_count": param_count,
+        "parameters_schema": _clip_json(schema, 8000),
     }
 
 
@@ -823,6 +1163,8 @@ _TOOL_HANDLERS = {
     "get_compute_overview": _tool_get_compute_overview,
     "list_project_artifacts": _tool_list_project_artifacts,
     "inspect_artifact_table": _tool_inspect_artifact_table,
+    "query_molecule_table": _tool_query_molecule_table,
+    "get_tool_schema": _tool_get_tool_schema,
     "propose_plan": _tool_propose_plan,
     "propose_step_retry": _tool_propose_step_retry,
 }
