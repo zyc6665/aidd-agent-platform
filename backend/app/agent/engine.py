@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import copy
 import csv
 import inspect
@@ -520,6 +521,56 @@ async def _resolve_project_fallback_versions(
     return resolved
 
 
+def _naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+async def validate_pinned_versions(
+    db: AsyncSession,
+    project_id: str,
+    pinned_versions: dict[str, Any],
+) -> str | None:
+    """校验重跑方案钉住的上游产物版本；任一不可用即返回统一错误文案。
+
+    校验口径与产物接口一致：版本存在、属于当前项目、``status == available``
+    且未过期。校验失败时调用方必须显式失败，绝不能静默改用「项目里最新的
+    同类产物」——那会把用户重跑的结果绑定到另一轮实验的输入上。
+    """
+    from app.models.artifacts import Artifact, ArtifactVersion
+
+    if not isinstance(pinned_versions, dict) or not pinned_versions:
+        return None
+    for version_id in pinned_versions.values():
+        cleaned = str(version_id or "").strip()
+        if not cleaned:
+            return "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        pair = (
+            await db.execute(
+                select(ArtifactVersion, Artifact)
+                .join(Artifact, ArtifactVersion.artifact_id == Artifact.id)
+                .where(
+                    ArtifactVersion.id == cleaned,
+                    Artifact.project_id == str(project_id),
+                )
+            )
+        ).first()
+        if pair is None:
+            return "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        version, artifact = pair
+        if str(version.status or "") != "available":
+            return "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        if str(version.artifact_id) != str(artifact.id):
+            return "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        expires_at = _naive_utc(version.expires_at)
+        if expires_at is not None and expires_at <= _naive_utc(utcnow()):
+            return "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+    return None
+
+
 def _bind_inputs(
     tool: Tool,
     available: dict[str, str],
@@ -608,6 +659,29 @@ async def submit_step(
     # 参数已在审批/PATCH/重跑时按真实 schema 校验过；这里原样提交，
     # 不再静默过滤（只有 LLM 输出的 ``plan._clean_steps`` 允许过滤）。
     params = dict(step.get("params") or {})
+    retry_source = (
+        active_plan_dict.get("retry_source")
+        if isinstance(active_plan_dict, dict)
+        else None
+    )
+    pinned_versions = (
+        retry_source.get("pinned_versions")
+        if isinstance(retry_source, dict)
+        else None
+    )
+    if isinstance(pinned_versions, dict) and pinned_versions:
+        pinned_error = await validate_pinned_versions(
+            db, str(session_row.project_id), pinned_versions
+        )
+        if pinned_error:
+            step.update(status="failed", error=pinned_error)
+            return None
+        # 钉住的版本作为初始可用基线；本方案中真实执行产出的同名类型在
+        # ``available`` 里，会覆盖基线，保证下游仍用本轮新产物。
+        available = {
+            **{str(k): str(v) for k, v in pinned_versions.items() if v},
+            **{str(k): str(v) for k, v in available.items() if v},
+        }
     bindings, missing = _bind_inputs(tool, available, params=params)
     manifest = _tool_manifest(tool)
     manifest_inputs = (manifest.get("artifacts") or {}).get("inputs") or []
@@ -747,6 +821,7 @@ async def _read_table(
     first_text = ""
     bytes_read = 0
     truncated = False
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     try:
         stream = backend.open_stream(version.storage_key, chunk_size=64 * 1024)
@@ -758,7 +833,14 @@ async def _read_table(
                 logger.warning("产物表格超过读取上限，已截断: %s", version.storage_key)
                 truncated = True
                 break
-            text = bytes(chunk).decode("utf-8", errors="replace")
+            # 中文等多字节字符可能跨 64KB chunk 边界：按 chunk 独立 decode 会在
+            # 边界产生替换字符，导致列名/分子名损坏。用增量解码器跨块续接。
+            text = decoder.decode(bytes(chunk))
+            if not first_text:
+                first_text = text
+            chunks.append(text)
+        text = decoder.decode(b"", final=True)
+        if text:
             if not first_text:
                 first_text = text
             chunks.append(text)
@@ -997,6 +1079,23 @@ async def summarize_step_outputs(db: AsyncSession, task: Task, step: dict[str, A
         )
         if pocket is not None:
             summary["download_url"] = f"/api/v1/artifacts/versions/{pocket.version_id}/download"
+    if outputs:
+        # 步骤事件带上产物 id，前端/工具轨迹可据此精确跳转到结果页的具体产物。
+        # 真实 ORM 行带全部字段；单元测试的轻量输出对象可能只有 version_id，
+        # 因此按字段存在性裁剪，避免把摘要函数绑死在完整模型上。
+        artifact_refs: list[dict[str, Any]] = []
+        for output in outputs[:8]:
+            artifact_id = getattr(output, "artifact_id", None)
+            version_id = getattr(output, "version_id", None)
+            item: dict[str, Any] = {
+                "version_id": str(version_id) if version_id else None,
+                "artifact_type": getattr(output, "artifact_type", None),
+                "version": getattr(output, "version", None),
+            }
+            if artifact_id:
+                item["artifact_id"] = str(artifact_id)
+            artifact_refs.append(item)
+        summary["artifacts"] = artifact_refs
     return summary
 
 

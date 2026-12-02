@@ -19,6 +19,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -74,6 +75,70 @@ def _bump_revision(state: dict[str, Any]) -> int:
     revision = int(state.get("revision") or 0) + 1
     state["revision"] = revision
     return revision
+
+
+def _sanitize_json_value(value: Any, *, _depth: int = 0) -> Any:
+    """递归清洗模型/工具产出的 JSON 值，保证 ``allow_nan=False`` 永远可序列化。
+
+    Python 的 ``json.loads`` 默认接受 ``NaN`` / ``Infinity``，模型若把这类字面量
+    塞进 tool_calls.arguments 就会原样进入 ``agent_messages.meta``；随后前端
+    SSE 的 ``json.dumps``、审计导出都会产出非法 JSON。统一在落库前归一。
+    """
+    if _depth > 24:
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 5_000:
+                break
+            cleaned[str(key)[:200]] = _sanitize_json_value(item, _depth=_depth + 1)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_json_value(item, _depth=_depth + 1) for item in list(value)[:5_000]
+        ]
+    if isinstance(value, str):
+        return value if len(value) <= 200_000 else value[:200_000] + "...(truncated)"
+    if isinstance(value, (int, bool)) or value is None:
+        return value
+    return str(value)[:200_000]
+
+
+def _supports_native_tools() -> bool:
+    """判断当前 LLM 客户端是否支持原生 tool-calling。
+
+    既接受显式 ``tools`` 形参，也接受 ``**kwargs`` 包装（测试/适配层常用），
+    否则包一层 ``async def fake(messages, **kwargs)`` 就会被误判为不支持。
+    """
+    try:
+        params = inspect.signature(llm.chat_stream_events).parameters
+    except (TypeError, ValueError):  # pragma: no cover - 内建/不可反射对象
+        return False
+    if "tools" in params:
+        return True
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _finalize_running_tool_calls(meta: dict[str, Any], reason: str = "已停止") -> int:
+    """把仍处于 running 的工具轨迹收敛成 error，避免前端一直转圈。"""
+    tool_calls = meta.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return 0
+    changed = 0
+    for item in tool_calls:
+        if not isinstance(item, dict) or item.get("status") != "running":
+            continue
+        item["status"] = "error"
+        item["finished_at"] = _now_iso()
+        if not item.get("duration_ms"):
+            item["duration_ms"] = 0
+        item["result_preview"] = reason
+        changed += 1
+    return changed
 
 
 def _serialize_step(step: dict[str, Any]) -> dict[str, Any]:
@@ -279,15 +344,35 @@ def _turn_started(turn: dict[str, Any]) -> datetime | None:
     return parsed
 
 
+def _turn_heartbeat(turn: dict[str, Any]) -> datetime | None:
+    """优先用最近一次成功落库的 heartbeat 判断存活，回退 started_at。
+
+    长轮次（多工具 + 长推理）可能合法地超过 ``STALE_TURN_SECONDS``；只要
+    ``_persist_message`` 还在推进 heartbeat，就不能被其他 worker 误判为崩溃。
+    """
+    for key in ("heartbeat_at", "started_at"):
+        value = turn.get(key)
+        if not value:
+            continue
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return None
+
+
 def _turn_is_stale(session_id: str, turn: dict[str, Any] | None) -> bool:
     if not turn:
         return False
-    started = _turn_started(turn)
-    if started is None:
+    heartbeat = _turn_heartbeat(turn)
+    if heartbeat is None:
         return True
     if _cancel_events.get(session_id) is not None:
         return False
-    return (datetime.now(timezone.utc) - started).total_seconds() > STALE_TURN_SECONDS
+    return (datetime.now(timezone.utc) - heartbeat).total_seconds() > STALE_TURN_SECONDS
 
 
 def _message_age_seconds(message: AgentMessage) -> float:
@@ -319,6 +404,7 @@ def _mark_streaming_stopped(messages: list[AgentMessage]) -> int:
             continue
         meta["streaming"] = False
         meta["stopped"] = True
+        _finalize_running_tool_calls(meta)
         thinking = _thinking_of(meta)
         thinking["status"] = "done"
         if "duration_ms" in thinking:
@@ -327,7 +413,7 @@ def _mark_streaming_stopped(messages: list[AgentMessage]) -> int:
             if isinstance(step, dict) and step.get("status") == "running":
                 step["status"] = "done"
         meta["thinking"] = thinking
-        message.meta = meta
+        message.meta = _sanitize_json_value(meta)
         flag_modified(message, "meta")
         changed += 1
     return changed
@@ -468,9 +554,15 @@ async def _persist_message(
         if session_row is not None and (row.meta or {}).get("stopped") is True:
             return False
         row.content = content
-        row.meta = copy.deepcopy(meta)
+        sanitized_meta = _sanitize_json_value(meta)
+        row.meta = sanitized_meta if isinstance(sanitized_meta, dict) else {}
         flag_modified(row, "meta")
         if state is not None:
+            active = _active_turn(state)
+            if active is not None and str(active.get("id")) == str(turn_id):
+                # 心跳成功写回 = 本 worker 仍持有有效轮次；跨 worker 自愈据此
+                # 区分「长轮次仍在推进」与「进程已崩溃」。
+                active["heartbeat_at"] = _now_iso()
             _bump_revision(state)
             session_row.state = state
             flag_modified(session_row, "state")
@@ -577,7 +669,7 @@ def _new_plan(plan_data: dict[str, Any], version: int, issues: list[str]) -> dic
             milestone_emitted=False,
         )
         steps.append(item)
-    return {
+    plan = {
         "id": f"plan_{version}",
         "version": version,
         "intent": plan_data.get("intent") or "",
@@ -591,6 +683,11 @@ def _new_plan(plan_data: dict[str, Any], version: int, issues: list[str]) -> dic
         "summary_generated": False,
         "steps": steps,
     }
+    # 重跑方案的 retry_source 是上游版本钉扎契约，必须随计划一起持久化；
+    # 丢掉它会让审批后的提交退回「项目最新产物」兜底。
+    if isinstance(plan_data.get("retry_source"), dict):
+        plan["retry_source"] = copy.deepcopy(plan_data["retry_source"])
+    return plan
 
 
 def _catalog_meta(catalog: list[dict[str, Any]], slug: str) -> dict[str, Any] | None:
@@ -943,6 +1040,7 @@ async def _attach_plan(
                 stopped=False,
                 suggestions=[],
             )
+            _finalize_running_tool_calls(meta)
             thinking = _thinking_of(meta)
             thinking["status"] = "done"
             if "duration_ms" in thinking:
@@ -952,7 +1050,8 @@ async def _attach_plan(
                     step["status"] = "done"
             meta["thinking"] = thinking
             message.content = content or new_plan["narrative"]
-            message.meta = meta
+            sanitized_meta = _sanitize_json_value(meta)
+            message.meta = sanitized_meta if isinstance(sanitized_meta, dict) else {}
             flag_modified(message, "meta")
         await db.commit()
 
@@ -991,6 +1090,7 @@ async def _finalize_chat(
             stopped=stopped,
             suggestions=suggestions,
         )
+        _finalize_running_tool_calls(meta)
         thinking = _thinking_of(meta)
         thinking["status"] = "done"
         if "duration_ms" in thinking:
@@ -1001,7 +1101,8 @@ async def _finalize_chat(
         meta["thinking"] = thinking
         if message is not None:
             message.content = content or ("已停止生成。" if stopped else "抱歉，这次没能生成回复，请稍后再试。")
-            message.meta = meta
+            sanitized_meta = _sanitize_json_value(meta)
+            message.meta = sanitized_meta if isinstance(sanitized_meta, dict) else {}
             flag_modified(message, "meta")
         await db.commit()
 
@@ -1039,26 +1140,43 @@ async def _process_message_turn(
         thinking["duration_sec"] = round(thinking["duration_ms"] / 1000, 1)
         thinking["reasoning"] = reasoning_text[-20000:]
         meta["thinking"] = thinking
-        await _persist_message(
+        saved = await _persist_message(
             message_id,
             content,
             meta,
             session_id=session_id,
             turn_id=turn_id,
         )
+        if not saved:
+            # active_turn 已被其他 worker / 停止接口清除，本进程的生成协程
+            # 必须尽快收敛，否则会继续白跑模型与工具并覆盖已停止的消息。
+            logger.info("轮次已失效，取消本地生成: session=%s turn=%s", session_id, turn_id)
+            cancel_event.set()
 
     try:
+        # 上下文与会话状态只读一次并固化成纯快照；随后立即关闭 DB 会话。
+        # Harness 可能跑数十秒（多轮 LLM + 工具），绝不能把 AsyncSession
+        # 跨 await 持在手里，否则行锁/连接会被整轮生成独占。
         async with async_session_factory() as db:
             session_row = await db.get(AgentSession, session_id)
             if session_row is None:
                 return
-            context = await build_project_context(db, str(session_row.project_id))
+            project_id = str(session_row.project_id)
+            session_status_snapshot = str(session_row.status or "idle")
+            state_snapshot = copy.deepcopy(session_row.state or {})
+            owner_user_id = str(session_row.user_id or "")
+            context = await build_project_context(db, project_id)
             history = await _history(db, session_id)
-            state = copy.deepcopy(session_row.state or {})
-            previous_status = str(state.get("previous_status") or "idle")
-            normalized = plan_mod.normalize_session_state(state, session_row.status)
+            previous_status = str(state_snapshot.get("previous_status") or "idle")
+            normalized = plan_mod.normalize_session_state(
+                state_snapshot, session_status_snapshot
+            )
             results = plan_mod.describe_session_results(normalized.get("steps") or [])
             history_step_count = len(normalized.get("steps") or [])
+            active_turn_snapshot = _active_turn(state_snapshot) or {}
+            actor_user_id = (
+                str(active_turn_snapshot.get("actor_user_id") or owner_user_id) or None
+            )
 
         async with async_session_factory() as db:
             message_row = await _load_message(db, message_id)
@@ -1099,7 +1217,7 @@ async def _process_message_turn(
         await _flush(force=True)
 
         prompt = plan_mod.build_prompt(context, user_message, history, results, context_refs)
-        supports_tools = "tools" in inspect.signature(llm.chat_stream_events).parameters
+        supports_tools = _supports_native_tools()
         try:
             used_legacy_stream = True
             if supports_tools:
@@ -1107,56 +1225,55 @@ async def _process_message_turn(
                     context, user_message, history, results, context_refs
                 )
                 last_tool_sig: tuple[int, int] = (0, 0)
-                async with async_session_factory() as tool_db:
-                    tool_session = await tool_db.get(AgentSession, session_id)
-                    if tool_session is None:
-                        return
-                    tool_ctx = tools_mod.ToolContext(
-                        db=tool_db,
-                        project_id=str(tool_session.project_id),
-                        session_id=str(session_id),
-                        session=tool_session,
-                        project_context=context,
-                        user_message=user_message,
-                    )
+                # 工具只拿到短会话工厂 + 纯快照；每个工具自己开关会话。
+                tool_ctx = tools_mod.ToolContext(
+                    project_id=project_id,
+                    session_id=str(session_id),
+                    session_state=state_snapshot,
+                    session_status=session_status_snapshot,
+                    project_context=context,
+                    user_message=user_message,
+                    actor_user_id=actor_user_id,
+                    session_factory=async_session_factory,
+                )
 
-                    async def _on_harness_progress(snap: dict[str, Any]) -> None:
-                        nonlocal content, reasoning_text, last_tool_sig
-                        reasoning_text = str(snap.get("reasoning") or "")
-                        new_content = str(snap.get("content") or "")
-                        if len(new_content) >= len(content):
-                            content = new_content
-                        tcs = snap.get("tool_calls")
-                        if isinstance(tcs, list):
-                            meta["tool_calls"] = tcs
-                        sig = (
-                            len(tcs) if isinstance(tcs, list) else 0,
-                            sum(
-                                1
-                                for item in (tcs or [])
-                                if isinstance(item, dict)
-                                and item.get("status") in {"done", "error"}
-                            ),
-                        )
-                        force_flush = sig != last_tool_sig
-                        last_tool_sig = sig
-                        current = _thinking_of(meta)
-                        if content and current.get("status") != "done":
-                            current["status"] = "done"
-                            for step in current.get("steps") or []:
-                                if isinstance(step, dict) and step.get("status") == "running":
-                                    step["status"] = "done"
-                            meta["thinking"] = current
-                        await _flush(force=force_flush)
-
-                    h_result = await harness.run_agent_turn(
-                        tool_ctx,
-                        harness_messages,
-                        model=model,
-                        max_tokens=4096,
-                        cancel_event=cancel_event,
-                        on_progress=_on_harness_progress,
+                async def _on_harness_progress(snap: dict[str, Any]) -> None:
+                    nonlocal content, reasoning_text, last_tool_sig
+                    reasoning_text = str(snap.get("reasoning") or "")
+                    new_content = str(snap.get("content") or "")
+                    if len(new_content) >= len(content):
+                        content = new_content
+                    tcs = snap.get("tool_calls")
+                    if isinstance(tcs, list):
+                        meta["tool_calls"] = tcs
+                    sig = (
+                        len(tcs) if isinstance(tcs, list) else 0,
+                        sum(
+                            1
+                            for item in (tcs or [])
+                            if isinstance(item, dict)
+                            and item.get("status") in {"done", "error"}
+                        ),
                     )
+                    force_flush = sig != last_tool_sig
+                    last_tool_sig = sig
+                    current = _thinking_of(meta)
+                    if content and current.get("status") != "done":
+                        current["status"] = "done"
+                        for step in current.get("steps") or []:
+                            if isinstance(step, dict) and step.get("status") == "running":
+                                step["status"] = "done"
+                        meta["thinking"] = current
+                    await _flush(force=force_flush)
+
+                h_result = await harness.run_agent_turn(
+                    tool_ctx,
+                    harness_messages,
+                    model=model,
+                    max_tokens=4096,
+                    cancel_event=cancel_event,
+                    on_progress=_on_harness_progress,
+                )
                 if not h_result.unsupported_tools:
                     used_legacy_stream = False
                     content = h_result.content
@@ -1500,6 +1617,8 @@ async def post_message(
         "message_id": str(assistant_message.id),
         "previous_status": previous_status,
         "started_at": _now_iso(),
+        # 生成协程跨 worker 恢复时用它判定管理员视角（get_compute_overview）。
+        "actor_user_id": str(current_user.id),
     }
     _bump_revision(state)
     session_row.state = state
@@ -1579,6 +1698,16 @@ async def _validate_plan_or_400(
     )
     if errors:
         raise HTTPException(status_code=400, detail="；".join(errors))
+    # 重跑方案钉住的上游版本在审批/改参时必须仍然可用，避免执行时才失败。
+    retry_source = plan.get("retry_source")
+    if isinstance(retry_source, dict):
+        pinned_versions = retry_source.get("pinned_versions")
+        if isinstance(pinned_versions, dict) and pinned_versions:
+            pinned_error = await engine.validate_pinned_versions(
+                db, str(row.project_id), pinned_versions
+            )
+            if pinned_error:
+                raise HTTPException(status_code=400, detail=pinned_error)
     return context
 
 

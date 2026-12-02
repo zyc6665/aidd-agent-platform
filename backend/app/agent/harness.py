@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -64,10 +65,13 @@ def _now_iso() -> str:
 
 def _parse_args_preview(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
-        return raw_args
+        parsed = tools_mod.sanitize_json_value(raw_args)
+        return parsed if isinstance(parsed, dict) else {}
     if isinstance(raw_args, str) and raw_args.strip():
         try:
-            parsed = json.loads(raw_args)
+            parsed = json.loads(
+                raw_args, parse_constant=tools_mod._reject_non_finite
+            )
             if isinstance(parsed, dict):
                 return parsed
         except (ValueError, TypeError):
@@ -97,15 +101,51 @@ def _extract_suggestions(text: str) -> tuple[str, list[str]]:
     return body, suggestions
 
 
+_PREVIEW_HOLDBACK_MARKERS = ("\n[SUGGESTIONS]", "```plan_json", "[SUGGESTIONS]")
+_PLAN_FENCE_RE = re.compile(r"```plan_json.*?(?:```|$)", re.S)
+
+
 def _clean_streaming_preview(text: str) -> str:
-    """流式预览时剥离意外前缀与尾部建议标记，保持单调非递减展示。"""
+    """流式预览时剥离意外前缀与尾部建议/方案标记，保持单调非递减展示。
+
+    增量快照可能恰好停在标记中间（如 ``"\\n[SUGG"``、``"```pl"``），此时必须
+    连这段不完整前缀一起扣住；否则预览会先显示半截标记、下一帧又消失，出现
+    回退闪烁。
+    """
     cleaned = _LEADING_MODE_TAG_RE.sub("", text)
-    idx = cleaned.find("\n[SUGGESTIONS]")
-    if idx != -1:
-        cleaned = cleaned[:idx]
-    elif cleaned.lstrip().startswith("[SUGGESTIONS]"):
+    cut = len(cleaned)
+    for marker in _PREVIEW_HOLDBACK_MARKERS:
+        idx = cleaned.find(marker)
+        if idx != -1:
+            cut = min(cut, idx)
+    head = cleaned[:cut]
+    # 必须扣住「最长的匹配前缀」，并反复检查到稳定：连续前缀（如 ``` 的每个
+    # 反引号）如果只按首个命中剥一个字符，下一帧会剥掉更长的前缀；而先剥
+    # ``` 再露出行尾换行时，也要回头再按 ``\n[SUGGESTIONS]`` 扣住，否则预览
+    # 会先显示换行、随后又消失，出现回退闪烁。
+    changed = True
+    while changed:
+        changed = False
+        for marker in _PREVIEW_HOLDBACK_MARKERS:
+            hold = 0
+            for prefix_len in range(1, len(marker)):
+                if head.endswith(marker[:prefix_len]):
+                    hold = max(hold, prefix_len)
+            if hold:
+                head = head[: len(head) - hold]
+                changed = True
+    stripped = head.lstrip()
+    if stripped.startswith("[SUGGESTIONS]"):
         return ""
-    return cleaned
+    if stripped and "[SUGGESTIONS]".startswith(stripped):
+        # 回复恰好从建议标记开头流式输出：未补全前也不能先显示半截。
+        return ""
+    return head
+
+
+def _strip_plan_json_blocks(text: str) -> str:
+    """移除 plan_json 代码块，避免兜底回复把原始 JSON 泄漏到正文。"""
+    return _PLAN_FENCE_RE.sub("", text)
 
 
 def build_harness_messages(
@@ -167,6 +207,7 @@ async def run_agent_turn(
     content_chunks: list[str] = []
     reasoning_buf = ""
     stopped = False
+    llm_failure = ""
 
     def _is_cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
@@ -241,6 +282,17 @@ async def run_agent_turn(
                     unsupported_tools=True,
                 )
             break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 后续轮失败要保留已完成的工具证据
+            if round_content.strip():
+                content_chunks.append(round_content.strip())
+            if round_idx == 0 and not trace_entries and not content_chunks:
+                raise
+            # 工具已经跑过、部分文本也已流出时，不能把整轮结果丢掉重来：
+            # 保留 trace 与可见文本，并把真实异常告知用户（避免"静默半截回复"）。
+            llm_failure = f"{type(exc).__name__}: {exc}"[:300]
+            break
 
         if round_content.strip():
             content_chunks.append(round_content.strip())
@@ -297,7 +349,21 @@ async def run_agent_turn(
             await _emit()
 
             t0 = time.monotonic()
-            result = await tools_mod.execute_tool(tool_ctx, tool_name, raw_args)
+            try:
+                result = await asyncio.wait_for(
+                    tools_mod.execute_tool(tool_ctx, tool_name, raw_args),
+                    timeout=tools_mod.MAX_TOOL_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # 工具卡死不能拖住整轮对话：转成结构化错误写进 trace，模型
+                # 下一轮可据此缩小查询范围或改用其他工具。
+                result = {
+                    "error": (
+                        f"工具 {tool_name} 执行超时（超过 "
+                        f"{int(tools_mod.MAX_TOOL_TIMEOUT_SECONDS)} 秒），"
+                        "请缩小查询范围或改用其他工具后重试"
+                    )
+                }
             duration_ms = max(1, int((time.monotonic() - t0) * 1000))
 
             failed = bool(
@@ -310,21 +376,42 @@ async def run_agent_turn(
             trace_item["result_preview"] = tools_mod.summarize_tool_result(
                 tool_name, result
             )
+            if not failed:
+                target = tools_mod.extract_trace_target(tool_name, result)
+                if target is not None:
+                    trace_item["target"] = target
             await _emit()
 
             convo.append(
                 {
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                    "content": json.dumps(
+                        tools_mod.sanitize_json_value(result),
+                        ensure_ascii=False,
+                        default=str,
+                        allow_nan=False,
+                    ),
                 }
             )
 
         if stopped:
             break
 
+    if stopped:
+        for item in trace_entries:
+            if item.get("status") == "running":
+                item["status"] = "error"
+                item["finished_at"] = _now_iso()
+                item["result_preview"] = "已停止"
+
     raw_joined = "\n\n".join(content_chunks).strip()
     body, suggestions = _extract_suggestions(raw_joined)
+    visible_body = _extract_suggestions(_strip_plan_json_blocks(raw_joined))[0]
+    if llm_failure:
+        hint = f"（后续分析中断：{llm_failure}。以上已保留本轮已完成的工具调用结果，可重试。）"
+        body = f"{body}\n\n{hint}".strip() if body else hint
+        visible_body = f"{visible_body}\n\n{hint}".strip() if visible_body else hint
 
     # 优先使用工具明确暂存的方案；若模型未调工具但仍退化吐出 plan_json，兜底解析。
     if tool_ctx.staged_plan is not None:
@@ -354,9 +441,15 @@ async def run_agent_turn(
                 raw, tool_ctx.project_context, tool_ctx.user_message
             )
             if plan_data.get("mode") == "plan" and (plan_data.get("steps") or []):
+                # 正文只用代码块之外的可见文本，绝不把 plan_json 原文泄漏出去。
+                fallback_content = (
+                    parser.visible_text.strip()
+                    or visible_body
+                    or "已生成待审批方案，请在右侧确认后执行。"
+                )
                 return HarnessResult(
                     kind="plan",
-                    content=parser.visible_text.strip() or body,
+                    content=fallback_content,
                     reasoning=reasoning_buf,
                     tool_calls=trace_entries,
                     plan_data=plan_data,

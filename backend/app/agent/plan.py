@@ -1050,6 +1050,10 @@ def normalize_plan(
         "protein_id": protein_id,
         "steps": steps,
     }
+    # 重跑方案的钉住版本必须原样穿过 normalize，否则审批后 submit_step
+    # 会退回「按项目最新同类产物解析」，静默绑定到另一轮实验的输出。
+    if isinstance(raw.get("retry_source"), dict):
+        plan["retry_source"] = copy.deepcopy(raw["retry_source"])
     return plan, issues
 
 

@@ -309,6 +309,42 @@ class ToolCallingUnsupportedError(RuntimeError):
     """上游网关或模型不支持 OpenAI tools 参数时抛出，由调度层回退单次模式。"""
 
 
+def _looks_like_tool_calling_unsupported(body: str) -> bool:
+    """只有明确抱怨 tools/function 参数的 400/422 才当作「不支持工具调用」。
+
+    上下文超长、鉴权失败、模型名不存在同样是 400/422；如果一律归类为
+    「不支持 tools」，调度层会丢掉工具证据并错误回退成单次问答。
+    """
+    lowered = str(body or "").lower()
+    mentions_tools = any(
+        token in lowered for token in ("tool", "function", "tool_choice")
+    )
+    mentions_unsupported = any(
+        token in lowered
+        for token in (
+            "unsupported",
+            "not supported",
+            "does not support",
+            "doesn't support",
+            "unknown",
+            "unrecognized",
+            "unexpected",
+            "not allowed",
+            "not permitted",
+            "invalid",
+        )
+    )
+    return mentions_tools and mentions_unsupported
+
+
+def _finish_reason_error(reason: str) -> str | None:
+    if reason == "length":
+        return "模型输出因达到 max_tokens 上限被截断（finish_reason=length）"
+    if reason == "content_filter":
+        return "模型输出被上游内容安全策略拦截（finish_reason=content_filter）"
+    return None
+
+
 async def chat_stream_events(
     messages: list[dict[str, Any]],
     *,
@@ -354,8 +390,12 @@ async def chat_stream_events(
         ) as resp:
             if tools and getattr(resp, "status_code", None) in (400, 422):
                 body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise ToolCallingUnsupportedError(
-                    f"模型或网关不支持 tools 参数（HTTP {resp.status_code}）: {body[:300]}"
+                if _looks_like_tool_calling_unsupported(body):
+                    raise ToolCallingUnsupportedError(
+                        f"模型或网关不支持 tools 参数（HTTP {resp.status_code}）: {body[:300]}"
+                    )
+                raise RuntimeError(
+                    f"LLM 请求失败（HTTP {resp.status_code}）: {body[:300]}"
                 )
             resp.raise_for_status()
             iterator = resp.aiter_lines().__aiter__()
@@ -378,9 +418,28 @@ async def chat_stream_events(
                     obj = json.loads(chunk)
                 except (ValueError, TypeError):
                     continue
+                if isinstance(obj, dict) and obj.get("error"):
+                    err = obj.get("error")
+                    if isinstance(err, dict):
+                        err_text = str(err.get("message") or err.get("code") or err)
+                    else:
+                        err_text = str(err)
+                    if tools and _looks_like_tool_calling_unsupported(err_text):
+                        raise ToolCallingUnsupportedError(
+                            f"模型或网关不支持 tools 参数: {err_text[:300]}"
+                        )
+                    raise RuntimeError(f"LLM 流式返回错误: {err_text[:300]}")
                 choices = obj.get("choices") or []
                 if not choices:
                     continue
+                finish_reason = str(choices[0].get("finish_reason") or "").strip()
+                if finish_reason:
+                    reason_error = _finish_reason_error(finish_reason)
+                    if reason_error:
+                        # 先把已到达的正文吐给上层，再以异常终止本轮：Harness 会
+                        # 保留已流出的文本并给出真实提示，而不是假装正常结束。
+                        yield {"type": "finish", "reason": finish_reason, "error": reason_error}
+                        raise RuntimeError(reason_error)
                 delta = choices[0].get("delta") or {}
                 for tc in delta.get("tool_calls") or []:
                     if not isinstance(tc, dict):

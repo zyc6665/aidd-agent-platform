@@ -14,6 +14,7 @@ import asyncio
 import copy
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -3403,6 +3404,8 @@ async def _seed_artifact_version(
     sha256: str | None = None,
     created_at: datetime | None = None,
     file_id: str | None = None,
+    status: str = "available",
+    expires_at: datetime | None = None,
 ) -> tuple[Artifact, ArtifactVersion]:
     now = created_at or datetime.now(timezone.utc).replace(tzinfo=None)
     artifact = Artifact(
@@ -3428,7 +3431,8 @@ async def _seed_artifact_version(
         size_bytes=128,
         sha256=sha256 or f"{uuid.uuid4().hex}{uuid.uuid4().hex}",
         storage_key=f"artifacts/{version_id}/{filename}",
-        status="available",
+        status=status,
+        expires_at=expires_at,
         source_task_id=source_task_id,
         created_at=now,
         updated_at=now,
@@ -4869,5 +4873,1999 @@ async def test_agent_tool_get_tool_schema_returns_full_schema_and_handles_unknow
         assert "boltz2-structure-prediction" in (bad.get("available_slugs") or [])
 
 
+# ---------------------------------------------------------------------------
+# Codex Review P1：管理员边界 / 产物可用性 / DB 会话 / 轮次心跳 / 重跑钉扎 / JSON
+# ---------------------------------------------------------------------------
 
 
+def _fake_cluster_overview() -> dict:
+    return {
+        "configured": True,
+        "clusterAlias": "k100",
+        "namespace": "cnpharm",
+        "reason": "",
+        "nodeCount": 2,
+        "gpuCapacity": 16,
+        "gpuAllocatable": 16,
+        "gpuAllocated": 7,
+        "runningJobs": 5,
+        "nodes": [
+            {"name": "node-secret-a", "ready": True, "gpuCapacity": 8, "gpuAllocated": 3},
+            {"name": "node-secret-b", "ready": True, "gpuCapacity": 8, "gpuAllocated": 4},
+        ],
+        "jobs": [{"id": "job-other-1", "name": "其他项目作业", "namespace": "cnpharm"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_compute_overview_admin_gets_cluster_scope(db_env, seed_base, monkeypatch):
+    from app.agent import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "build_k8s_compute_overview", _fake_cluster_overview)
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            actor_user_id="user-1",
+            project_context={"tools": [], "proteins": []},
+        )
+        res = await tools_mod.execute_tool(ctx, "get_compute_overview", {})
+
+    assert res["scope"] == "cluster"
+    assert [node["name"] for node in res["nodes"]] == ["node-secret-a", "node-secret-b"]
+    assert res["active_jobs"][0]["id"] == "job-other-1"
+    assert res["running_jobs"] == 5
+    assert res["gpu_capacity"] == 16
+
+
+@pytest.mark.asyncio
+async def test_compute_overview_non_admin_hides_nodes_and_other_projects(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "build_k8s_compute_overview", _fake_cluster_overview)
+    tool_info = seed_base.tools["boltz2-structure-prediction"]
+    await _add_user(db_env, "user-plain", role="user")
+    async with db_env.factory() as db:
+        db.add(
+            Project(
+                id="project-2",
+                organization_id="org-1",
+                created_by="user-1",
+                name="其他项目",
+                status="active",
+            )
+        )
+        db.add_all(
+            [
+                Task(
+                    id="task-p1-running",
+                    user_id="user-1",
+                    project_id="project-1",
+                    tool_id=tool_info["tool_id"],
+                    tool_version_id=tool_info["version_id"],
+                    name="本项目运行中",
+                    status="RUNNING",
+                    progress=42,
+                ),
+                Task(
+                    id="task-p1-done",
+                    user_id="user-1",
+                    project_id="project-1",
+                    tool_id=tool_info["tool_id"],
+                    tool_version_id=tool_info["version_id"],
+                    name="本项目已完成",
+                    status="SUCCESS",
+                ),
+                Task(
+                    id="task-p2-secret",
+                    user_id="user-plain",
+                    project_id="project-2",
+                    tool_id=tool_info["tool_id"],
+                    tool_version_id=tool_info["version_id"],
+                    name="其他项目秘密作业",
+                    status="RUNNING",
+                ),
+            ]
+        )
+        await db.commit()
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            actor_user_id="user-plain",
+            project_context={"tools": [], "proteins": []},
+        )
+        res = await tools_mod.execute_tool(ctx, "get_compute_overview", {})
+
+    assert res["scope"] == "project"
+    assert res["project_id"] == "project-1"
+    assert res["nodes"] == []
+    assert [job["id"] for job in res["active_jobs"]] == ["task-p1-running"]
+    assert res["running_jobs"] == 1
+    assert res["gpu_capacity"] == 16
+    assert res["gpu_allocatable"] == 16
+    assert res["gpu_allocated"] == 7
+    assert "非管理员" in res["note"]
+    dumped = json.dumps(res, ensure_ascii=False)
+    assert "node-secret" not in dumped
+    assert "其他项目秘密作业" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_artifact_tools_reject_unavailable_versions_and_cross_project(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import tools as tools_mod
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with db_env.factory() as db:
+        db.add(
+            Project(
+                id="project-2",
+                organization_id="org-1",
+                created_by="user-1",
+                name="其他项目",
+                status="active",
+            )
+        )
+        await db.flush()
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-ok",
+            version_id="ver-ok",
+            standard_type="molecule_table",
+            name="可用分子表",
+            filename="ok.csv",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-expired",
+            version_id="ver-expired",
+            standard_type="molecule_table",
+            name="过期分子表",
+            filename="expired.csv",
+            expires_at=now - timedelta(hours=1),
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-deleted",
+            version_id="ver-deleted",
+            standard_type="molecule_table",
+            name="已删除分子表",
+            filename="deleted.csv",
+            status="deleted",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-nover",
+            version_id="ver-nover",
+            standard_type="molecule_table",
+            name="无最新版本",
+            filename="nover.csv",
+        )
+        nover_art = await db.get(Artifact, "art-nover")
+        nover_art.latest_version_id = None
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-badlatest",
+            version_id="ver-badlatest",
+            standard_type="molecule_table",
+            name="最新版本丢失",
+            filename="badlatest.csv",
+        )
+        bad_art = await db.get(Artifact, "art-badlatest")
+        bad_art.latest_version_id = "ver-missing"
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-picked",
+            version_id="ver-picked",
+            standard_type="molecule_table",
+            name="最新版本不属于自己",
+            filename="picked.csv",
+        )
+        picked_art = await db.get(Artifact, "art-picked")
+        picked_art.latest_version_id = "ver-ok"
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-other",
+            version_id="ver-other",
+            project_id="project-2",
+            standard_type="molecule_table",
+            name="其他项目产物",
+            filename="other.csv",
+        )
+        await db.commit()
+
+    async def fake_read_table(db, version_id, max_rows=50):
+        return ["SMILES"], [["CCO"]], 1, False
+
+    monkeypatch.setattr(tools_mod, "_read_table", fake_read_table)
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+
+        async def run(name: str, args: dict) -> dict:
+            return await tools_mod.execute_tool(ctx, name, args)
+
+        ok = await run("inspect_artifact_table", {"artifact_id": "art-ok"})
+        assert ok["version_id"] == "ver-ok"
+        assert ok["rows"] == [["CCO"]]
+
+        expired = await run("inspect_artifact_table", {"artifact_id": "art-expired"})
+        assert "已过期" in expired["error"]
+
+        deleted = await run("inspect_artifact_table", {"artifact_id": "art-deleted"})
+        assert "不可用（状态：deleted）" in deleted["error"]
+
+        mismatch = await run(
+            "inspect_artifact_table",
+            {"artifact_id": "art-ok", "version_id": "ver-expired"},
+        )
+        assert "不属于产物" in mismatch["error"]
+
+        nover_res = await run("inspect_artifact_table", {"artifact_id": "art-nover"})
+        assert "尚未生成任何可用版本" in nover_res["error"]
+
+        badlatest = await run("inspect_artifact_table", {"artifact_id": "art-badlatest"})
+        assert "最新版本记录不存在或不属于该产物" in badlatest["error"]
+
+        picked = await run("inspect_artifact_table", {"artifact_id": "art-picked"})
+        assert "最新版本记录不存在或不属于该产物" in picked["error"]
+
+        unknown_art = await run("inspect_artifact_table", {"artifact_id": "art-missing"})
+        assert "当前项目中未找到产物" in unknown_art["error"]
+
+        unknown_ver = await run("inspect_artifact_table", {"version_id": "ver-missing"})
+        assert "当前项目中未找到产物版本" in unknown_ver["error"]
+
+        cross_project = await run("inspect_artifact_table", {"artifact_id": "art-other"})
+        assert "当前项目中未找到产物" in cross_project["error"]
+
+        query_expired = await run("query_molecule_table", {"artifact_id": "art-expired"})
+        assert "已过期" in query_expired["error"]
+
+
+@pytest.mark.asyncio
+async def test_list_project_artifacts_filters_unavailable_metrics(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with db_env.factory() as db:
+        db.add(
+            Project(
+                id="project-2",
+                organization_id="org-1",
+                created_by="user-1",
+                name="其他项目",
+                status="active",
+            )
+        )
+        await db.flush()
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-ok",
+            version_id="ver-ok",
+            standard_type="molecule_table",
+            name="可用分子表",
+            filename="ok.csv",
+            sha256="a" * 64,
+        )
+        ok_ver = await db.get(ArtifactVersion, "ver-ok")
+        ok_ver.metrics_json = {"qed": 0.91}
+        ok_ver.summary_json = {"top": "m1"}
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-expired",
+            version_id="ver-expired",
+            standard_type="molecule_table",
+            name="过期分子表",
+            filename="expired.csv",
+            expires_at=now - timedelta(hours=1),
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-deleted",
+            version_id="ver-deleted",
+            standard_type="molecule_table",
+            name="已删除分子表",
+            filename="deleted.csv",
+            status="deleted",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-failed",
+            version_id="ver-failed",
+            standard_type="molecule_table",
+            name="失败分子表",
+            filename="failed.csv",
+            status="failed",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-other",
+            version_id="ver-other",
+            project_id="project-2",
+            standard_type="molecule_table",
+            name="其他项目产物",
+            filename="other.csv",
+        )
+        other_ver = await db.get(ArtifactVersion, "ver-other")
+        other_ver.metrics_json = {"secret_metric": "SECRET-METRIC"}
+        other_ver.summary_json = {"secret_summary": "SECRET-SUMMARY"}
+        for version_id in ("ver-expired", "ver-deleted", "ver-failed"):
+            ver = await db.get(ArtifactVersion, version_id)
+            ver.metrics_json = {"secret_metric": "SECRET-METRIC"}
+            ver.summary_json = {"secret_summary": "SECRET-SUMMARY"}
+        await db.commit()
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        res = await tools_mod.execute_tool(ctx, "list_project_artifacts", {"limit": 50})
+
+    items = {item["id"]: item for item in res["artifacts"]}
+    assert set(items) == {"art-ok", "art-expired", "art-deleted", "art-failed"}
+    assert items["art-ok"]["latest_version_available"] is True
+    assert items["art-ok"]["metrics"] == {"qed": 0.91}
+    assert items["art-ok"]["summary"] == {"top": "m1"}
+    for artifact_id in ("art-expired", "art-deleted", "art-failed"):
+        item = items[artifact_id]
+        assert item["latest_version_available"] is False
+        assert item["metrics"] == {}
+        assert item["summary"] == {}
+    assert "已过期" in items["art-expired"]["latest_version_unavailable_reason"]
+    assert "不可用（状态：deleted）" in items["art-deleted"]["latest_version_unavailable_reason"]
+    assert "SECRET" not in json.dumps(res, ensure_ascii=False)
+
+
+class _CountingSessionFactory:
+    """统计同时打开的会话数，用于证明 harness 运行期间没有 DB 会话被占用。"""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self.active = 0
+        self.max_active = 0
+
+    @asynccontextmanager
+    async def _open(self):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            async with self._factory() as session:
+                yield session
+        finally:
+            self.active -= 1
+
+    def __call__(self):
+        return self._open()
+
+
+async def _prepare_active_turn(
+    db_env,
+    *,
+    session_id: str,
+    turn_id: str,
+    message_id: str | None = None,
+    status: str = "planning",
+    previous_status: str = "success",
+    heartbeat_at: str | None = None,
+    started_at: str | None = None,
+    actor_user_id: str = "user-1",
+    message_age_seconds: float | None = None,
+    meta: dict | None = None,
+) -> tuple[str, str]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    message_id = message_id or str(uuid.uuid4())
+    active_turn = {
+        "id": turn_id,
+        "message_id": message_id,
+        "previous_status": previous_status,
+        "started_at": started_at or now_iso,
+        "actor_user_id": actor_user_id,
+    }
+    if heartbeat_at:
+        active_turn["heartbeat_at"] = heartbeat_at
+    state = {
+        "active_turn": active_turn,
+        "previous_status": previous_status,
+        "model": "test-model",
+        "revision": 1,
+    }
+    await _add_session(db_env, session_id=session_id, status=status, state=state)
+    created_at = None
+    if message_age_seconds is not None:
+        created_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            seconds=message_age_seconds
+        )
+    async with db_env.factory() as db:
+        db.add(
+            AgentMessage(
+                id=message_id,
+                session_id=session_id,
+                role="assistant",
+                content="",
+                created_at=created_at,
+                updated_at=created_at,
+                meta=meta
+                or {
+                    "kind": "chat",
+                    "streaming": True,
+                    "stopped": False,
+                    "thinking": {"status": "thinking", "duration_ms": 0, "steps": []},
+                },
+            )
+        )
+        await db.commit()
+    return turn_id, message_id
+
+
+@pytest.mark.asyncio
+async def test_process_turn_releases_db_session_while_harness_blocks(
+    api_client, db_env, seed_base, monkeypatch
+):
+    from app.agent import harness as harness_mod
+
+    session_id = "sess-p13"
+    turn_id, message_id = await _prepare_active_turn(
+        db_env, session_id=session_id, turn_id="turn-p13"
+    )
+    counting = _CountingSessionFactory(db_env.factory)
+    monkeypatch.setattr(agent_api, "async_session_factory", counting)
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    seen: dict[str, object] = {}
+
+    async def fake_run(tool_ctx, messages, **kwargs):
+        seen["db"] = tool_ctx.db
+        seen["session_factory"] = tool_ctx.session_factory
+        seen["active_before"] = counting.active
+        started.set()
+        await release.wait()
+        seen["active_after"] = counting.active
+        return harness_mod.HarnessResult(
+            kind="chat", content="并发完成", reasoning="", tool_calls=[]
+        )
+
+    monkeypatch.setattr(harness_mod, "run_agent_turn", fake_run)
+    cancel_event = asyncio.Event()
+    task = asyncio.create_task(
+        agent_api._process_message_turn(
+            session_id, message_id, "你好", [], "test-model", cancel_event, turn_id
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+
+    assert seen["db"] is None
+    assert seen["session_factory"] is counting
+    assert seen["active_before"] == 0
+    assert counting.active == 0
+
+    # 阻塞期间另一个请求仍能读取会话，不会被长轮次占住连接/行锁。
+    get_resp = await api_client.get(f"/api/v1/agent/sessions/{session_id}")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["data"]["status"] == "planning"
+
+    release.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert seen["active_after"] == 0
+    row = await _read_session(db_env, session_id)
+    assert row.status == "success"
+    assert row.state["active_turn"] is None
+    messages = await _read_messages(db_env, session_id)
+    assistant = next(item for item in messages if item.id == message_id)
+    assert assistant.content == "并发完成"
+    assert assistant.meta["streaming"] is False
+
+
+@pytest.mark.asyncio
+async def test_stop_request_works_while_harness_blocks(api_client, db_env, seed_base, monkeypatch):
+    from app.agent import harness as harness_mod
+
+    session_id = "sess-p13-stop"
+    turn_id, message_id = await _prepare_active_turn(
+        db_env, session_id=session_id, turn_id="turn-p13-stop"
+    )
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_run(tool_ctx, messages, **kwargs):
+        started.set()
+        await release.wait()
+        return harness_mod.HarnessResult(
+            kind="chat", content="停止后不应覆盖", reasoning="", tool_calls=[]
+        )
+
+    monkeypatch.setattr(harness_mod, "run_agent_turn", fake_run)
+    cancel_event = asyncio.Event()
+    agent_api._cancel_events[session_id] = cancel_event
+    task = asyncio.create_task(
+        agent_api._process_message_turn(
+            session_id, message_id, "你好", [], "test-model", cancel_event, turn_id
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+
+    stop_resp = await api_client.post(f"/api/v1/agent/sessions/{session_id}/stop")
+    assert stop_resp.status_code == 200
+    assert cancel_event.is_set()
+
+    release.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    row = await _read_session(db_env, session_id)
+    assert row.status == "success"
+    assert row.state["active_turn"] is None
+    messages = await _read_messages(db_env, session_id)
+    assistant = next(item for item in messages if item.id == message_id)
+    assert assistant.meta["streaming"] is False
+    assert assistant.meta["stopped"] is True
+    assert assistant.content == ""
+
+
+def test_turn_staleness_prefers_heartbeat_and_ignores_in_process_cancel(monkeypatch):
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(seconds=agent_api.STALE_TURN_SECONDS + 60)).isoformat()
+    fresh = now.isoformat()
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+
+    assert agent_api._turn_is_stale("s1", {"started_at": old, "heartbeat_at": fresh}) is False
+    assert agent_api._turn_is_stale("s1", {"started_at": fresh, "heartbeat_at": old}) is True
+    assert agent_api._turn_is_stale("s1", {"started_at": old}) is True
+    assert agent_api._turn_is_stale("s1", {}) is False
+    assert agent_api._turn_is_stale("s1", None) is False
+
+    agent_api._cancel_events["s1"] = asyncio.Event()
+    assert agent_api._turn_is_stale("s1", {"started_at": old}) is False
+
+
+@pytest.mark.asyncio
+async def test_persist_message_refreshes_heartbeat_and_rejects_stopped(
+    db_env, seed_base, monkeypatch
+):
+    monkeypatch.setattr(agent_api, "async_session_factory", db_env.factory)
+    old_heartbeat = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    turn_id, message_id = await _prepare_active_turn(
+        db_env,
+        session_id="sess-heartbeat",
+        turn_id="turn-heartbeat",
+        heartbeat_at=old_heartbeat,
+    )
+
+    ok = await agent_api._persist_message(
+        message_id,
+        "第一段",
+        {"streaming": True},
+        session_id="sess-heartbeat",
+        turn_id=turn_id,
+    )
+    assert ok is True
+    row = await _read_session(db_env, "sess-heartbeat")
+    heartbeat = row.state["active_turn"]["heartbeat_at"]
+    assert heartbeat != old_heartbeat
+    assert (
+        datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat)
+    ).total_seconds() < 60
+    assert row.state["revision"] == 2
+
+    async with db_env.factory() as db:
+        message = await db.get(AgentMessage, message_id)
+        message.meta = {**message.meta, "stopped": True}
+        await db.commit()
+
+    rejected = await agent_api._persist_message(
+        message_id,
+        "不应写入",
+        {"streaming": True},
+        session_id="sess-heartbeat",
+        turn_id=turn_id,
+    )
+    assert rejected is False
+    async with db_env.factory() as db:
+        message = await db.get(AgentMessage, message_id)
+        assert message.content == "第一段"
+
+
+@pytest.mark.asyncio
+async def test_heal_stale_turn_keeps_long_running_turn_with_fresh_heartbeat(
+    db_env, seed_base, monkeypatch
+):
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+    now = datetime.now(timezone.utc)
+    await _prepare_active_turn(
+        db_env,
+        session_id="sess-long-turn",
+        turn_id="turn-long",
+        started_at=(now - timedelta(minutes=10)).isoformat(),
+        heartbeat_at=now.isoformat(),
+    )
+    async with db_env.factory() as db:
+        row = await db.get(AgentSession, "sess-long-turn")
+        await agent_api._heal_stale_turn(db, row)
+
+    row = await _read_session(db_env, "sess-long-turn")
+    assert row.status == "planning"
+    assert row.state["active_turn"]["id"] == "turn-long"
+    messages = await _read_messages(db_env, "sess-long-turn")
+    assert messages[-1].meta["streaming"] is True
+
+
+@pytest.mark.asyncio
+async def test_heal_stale_turn_clears_dead_turn_and_converges_trace(
+    db_env, seed_base, monkeypatch
+):
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+    old = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    await _prepare_active_turn(
+        db_env,
+        session_id="sess-dead-turn",
+        turn_id="turn-dead",
+        previous_status="idle",
+        started_at=old,
+        message_age_seconds=600,
+        meta={
+            "kind": "chat",
+            "streaming": True,
+            "stopped": False,
+            "tool_calls": [
+                {
+                    "id": "call-dead",
+                    "name": "get_task_logs",
+                    "status": "running",
+                    "result_preview": "",
+                }
+            ],
+            "thinking": {"status": "thinking", "duration_ms": 0, "steps": []},
+        },
+    )
+    async with db_env.factory() as db:
+        row = await db.get(AgentSession, "sess-dead-turn")
+        await agent_api._heal_stale_turn(db, row)
+
+    row = await _read_session(db_env, "sess-dead-turn")
+    assert row.status == "idle"
+    assert row.state["active_turn"] is None
+    assert row.state["revision"] >= 2
+    messages = await _read_messages(db_env, "sess-dead-turn")
+    message = messages[-1]
+    assert message.meta["streaming"] is False
+    assert message.meta["stopped"] is True
+    call = message.meta["tool_calls"][0]
+    assert call["status"] == "error"
+    assert call["result_preview"] == "已停止"
+
+
+@pytest.mark.asyncio
+async def test_process_turn_cancels_when_persist_reports_turn_invalidated(
+    api_client, db_env, seed_base, monkeypatch
+):
+    from app.agent import harness as harness_mod
+
+    session_id = "sess-flush-fail"
+    turn_id, message_id = await _prepare_active_turn(
+        db_env, session_id=session_id, turn_id="turn-flush-fail", previous_status="idle"
+    )
+    monkeypatch.setattr(agent_api, "_cancel_events", {})
+    calls = {"n": 0}
+
+    async def fake_persist(*args, **kwargs):
+        calls["n"] += 1
+        return calls["n"] == 1
+
+    async def fake_run(tool_ctx, messages, *, cancel_event=None, on_progress=None, **kwargs):
+        await asyncio.sleep(0.25)
+        if on_progress is not None:
+            await on_progress({"content": "半截", "reasoning": "", "tool_calls": []})
+        return harness_mod.HarnessResult(
+            kind="chat", content="不应继续", reasoning="", tool_calls=[]
+        )
+
+    monkeypatch.setattr(agent_api, "_persist_message", fake_persist)
+    monkeypatch.setattr(harness_mod, "run_agent_turn", fake_run)
+    cancel_event = asyncio.Event()
+    await asyncio.wait_for(
+        agent_api._process_message_turn(
+            session_id, message_id, "你好", [], "test-model", cancel_event, turn_id
+        ),
+        timeout=5.0,
+    )
+
+    assert calls["n"] >= 2
+    assert cancel_event.is_set()
+    row = await _read_session(db_env, session_id)
+    assert row.state["active_turn"] is None
+
+
+@pytest.mark.asyncio
+async def test_stop_endpoint_converges_running_tool_trace(api_client, db_env):
+    await _add_session(
+        db_env,
+        session_id="sess-stop-trace",
+        status="planning",
+        state=_active_state("turn-stop-trace"),
+    )
+    async with db_env.factory() as db:
+        db.add(
+            AgentMessage(
+                session_id="sess-stop-trace",
+                role="assistant",
+                content="半截",
+                meta={
+                    "kind": "chat",
+                    "streaming": True,
+                    "stopped": False,
+                    "tool_calls": [
+                        {
+                            "id": "call-running",
+                            "name": "get_task_logs",
+                            "status": "running",
+                            "result_preview": "",
+                        }
+                    ],
+                    "thinking": {"status": "thinking", "duration_ms": 0, "steps": []},
+                },
+            )
+        )
+        await db.commit()
+
+    response = await api_client.post("/api/v1/agent/sessions/sess-stop-trace/stop")
+    assert response.status_code == 200
+    messages = await _read_messages(db_env, "sess-stop-trace")
+    meta = messages[-1].meta
+    assert meta["tool_calls"][0]["status"] == "error"
+    assert meta["tool_calls"][0]["result_preview"] == "已停止"
+    assert meta["streaming"] is False
+    assert meta["stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_propose_step_retry_pins_upstream_run1_version(db_env, seed_base, monkeypatch):
+    from app.agent import tools as tools_mod
+
+    async with db_env.factory() as db:
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-run2",
+            version_id="ver-run2",
+            standard_type="molecule_table",
+            name="第二轮分子表",
+            filename="run2.csv",
+            version=2,
+            source_task_id="task-run2",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-run1",
+            version_id="ver-run1",
+            standard_type="molecule_table",
+            name="第一轮分子表",
+            filename="run1.csv",
+            version=1,
+            source_task_id="task-run1",
+        )
+        await db.commit()
+
+    source_plan = _plan(
+        plan_id="plan_1",
+        status="failed",
+        approved=True,
+        steps=[
+            _step(
+                "s1",
+                tool_slug="boltz2-structure-prediction",
+                status="success",
+                task_id="task-run1",
+            ),
+            _step("s2", tool_slug="molp-pc-admet-prediction", status="failed"),
+        ],
+    )
+    source_plan["run_generation"] = 3
+    state = {"plans": [source_plan], "active_plan_id": "plan_1"}
+    async with db_env.factory() as db:
+        from app.agent.context import build_tool_catalog
+
+        catalog = await build_tool_catalog(db)
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_state=state,
+            session_status="failed",
+            project_context={"tools": catalog, "proteins": []},
+            user_message="从 ADMET 重跑",
+        )
+        res = await tools_mod.execute_tool(
+            ctx, "propose_step_retry", {"step_key": "s2", "reason": "验证钉扎"}
+        )
+
+    assert res.get("ok") is True
+    retry_source = ctx.staged_plan["retry_source"]
+    assert retry_source["plan_id"] == "plan_1"
+    assert retry_source["run_generation"] == 3
+    assert retry_source["step_key"] == "s2"
+    assert retry_source["pinned_versions"] == {"molecule_table@1": "ver-run1"}
+
+
+@pytest.mark.asyncio
+async def test_propose_step_retry_rejects_unknown_plan_and_disabled_step(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    state = {
+        "plans": [
+            _plan(
+                steps=[
+                    _step(
+                        "s1",
+                        tool_slug="molp-pc-admet-prediction",
+                        status="failed",
+                        enabled=False,
+                    )
+                ]
+            )
+        ],
+        "active_plan_id": "plan_1",
+    }
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_state=state,
+            session_status="failed",
+            project_context={"tools": [], "proteins": []},
+            user_message="重跑",
+        )
+        missing = await tools_mod.execute_tool(
+            ctx, "propose_step_retry", {"plan_id": "plan_missing"}
+        )
+        assert "未找到指定的方案" in missing["error"]
+
+        unknown_step = await tools_mod.execute_tool(
+            ctx, "propose_step_retry", {"plan_id": "plan_1", "step_key": "nope"}
+        )
+        assert "未找到步骤" in unknown_step["error"]
+
+        disabled = await tools_mod.execute_tool(
+            ctx, "propose_step_retry", {"plan_id": "plan_1", "step_key": "s1"}
+        )
+        assert "已被禁用" in disabled["error"]
+
+
+@pytest.mark.asyncio
+async def test_validate_pinned_versions_checks_availability_and_project(db_env, seed_base):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with db_env.factory() as db:
+        db.add(
+            Project(
+                id="project-2",
+                organization_id="org-1",
+                created_by="user-1",
+                name="其他项目",
+                status="active",
+            )
+        )
+        await db.flush()
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-pin-ok",
+            version_id="ver-pin-ok",
+            standard_type="molecule_table",
+            name="可用钉扎",
+            filename="pin-ok.csv",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-pin-expired",
+            version_id="ver-pin-expired",
+            standard_type="molecule_table",
+            name="过期钉扎",
+            filename="pin-expired.csv",
+            expires_at=now - timedelta(hours=1),
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-pin-deleted",
+            version_id="ver-pin-deleted",
+            standard_type="molecule_table",
+            name="删除钉扎",
+            filename="pin-deleted.csv",
+            status="deleted",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-pin-other",
+            version_id="ver-pin-other",
+            project_id="project-2",
+            standard_type="molecule_table",
+            name="跨项目钉扎",
+            filename="pin-other.csv",
+        )
+        await db.commit()
+
+    async with db_env.factory() as db:
+        assert (
+            await engine_mod.validate_pinned_versions(
+                db, "project-1", {"molecule_table@1": "ver-pin-ok"}
+            )
+            is None
+        )
+        assert (
+            await engine_mod.validate_pinned_versions(
+                db, "project-1", {"molecule_table@1": "ver-missing"}
+            )
+            == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        )
+        assert await engine_mod.validate_pinned_versions(
+            db, "project-1", {"molecule_table@1": "ver-pin-expired"}
+        ) == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        assert await engine_mod.validate_pinned_versions(
+            db, "project-1", {"molecule_table@1": "ver-pin-deleted"}
+        ) == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+        assert await engine_mod.validate_pinned_versions(
+            db, "project-1", {"molecule_table@1": "ver-pin-other"}
+        ) == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+
+
+def _retry_plan_state(pinned_version: str = "ver-run1") -> dict:
+    plan = _plan(
+        plan_id="plan_1",
+        status="running",
+        approved=True,
+        steps=[_step("s1", tool_slug="molp-pc-admet-prediction", status="failed")],
+    )
+    plan["retry_source"] = {
+        "plan_id": "plan_1",
+        "run_generation": 2,
+        "step_key": "s1",
+        "pinned_versions": {"molecule_table@1": pinned_version},
+    }
+    return {"plans": [plan], "active_plan_id": "plan_1", "previous_status": "success"}
+
+
+@pytest.mark.asyncio
+async def test_submit_step_uses_pinned_versions_as_baseline_and_available_overrides(
+    db_env, seed_base, monkeypatch
+):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with db_env.factory() as db:
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-run1",
+            version_id="ver-run1",
+            standard_type="molecule_table",
+            name="第一轮分子表",
+            filename="run1.csv",
+            version=1,
+            source_task_id="task-run1",
+        )
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-run2",
+            version_id="ver-run2",
+            standard_type="molecule_table",
+            name="第二轮分子表",
+            filename="run2.csv",
+            version=2,
+            source_task_id="task-run2",
+        )
+        await db.commit()
+
+    captured: dict[str, object] = {}
+
+    async def fake_create(*, db, current_user, task_data, extra_data=None):
+        captured["task_data"] = task_data
+        return SimpleNamespace(id="task-new")
+
+    monkeypatch.setattr(engine_mod, "create_and_schedule_tool_task", fake_create)
+    await _add_session(
+        db_env,
+        session_id="sess-submit-pin",
+        status="running",
+        state=_retry_plan_state(),
+    )
+
+    async with db_env.factory() as db:
+        session_row = await db.get(AgentSession, "sess-submit-pin")
+        step = _step("s1", tool_slug="molp-pc-admet-prediction", status="failed")
+        task = await engine_mod.submit_step(
+            db,
+            session_row=session_row,
+            step=step,
+            available={},
+            actor_user_id="user-1",
+        )
+        assert task is not None
+        assert captured["task_data"].input_bindings == {"molecules": "ver-run1"}
+
+    async with db_env.factory() as db:
+        session_row = await db.get(AgentSession, "sess-submit-pin")
+        step = _step("s1", tool_slug="molp-pc-admet-prediction", status="failed")
+        task = await engine_mod.submit_step(
+            db,
+            session_row=session_row,
+            step=step,
+            available={"molecule_table@1": "ver-run2"},
+            actor_user_id="user-1",
+        )
+        assert task is not None
+        assert captured["task_data"].input_bindings == {"molecules": "ver-run2"}
+
+    async with db_env.factory() as db:
+        ver = await db.get(ArtifactVersion, "ver-run1")
+        ver.expires_at = now - timedelta(hours=1)
+        await db.commit()
+
+    async with db_env.factory() as db:
+        session_row = await db.get(AgentSession, "sess-submit-pin")
+        step = _step("s1", tool_slug="molp-pc-admet-prediction", status="failed")
+        task = await engine_mod.submit_step(
+            db,
+            session_row=session_row,
+            step=step,
+            available={},
+            actor_user_id="user-1",
+        )
+        assert task is None
+        assert step["status"] == "failed"
+        assert step["error"] == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+
+
+@pytest.mark.asyncio
+async def test_plan_validation_rejects_expired_pinned_version(db_env, seed_base):
+    from fastapi import HTTPException
+
+    async with db_env.factory() as db:
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-approve-pin",
+            version_id="ver-approve-pin",
+            standard_type="molecule_table",
+            name="审批钉扎",
+            filename="approve-pin.csv",
+            expires_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1),
+        )
+        await db.commit()
+
+    plan = _plan(
+        status="awaiting_approval",
+        steps=[_step("s1", tool_slug="molp-pc-admet-prediction", status="pending")],
+    )
+    plan["retry_source"] = {
+        "plan_id": "plan_1",
+        "run_generation": 1,
+        "step_key": "s1",
+        "pinned_versions": {"molecule_table@1": "ver-approve-pin"},
+    }
+    await _add_session(
+        db_env, session_id="sess-approve-pin", status="awaiting_approval", state={}
+    )
+    async with db_env.factory() as db:
+        row = await db.get(AgentSession, "sess-approve-pin")
+        with pytest.raises(HTTPException) as excinfo:
+            await agent_api._validate_plan_or_400(db, row, plan)
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail == "重跑绑定的上游产物版本不可用或已过期，请重新选择或重建工作流"
+
+
+def test_sanitize_json_value_removes_non_finite_and_normalizes_keys():
+    raw = {
+        "nan": float("nan"),
+        "inf": float("inf"),
+        "ninf": float("-inf"),
+        "list": [float("inf"), 1.5, float("nan")],
+        3: {"nested": float("-inf")},
+        "ok": True,
+    }
+    cleaned = agent_api._sanitize_json_value(raw)
+    assert cleaned["nan"] is None
+    assert cleaned["inf"] is None
+    assert cleaned["ninf"] is None
+    assert cleaned["list"] == [None, 1.5, None]
+    assert cleaned["3"] == {"nested": None}
+    assert cleaned["ok"] is True
+    json.dumps(cleaned, ensure_ascii=False, allow_nan=False)
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_rejects_nan_arguments(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        res = await tools_mod.execute_tool(
+            ctx, "get_task_detail", '{"task_id": "task-x", "bad": NaN}'
+        )
+    assert "工具参数 JSON 解析失败" in res["error"]
+    assert "不允许非有限数值" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_send_message_with_nan_tool_arguments_persists_valid_json(
+    api_client, db_env, seed_base, monkeypatch
+):
+    await _add_session(db_env, session_id="sess-nan-tool", status="idle", state={})
+    rounds = {"n": 0}
+
+    async def nan_stream(messages, **kwargs):
+        rounds["n"] += 1
+        if rounds["n"] == 1:
+            yield {
+                "type": "tool_calls",
+                "tool_calls": [
+                    {
+                        "id": "call-nan",
+                        "type": "function",
+                        "function": {
+                            "name": "get_task_logs",
+                            "arguments": '{"task_id": "task-nan", "tail_lines": NaN}',
+                        },
+                    }
+                ],
+            }
+            return
+        tool_messages = [item for item in messages if item.get("role") == "tool"]
+        assert tool_messages
+        assert "工具参数 JSON 解析失败" in tool_messages[-1]["content"]
+        assert "不允许非有限数值" in tool_messages[-1]["content"]
+        yield {"type": "content", "text": "工具参数包含非法数值，已安全结束。"}
+
+    monkeypatch.setattr(llm_mod, "chat_stream_events", nan_stream)
+    done = asyncio.Event()
+    original_finalize = agent_api._finalize_chat
+
+    async def wrapped_finalize(*args, **kwargs):
+        await original_finalize(*args, **kwargs)
+        done.set()
+
+    monkeypatch.setattr(agent_api, "_finalize_chat", wrapped_finalize)
+    response = await api_client.post(
+        "/api/v1/agent/sessions/sess-nan-tool/messages", json={"content": "读日志"}
+    )
+    assert response.status_code == 200
+    await asyncio.wait_for(done.wait(), timeout=5.0)
+
+    messages = await _read_messages(db_env, "sess-nan-tool")
+    assistant = [item for item in messages if item.role == "assistant"][-1]
+    assert assistant.content == "工具参数包含非法数值，已安全结束。"
+    call = assistant.meta["tool_calls"][0]
+    assert call["status"] == "error"
+    assert "工具参数 JSON 解析失败" in call["result_preview"]
+    json.dumps(assistant.meta, ensure_ascii=False, allow_nan=False)
+    row = await _read_session(db_env, "sess-nan-tool")
+    assert row.status == "idle"
+    assert row.state["active_turn"] is None
+
+
+# ---------------------------------------------------------------------------
+# Codex Review P2：工具调用降级 / 流式预览 / 表格与日志 / 计划校验 / 轨迹目标
+# ---------------------------------------------------------------------------
+
+
+def test_looks_like_tool_calling_unsupported_classification():
+    assert llm_mod._looks_like_tool_calling_unsupported(
+        "tools parameter is not supported by this model"
+    )
+    assert llm_mod._looks_like_tool_calling_unsupported("unknown field tool_choice")
+    assert llm_mod._looks_like_tool_calling_unsupported(
+        "function calling is unsupported for this endpoint"
+    )
+    assert not llm_mod._looks_like_tool_calling_unsupported(
+        "context length exceeded maximum tokens"
+    )
+    assert not llm_mod._looks_like_tool_calling_unsupported("invalid api key")
+    assert not llm_mod._looks_like_tool_calling_unsupported("")
+
+
+class _FakeHttpResponse:
+    def __init__(self, status_code: int, body: bytes = b"", lines: list[str] | None = None):
+        self.status_code = status_code
+        self._body = body
+        self._lines = lines or []
+
+    async def aread(self) -> bytes:
+        return self._body
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+
+class _FakeHttpStream:
+    def __init__(self, response: _FakeHttpResponse) -> None:
+        self._response = response
+
+    async def __aenter__(self):
+        return self._response
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeHttpClient:
+    def __init__(self, response: _FakeHttpResponse) -> None:
+        self._response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def stream(self, *args, **kwargs):
+        return _FakeHttpStream(self._response)
+
+
+def _patch_llm_http_response(monkeypatch, response: _FakeHttpResponse) -> None:
+    monkeypatch.setattr(
+        llm_mod.httpx, "AsyncClient", lambda *args, **kwargs: _FakeHttpClient(response)
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_events_http_400_context_length_is_not_tool_unsupported(monkeypatch):
+    _patch_llm_http_response(
+        monkeypatch,
+        _FakeHttpResponse(400, b'{"error":"context length exceeded maximum tokens"}'),
+    )
+    tools = [{"type": "function", "function": {"name": "x", "parameters": {}}}]
+    with pytest.raises(RuntimeError) as excinfo:
+        async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}], tools=tools):
+            pass
+    assert not isinstance(excinfo.value, llm_mod.ToolCallingUnsupportedError)
+    assert "LLM 请求失败（HTTP 400）" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, b'{"error":"tools parameter is not supported by this model"}'),
+        (422, b'{"error":"unknown field tool_choice"}'),
+    ],
+)
+async def test_chat_stream_events_http_400_tools_unsupported_raises(monkeypatch, status, body):
+    _patch_llm_http_response(monkeypatch, _FakeHttpResponse(status, body))
+    tools = [{"type": "function", "function": {"name": "x", "parameters": {}}}]
+    with pytest.raises(llm_mod.ToolCallingUnsupportedError):
+        async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}], tools=tools):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_events_sse_error_frame_classification(monkeypatch):
+    _patch_llm_lines(
+        monkeypatch,
+        ['data: {"error":{"message":"tools are not supported by this model"}}'],
+    )
+    tools = [{"type": "function", "function": {"name": "x", "parameters": {}}}]
+    with pytest.raises(llm_mod.ToolCallingUnsupportedError):
+        async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}], tools=tools):
+            pass
+
+    _patch_llm_lines(
+        monkeypatch,
+        ['data: {"error":{"message":"upstream gateway timeout"}}'],
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}]):
+            pass
+    assert "LLM 流式返回错误" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_events_finish_reason_length_emits_finish_then_raises(monkeypatch):
+    _patch_llm_lines(
+        monkeypatch,
+        [
+            'data: {"choices":[{"finish_reason":"length","delta":{"content":"半截正文"}}]}',
+            "data: [DONE]",
+        ],
+    )
+    events: list[dict] = []
+    with pytest.raises(RuntimeError) as excinfo:
+        async for event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}]):
+            events.append(event)
+    assert events and events[0]["type"] == "finish"
+    assert events[0]["reason"] == "length"
+    assert "max_tokens" in events[0]["error"]
+    assert "max_tokens" in str(excinfo.value)
+
+
+def test_supports_native_tools_accepts_var_keyword(monkeypatch):
+    async def fake_var_keyword(messages, **kwargs):
+        yield {"type": "content", "text": ""}
+
+    monkeypatch.setattr(llm_mod, "chat_stream_events", fake_var_keyword)
+    assert agent_api._supports_native_tools() is True
+
+    async def fake_explicit(messages, *, model=None):
+        yield {"type": "content", "text": ""}
+
+    monkeypatch.setattr(llm_mod, "chat_stream_events", fake_explicit)
+    assert agent_api._supports_native_tools() is False
+
+
+@pytest.mark.asyncio
+async def test_harness_later_round_failure_keeps_trace_and_reports_failure(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import harness as harness_mod
+
+    tool = seed_base.tools["boltz2-structure-prediction"]
+    async with db_env.factory() as db:
+        db.add(
+            Task(
+                id="task-harness-trace",
+                user_id="user-1",
+                project_id="project-1",
+                tool_id=tool["tool_id"],
+                tool_version_id=tool["version_id"],
+                name="轨迹任务",
+                status="FAILED",
+                priority="normal",
+                error_message="容器退出码 1",
+            )
+        )
+        await db.commit()
+
+    rounds = {"n": 0}
+
+    async def fake_stream(messages, **kwargs):
+        rounds["n"] += 1
+        if rounds["n"] == 1:
+            yield {
+                "type": "tool_calls",
+                "tool_calls": [
+                    {
+                        "id": "call-detail",
+                        "type": "function",
+                        "function": {
+                            "name": "get_task_detail",
+                            "arguments": '{"task_id": "task-harness-trace"}',
+                        },
+                    }
+                ],
+            }
+            return
+        raise RuntimeError("上游连接中断")
+
+    monkeypatch.setattr(llm_mod, "chat_stream_events", fake_stream)
+    from app.agent import tools as tools_mod
+
+    tool_ctx = tools_mod.ToolContext(
+        project_id="project-1",
+        session_factory=db_env.factory,
+        project_context={"tools": [], "proteins": []},
+        user_message="为什么失败",
+    )
+    result = await harness_mod.run_agent_turn(
+        tool_ctx, [{"role": "user", "content": "为什么失败"}]
+    )
+    assert result.kind == "chat"
+    assert "后续分析中断" in result.content
+    assert "RuntimeError" in result.content
+    assert result.tool_calls[0]["status"] == "done"
+    assert result.tool_calls[0]["target"] == {
+        "kind": "task",
+        "task_id": "task-harness-trace",
+    }
+
+
+def test_clean_streaming_preview_is_monotonic_and_holds_partial_markers():
+    from app.agent import harness as harness_mod
+
+    text = '好的，我来分析。\n[SUGGESTIONS] ["继续"]'
+    previous = ""
+    for index in range(1, len(text) + 1):
+        preview = harness_mod._clean_streaming_preview(text[:index])
+        assert preview.startswith(previous)
+        previous = preview
+    assert previous == "好的，我来分析。"
+
+    plan_text = '说明\n```plan_json\n{"mode":"plan","steps":[]}'
+    previous = ""
+    for index in range(1, len(plan_text) + 1):
+        preview = harness_mod._clean_streaming_preview(plan_text[:index])
+        assert preview.startswith(previous)
+        previous = preview
+    assert previous == "说明"
+
+    assert harness_mod._clean_streaming_preview("[SUGGESTIONS] [\"a\"]") == ""
+    assert harness_mod._clean_streaming_preview("[SUG") == ""
+
+
+@pytest.mark.asyncio
+async def test_harness_plan_json_only_fallback_has_no_json_leak(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import harness as harness_mod
+
+    async with db_env.factory() as db:
+        context = await context_mod.build_project_context(db, "project-1")
+
+    async def fake_stream(messages, **kwargs):
+        yield {"type": "content", "text": "```plan_json\n"}
+        yield {
+            "type": "content",
+            "text": json.dumps(
+                {
+                    "mode": "plan",
+                    "intent": "重跑 ADMET",
+                    "steps": [
+                        {
+                            "key": "step1",
+                            "tool_slug": "molp-pc-admet-prediction",
+                            "title": "ADMET",
+                            "params": {},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+        yield {"type": "content", "text": "\n```"}
+
+    monkeypatch.setattr(llm_mod, "chat_stream_events", fake_stream)
+    from app.agent import tools as tools_mod
+
+    tool_ctx = tools_mod.ToolContext(
+        project_id="project-1",
+        session_factory=db_env.factory,
+        project_context=context,
+        user_message="重跑 ADMET",
+    )
+    result = await harness_mod.run_agent_turn(
+        tool_ctx, [{"role": "user", "content": "重跑 ADMET"}]
+    )
+    assert result.kind == "plan"
+    assert result.content == "已生成待审批方案，请在右侧确认后执行。"
+    assert "plan_json" not in result.content
+    assert "{" not in result.content
+    assert [step["tool_slug"] for step in result.plan_data["steps"]] == [
+        "molp-pc-admet-prediction"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_read_table_incremental_utf8_decoding_across_byte_chunks(monkeypatch):
+    from app.storage import factory as storage_factory
+
+    text = "SMILES,名称\nCCO,乙醇\nCCN,乙胺\n"
+    chunks = [bytes([byte]) for byte in text.encode("utf-8")]
+    monkeypatch.setattr(
+        storage_factory, "get_storage_backend", lambda *args, **kwargs: _FakeStorage(chunks)
+    )
+    header, body, total_rows, truncated = await engine_mod._read_table(
+        _FakeTableDb(), "version-utf8", max_rows=10
+    )
+    assert header == ["SMILES", "名称"]
+    assert body == [["CCO", "乙醇"], ["CCN", "乙胺"]]
+    assert total_rows == 2
+    assert truncated is False
+
+
+def test_to_float_handles_thousands_and_non_finite():
+    from app.agent import tools as tools_mod
+
+    assert tools_mod._to_float("1,234.5") == 1234.5
+    assert tools_mod._to_float("+12,345") == 12345.0
+    assert tools_mod._to_float("1,23") is None
+    assert tools_mod._to_float("1.23") == 1.23
+    assert tools_mod._to_float("nan") is None
+    assert tools_mod._to_float("inf") is None
+    assert tools_mod._to_float("-inf") is None
+    assert tools_mod._to_float(True) is None
+    assert tools_mod._to_float(None) is None
+    assert tools_mod._to_float("0") == 0.0
+
+
+def test_matches_filter_contains_uses_string_expected():
+    from app.agent import tools as tools_mod
+
+    assert tools_mod._matches_filter("value=0", "contains", 0) is True
+    assert tools_mod._matches_filter("flag=False", "contains", False) is True
+    assert tools_mod._matches_filter("abc", "contains", None) is True
+    assert tools_mod._matches_filter("abc", "contains", "b") is True
+    assert tools_mod._matches_filter("abc", "contains", "z") is False
+
+
+@pytest.mark.asyncio
+async def test_query_molecule_table_sorts_non_finite_last_and_flags_sample_stats(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import tools as tools_mod
+
+    async with db_env.factory() as db:
+        await _seed_artifact_version(
+            db,
+            artifact_id="art-query",
+            version_id="ver-query",
+            standard_type="molecule_table",
+            name="查询表",
+            filename="query.csv",
+        )
+        await db.commit()
+
+    sort_header = ["SMILES", "score"]
+    sort_rows = [
+        ["m1", "1.5"],
+        ["m2", "nan"],
+        ["m3", "3.0"],
+        ["m4", "inf"],
+        ["m5", ""],
+    ]
+
+    async def fake_sorted(db, version_id, max_rows=50):
+        return sort_header, sort_rows, len(sort_rows), False
+
+    monkeypatch.setattr(tools_mod, "_read_table", fake_sorted)
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        sorted_res = await tools_mod.execute_tool(
+            ctx,
+            "query_molecule_table",
+            {"artifact_id": "art-query", "sort_by": "score", "sort_order": "desc", "top_k": 10},
+        )
+    assert [row["score"] for row in sorted_res["rows"]] == [
+        "3.0",
+        "1.5",
+        "nan",
+        "inf",
+        "",
+    ]
+    assert sorted_res["total_rows_exact"] is True
+    assert "stats_note" not in sorted_res
+
+    sample_header = ["SMILES", "mw"]
+    sample_rows = [[f"mol-{index}", str(100 + index)] for index in range(7)]
+
+    async def fake_sampled(db, version_id, max_rows=50):
+        return sample_header, sample_rows, 100, True
+
+    monkeypatch.setattr(tools_mod, "_read_table", fake_sampled)
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        sample_res = await tools_mod.execute_tool(
+            ctx,
+            "query_molecule_table",
+            {
+                "artifact_id": "art-query",
+                "filters": [{"column": "SMILES", "op": "contains", "value": 0}],
+            },
+        )
+    assert sample_res["total_rows"] == 100
+    assert sample_res["scanned_rows"] == 7
+    assert sample_res["matched_rows"] == 1
+    assert sample_res["truncated"] is True
+    assert sample_res["total_rows_exact"] is False
+    assert "仅统计已扫描样本行" in sample_res["stats_note"]
+
+
+async def _seed_task_with_logs(db_env, seed_base, logs: list[dict]) -> str:
+    from app.models.tasks import TaskLog
+
+    tool = seed_base.tools["boltz2-structure-prediction"]
+    task_id = "task-logs"
+    async with db_env.factory() as db:
+        db.add(
+            Task(
+                id=task_id,
+                user_id="user-1",
+                project_id="project-1",
+                tool_id=tool["tool_id"],
+                tool_version_id=tool["version_id"],
+                name="日志任务",
+                status="FAILED",
+                priority="normal",
+                error_message="运行失败",
+            )
+        )
+        for item in logs:
+            db.add(
+                TaskLog(
+                    id=item["id"],
+                    task_id=task_id,
+                    timestamp=item["timestamp"],
+                    level=item["level"],
+                    message=item["message"],
+                    log_data=item.get("log_data") or {},
+                )
+            )
+        await db.commit()
+    return task_id
+
+
+@pytest.mark.asyncio
+async def test_get_task_logs_error_mode_merges_runtime_and_dedupes(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    base = datetime(2026, 12, 2, 10, 0, 0)
+    await _seed_task_with_logs(
+        db_env,
+        seed_base,
+        [
+            {
+                "id": "log-1",
+                "timestamp": base + timedelta(seconds=1),
+                "level": "ERROR",
+                "message": "ERROR_EARLY",
+            },
+            {
+                "id": "log-2",
+                "timestamp": base + timedelta(seconds=2),
+                "level": "INFO",
+                "message": "INFO_NOT_RUNTIME",
+                "log_data": {"source": "stdout"},
+            },
+            {
+                "id": "log-3",
+                "timestamp": base + timedelta(seconds=3),
+                "level": "INFO",
+                "message": "runtime-3",
+                "log_data": {"source": "runtime"},
+            },
+            {
+                "id": "log-4",
+                "timestamp": base + timedelta(seconds=4),
+                "level": "ERROR",
+                "message": "ERROR_4",
+                "log_data": {"source": "runtime"},
+            },
+            {
+                "id": "log-5",
+                "timestamp": base + timedelta(seconds=5),
+                "level": "INFO",
+                "message": "runtime-5",
+                "log_data": {"source": "runtime"},
+            },
+        ],
+    )
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        short = await tools_mod.execute_tool(
+            ctx, "get_task_logs", {"task_id": "task-logs", "level": "ERROR", "tail_lines": 3}
+        )
+        full = await tools_mod.execute_tool(
+            ctx, "get_task_logs", {"task_id": "task-logs", "level": "ERROR", "tail_lines": 10}
+        )
+
+    assert short["line_count"] == 3
+    assert "runtime-3" in short["logs"]
+    assert "ERROR_4" in short["logs"]
+    assert "runtime-5" in short["logs"]
+    assert "ERROR_EARLY" not in short["logs"]
+    assert "INFO_NOT_RUNTIME" not in short["logs"]
+    assert "已自动合并最近的全部级别运行日志尾部" in short["note"]
+
+    assert full["line_count"] == 4
+    assert "ERROR_EARLY" in full["logs"]
+    assert "INFO_NOT_RUNTIME" not in full["logs"]
+    positions = [
+        full["logs"].index(token)
+        for token in ("ERROR_EARLY", "runtime-3", "ERROR_4", "runtime-5")
+    ]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.asyncio
+async def test_get_task_logs_truncates_oversized_single_line(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    await _seed_task_with_logs(
+        db_env,
+        seed_base,
+        [
+            {
+                "id": "log-huge",
+                "timestamp": datetime(2026, 12, 2, 11, 0, 0),
+                "level": "INFO",
+                "message": "X" * 20000,
+            }
+        ],
+    )
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        res = await tools_mod.execute_tool(
+            ctx, "get_task_logs", {"task_id": "task-logs", "tail_lines": 5}
+        )
+    assert res["truncated"] is True
+    assert res["line_count"] == 1
+    assert len(res["logs"]) == 12000
+    assert res["logs"].startswith(tools_mod._LOG_TRUNCATED_PREFIX)
+
+
+@pytest.mark.asyncio
+async def test_get_tool_schema_falls_back_to_legacy_input_types(db_env, seed_base, monkeypatch):
+    from app.agent import tools as tools_mod
+
+    async def fake_load_schemas(db, slugs):
+        return {}
+
+    monkeypatch.setattr(tools_mod, "load_parameter_schemas", fake_load_schemas)
+    legacy_meta = {
+        "slug": "legacy-tool",
+        "name": "旧版工具",
+        "stage": "generation",
+        "description": "旧模板",
+        "input_types": ["protein"],
+        "output_types": ["molecule"],
+        "params_schema": {},
+    }
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            project_context={"tools": [legacy_meta], "proteins": []},
+        )
+        res = await tools_mod.execute_tool(
+            ctx, "get_tool_schema", {"tool_slug": "legacy-tool"}
+        )
+    assert res["inputs"] == ["protein"]
+    assert res["outputs"] == ["molecule"]
+    assert res["param_count"] == 0
+    assert res["name"] == "旧版工具"
+
+
+@pytest.mark.asyncio
+async def test_propose_plan_rejects_non_dict_and_too_many_steps(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        non_dict = await tools_mod.execute_tool(
+            ctx, "propose_plan", {"intent": "测试", "steps": ["bad-step"]}
+        )
+        assert non_dict["ok"] is False
+        assert "JSON 对象" in non_dict["validation_errors"][0]
+
+        too_many = await tools_mod.execute_tool(
+            ctx,
+            "propose_plan",
+            {
+                "intent": "测试",
+                "steps": [{"tool_slug": "boltz2-structure-prediction"} for _ in range(7)],
+            },
+        )
+        assert too_many["ok"] is False
+        assert "不能超过 6 步" in too_many["validation_errors"][0]
+
+
+def test_extract_trace_target_maps_tools():
+    from app.agent import tools as tools_mod
+
+    assert tools_mod.extract_trace_target(
+        "get_task_detail", {"id": "task-1", "status": "SUCCESS"}
+    ) == {"kind": "task", "task_id": "task-1"}
+    assert tools_mod.extract_trace_target(
+        "get_task_logs", {"task_id": "task-2", "line_count": 3}
+    ) == {"kind": "task", "task_id": "task-2"}
+    assert tools_mod.extract_trace_target(
+        "inspect_artifact_table",
+        {"artifact_id": "art-1", "version_id": "ver-1", "artifact_type": "molecule_table"},
+    ) == {
+        "kind": "artifact",
+        "artifact_id": "art-1",
+        "version_id": "ver-1",
+        "artifact_type": "molecule_table",
+    }
+    assert tools_mod.extract_trace_target(
+        "query_molecule_table", {"artifact_id": "art-1", "version_id": "ver-1"}
+    ) == {"kind": "artifact", "artifact_id": "art-1", "version_id": "ver-1"}
+    assert tools_mod.extract_trace_target(
+        "get_session_steps", {"active_plan": {"id": "plan-1"}}
+    ) == {"kind": "overview", "plan_id": "plan-1"}
+    assert tools_mod.extract_trace_target(
+        "get_session_steps", {"plans_summary": [{"id": "plan-2"}]}
+    ) == {"kind": "overview", "plan_id": "plan-2"}
+    assert tools_mod.extract_trace_target("get_compute_overview", {"scope": "project"}) is None
+    assert tools_mod.extract_trace_target("get_task_detail", {"error": "不存在"}) is None
+
+
+@pytest.mark.asyncio
+async def test_summarize_step_outputs_includes_artifact_refs(db_env, seed_base, monkeypatch):
+    output = SimpleNamespace(
+        artifact_id="art-sum",
+        version_id="ver-sum",
+        artifact_type="binding_pocket",
+        version=2,
+        standard_type="binding_pocket",
+        metrics_json={},
+        summary_json={},
+    )
+
+    async def fake_outputs(db, task_id):
+        return [output]
+
+    monkeypatch.setattr(engine_mod, "artifact_outputs_for_task", fake_outputs)
+    summary = await engine_mod.summarize_step_outputs(
+        None,
+        SimpleNamespace(id="task-sum", outputs=None),
+        {"stage": "pocket", "tool_slug": "pocket2mol-pocket-prediction"},
+    )
+    assert summary["artifacts"] == [
+        {
+            "version_id": "ver-sum",
+            "artifact_type": "binding_pocket",
+            "version": 2,
+            "artifact_id": "art-sum",
+        }
+    ]
+    assert summary["download_url"] == "/api/v1/artifacts/versions/ver-sum/download"
+
+
+@pytest.mark.asyncio
+async def test_compute_overview_disabled_admin_gets_project_scope(db_env, seed_base, monkeypatch):
+    from app.agent import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "build_k8s_compute_overview", _fake_cluster_overview)
+    async with db_env.factory() as db:
+        db.add(
+            User(
+                id="user-disabled-admin",
+                email="disabled-admin@example.com",
+                password_hash="x",
+                username="user-disabled-admin",
+                display_name="已禁用管理员",
+                role="admin",
+                status="disabled",
+            )
+        )
+        await db.commit()
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            actor_user_id="user-disabled-admin",
+            project_context={"tools": [], "proteins": []},
+        )
+        res = await tools_mod.execute_tool(ctx, "get_compute_overview", {})
+
+    assert res["scope"] == "project"
+    assert res["nodes"] == []
+    assert "node-secret" not in json.dumps(res, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_propose_step_retry_chained_retry_preserves_inherited_pinned_versions(
+    db_env, seed_base, monkeypatch
+):
+    from app.agent import tools as tools_mod
+
+    source_plan = _plan(
+        plan_id="plan_2",
+        status="failed",
+        approved=True,
+        steps=[
+            _step(
+                "step_3",
+                tool_slug="pocket2mol-pocket-prediction",
+                status="success",
+                task_id="task-s3",
+            ),
+            _step(
+                "step_4",
+                tool_slug="molp-pc-admet-prediction",
+                status="failed",
+            ),
+        ],
+    )
+    source_plan["run_generation"] = 2
+    source_plan["retry_source"] = {
+        "plan_id": "plan_1",
+        "run_generation": 1,
+        "step_key": "step_3",
+        "pinned_versions": {
+            "binding_pocket@1": "ver-p1",
+            "molecule_table@1": "ver-m1",
+        },
+    }
+
+    async def fake_produced_versions(db, task_id):
+        if task_id == "task-s3":
+            return {"molecule_table@1": "ver-m2"}
+        return {}
+
+    async def fake_stage_plan(ctx, raw_plan, db):
+        ctx.staged_plan = raw_plan
+        return {"ok": True, "plan": raw_plan}
+
+    monkeypatch.setattr(tools_mod, "produced_versions", fake_produced_versions)
+    monkeypatch.setattr(tools_mod, "_validate_and_stage_plan", fake_stage_plan)
+
+    state = {"plans": [source_plan], "active_plan_id": "plan_2"}
+    async with db_env.factory() as db:
+        from app.agent.context import build_tool_catalog
+
+        catalog = await build_tool_catalog(db)
+        ctx_step3 = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_state=state,
+            session_status="failed",
+            project_context={"tools": catalog, "proteins": []},
+            user_message="重跑 step_3",
+        )
+        res_step3 = await tools_mod.execute_tool(
+            ctx_step3, "propose_step_retry", {"plan_id": "plan_2", "step_key": "step_3"}
+        )
+        ctx_step4 = tools_mod.ToolContext(
+            db=db,
+            project_id="project-1",
+            session_state=state,
+            session_status="failed",
+            project_context={"tools": catalog, "proteins": []},
+            user_message="重跑 step_4",
+        )
+        res_step4 = await tools_mod.execute_tool(
+            ctx_step4, "propose_step_retry", {"plan_id": "plan_2", "step_key": "step_4"}
+        )
+
+    assert res_step3.get("ok") is True
+    assert ctx_step3.staged_plan["retry_source"]["pinned_versions"] == {
+        "binding_pocket@1": "ver-p1",
+        "molecule_table@1": "ver-m1",
+    }
+    assert res_step4.get("ok") is True
+    assert ctx_step4.staged_plan["retry_source"]["pinned_versions"] == {
+        "binding_pocket@1": "ver-p1",
+        "molecule_table@1": "ver-m2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_task_logs_error_finds_runtime_behind_burst_platform_info(db_env, seed_base):
+    from app.agent import tools as tools_mod
+
+    base = datetime(2026, 12, 2, 11, 0, 0)
+    logs = [
+        {
+            "id": "log-rt-boom",
+            "timestamp": base,
+            "level": "INFO",
+            "message": "ZeroDivisionError: boom",
+            "log_data": {"source": "runtime"},
+        }
+    ]
+    for idx in range(1, 41):
+        logs.append(
+            {
+                "id": f"log-plat-{idx:02d}",
+                "timestamp": base + timedelta(seconds=idx),
+                "level": "INFO",
+                "message": f"platform status poll #{idx}",
+                "log_data": {"source": "scheduler"},
+            }
+        )
+    await _seed_task_with_logs(db_env, seed_base, logs)
+
+    async with db_env.factory() as db:
+        ctx = tools_mod.ToolContext(
+            db=db, project_id="project-1", project_context={"tools": [], "proteins": []}
+        )
+        res = await tools_mod.execute_tool(
+            ctx, "get_task_logs", {"task_id": "task-logs", "level": "ERROR", "tail_lines": 5}
+        )
+
+    assert "ZeroDivisionError: boom" in res["logs"]
