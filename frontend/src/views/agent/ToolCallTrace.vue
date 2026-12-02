@@ -43,29 +43,41 @@
         :class="`is-${call.status}`"
         data-testid="tool-trace-item"
       >
-        <button
-          type="button"
-          class="tool-trace__row"
-          :aria-expanded="isCallOpen(call, index)"
-          @click="toggleCall(call, index)"
-        >
-          <span class="tool-trace__status" aria-hidden="true">
-            <LoadingOutlined v-if="call.status === 'running'" />
-            <CloseCircleOutlined v-else-if="call.status === 'error'" />
-            <CheckOutlined v-else />
-          </span>
+        <div class="tool-trace__row-wrap">
+          <button
+            type="button"
+            class="tool-trace__row"
+            :aria-expanded="isCallOpen(call, index)"
+            @click="toggleCall(call, index)"
+          >
+            <span class="tool-trace__status" aria-hidden="true">
+              <LoadingOutlined v-if="call.status === 'running'" />
+              <CloseCircleOutlined v-else-if="call.status === 'error'" />
+              <CheckOutlined v-else />
+            </span>
 
-          <span class="tool-trace__label">{{ call.label || call.name }}</span>
-          <code class="tool-trace__slug">{{ call.name }}</code>
+            <span class="tool-trace__label">{{ call.label || call.name }}</span>
+            <code class="tool-trace__slug">{{ call.name }}</code>
 
-          <span v-if="call.result_preview" class="tool-trace__preview">
-            {{ call.result_preview }}
-          </span>
+            <span v-if="call.result_preview" class="tool-trace__preview">
+              {{ call.result_preview }}
+            </span>
 
-          <span v-if="formatDuration(call.duration_ms)" class="tool-trace__dur">
-            {{ formatDuration(call.duration_ms) }}
-          </span>
-        </button>
+            <span v-if="formatDuration(call.duration_ms)" class="tool-trace__dur">
+              {{ formatDuration(call.duration_ms) }}
+            </span>
+          </button>
+
+          <button
+            v-if="resolveInspectTarget(call)"
+            type="button"
+            class="tool-trace__jump"
+            data-testid="tool-trace-jump"
+            @click.stop="emit('inspectTarget', resolveInspectTarget(call)!.target)"
+          >
+            {{ resolveInspectTarget(call)!.label }}
+          </button>
+        </div>
 
         <div v-if="isCallOpen(call, index)" class="tool-trace__detail" data-testid="tool-trace-detail">
           <div class="tool-trace__kv">
@@ -93,6 +105,15 @@ import {
 } from '@ant-design/icons-vue'
 import type { AgentToolCallTrace } from '@/api/agent'
 
+export interface ToolTraceInspectTarget {
+  kind: 'task' | 'artifact' | 'overview'
+  taskId?: string
+  artifactId?: string
+  versionId?: string
+  planId?: string
+  toolName: string
+}
+
 const props = withDefaults(
   defineProps<{
     toolCalls: AgentToolCallTrace[]
@@ -100,6 +121,60 @@ const props = withDefaults(
   }>(),
   { streaming: false }
 )
+
+const emit = defineEmits<{
+  inspectTarget: [target: ToolTraceInspectTarget]
+}>()
+
+function resolveInspectTarget(
+  call: AgentToolCallTrace
+): { label: string; target: ToolTraceInspectTarget } | null {
+  const args = call.arguments
+  if (!args || typeof args !== 'object') {
+    if (call.name === 'get_session_steps') {
+      return {
+        label: '打开总览',
+        target: { kind: 'overview', toolName: call.name }
+      }
+    }
+    return null
+  }
+  if ((call.name === 'get_task_detail' || call.name === 'get_task_logs') && args.task_id) {
+    return {
+      label: '查看日志',
+      target: {
+        kind: 'task',
+        taskId: String(args.task_id),
+        toolName: call.name
+      }
+    }
+  }
+  if (
+    (call.name === 'inspect_artifact_table' || call.name === 'query_molecule_table') &&
+    (args.artifact_id || args.version_id)
+  ) {
+    return {
+      label: '打开产物',
+      target: {
+        kind: 'artifact',
+        artifactId: args.artifact_id ? String(args.artifact_id) : undefined,
+        versionId: args.version_id ? String(args.version_id) : undefined,
+        toolName: call.name
+      }
+    }
+  }
+  if (call.name === 'get_session_steps') {
+    return {
+      label: '打开总览',
+      target: {
+        kind: 'overview',
+        planId: args.plan_id ? String(args.plan_id) : undefined,
+        toolName: call.name
+      }
+    }
+  }
+  return null
+}
 
 const isRunning = computed(
   () => props.streaming || props.toolCalls.some((item) => item.status === 'running')
@@ -275,11 +350,19 @@ function formatArgs(args?: Record<string, unknown>): string {
   overflow: hidden;
 }
 
+.tool-trace__row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+}
+
 .tool-trace__row {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 6px 10px;
   border: 0;
   background: transparent;
@@ -287,6 +370,22 @@ function formatArgs(args?: Record<string, unknown>): string {
   cursor: pointer;
   font-size: 12px;
   color: @text-primary;
+}
+
+.tool-trace__jump {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid @accent-color-border;
+  border-radius: @border-radius-sm;
+  background: @accent-color-light;
+  color: @accent-color;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+
+  &:hover {
+    border-color: @accent-color;
+  }
 }
 
 .tool-trace__status {

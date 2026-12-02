@@ -362,6 +362,24 @@
 
               <div class="plan-step__terminal-actions">
                 <button
+                  v-if="step.status === 'failed'"
+                  type="button"
+                  class="plan-card__text-btn plan-card__text-btn--diagnose"
+                  data-testid="plan-step-diagnose"
+                  @click="
+                    emit('diagnoseStep', {
+                      planId,
+                      stepKey: step.key,
+                      stepTitle: step.title,
+                      taskId: step.task_id,
+                      error: step.error
+                    })
+                  "
+                >
+                  <BulbOutlined />
+                  AI 诊断
+                </button>
+                <button
                   type="button"
                   class="plan-card__text-btn"
                   data-testid="plan-step-retry"
@@ -393,6 +411,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   ApartmentOutlined,
   ArrowRightOutlined,
+  BulbOutlined,
   CheckOutlined,
   CloseOutlined,
   DownOutlined,
@@ -449,6 +468,15 @@ const emit = defineEmits<{
   requestChanges: [planId: string]
   update: [payload: AgentPlanUpdateRequest]
   retryStep: [payload: { planId: string; stepKey: string }]
+  diagnoseStep: [
+    payload: {
+      planId: string
+      stepKey: string
+      stepTitle: string
+      taskId?: string
+      error?: string
+    }
+  ]
   openStep: [payload: { planId: string; stepKey: string }]
   openWorkspace: [planId: string]
 }>()
@@ -1438,6 +1466,10 @@ onBeforeUnmount(() => {
 
   &:hover {
     text-decoration: underline;
+  }
+
+  &--diagnose {
+    color: @error-color;
   }
 }
 

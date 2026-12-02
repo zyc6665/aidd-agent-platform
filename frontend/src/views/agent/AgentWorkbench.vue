@@ -126,6 +126,8 @@
                 @request-changes="handleRequestChanges"
                 @update-plan="handlePlanUpdate"
                 @retry-step="handleRetryStep"
+                @diagnose-step="handleDiagnoseStep"
+                @inspect-target="handleInspectToolTarget"
                 @open-step="handleOpenStep"
                 @open-workspace="openWorkspace"
                 @suggestion="handleSuggestion"
@@ -181,8 +183,11 @@
         :loading="sessionLoading"
         :active-step-key="workspaceActiveStepKey"
         :plan-id="workspacePlanId"
+        :focus-tab="workspaceFocusTab"
+        :focus-nonce="workspaceFocusNonce"
         @close="workspaceOpen = false"
         @retry-step="handleRetryFromWorkspace"
+        @diagnose-step="handleDiagnoseStep"
         @ask-ai="handleAskAi"
       />
     </div>
@@ -250,6 +255,7 @@ import ComposerBar from './ComposerBar.vue'
 import StickyRunBar from './StickyRunBar.vue'
 import WorkspacePanel from './WorkspacePanel.vue'
 import StepRetryModal from './StepRetryModal.vue'
+import type { ToolTraceInspectTarget } from './ToolCallTrace.vue'
 import {
   planProgress,
   relativeTime,
@@ -387,6 +393,8 @@ const stickyPlan = computed<AgentPlan | null>(() => {
 const workspacePlanId = ref<string | null>(null)
 const workspaceOpen = ref(false)
 const workspaceActiveStepKey = ref<string | null>(null)
+const workspaceFocusTab = ref<'overview' | 'structure' | 'molecules' | 'admet' | null>(null)
+const workspaceFocusNonce = ref(0)
 
 const workspaceHasContent = computed(() => {
   const plan = activePlan.value
@@ -1338,17 +1346,103 @@ async function submitStepRetry(payload: { tool_slug: string; params: Record<stri
   }
 }
 
-/* ── 工作区定位 ── */
+/* ── 工作区定位与工具跳转 ── */
 function openWorkspace(planId: string) {
   workspacePlanId.value = planId
   workspaceActiveStepKey.value = null
+  workspaceFocusTab.value = 'overview'
+  workspaceFocusNonce.value += 1
   workspaceOpen.value = true
 }
 
 function handleOpenStep(payload: { planId: string; stepKey: string }) {
   workspacePlanId.value = payload.planId
   workspaceActiveStepKey.value = payload.stepKey
+  workspaceFocusTab.value = 'overview'
+  workspaceFocusNonce.value += 1
   workspaceOpen.value = true
+}
+
+function handleDiagnoseStep(payload: {
+  planId: string
+  stepKey: string
+  stepTitle: string
+  taskId?: string
+  error?: string
+}) {
+  const taskHint = payload.taskId ? `，任务 #${payload.taskId.slice(0, 8)}，task_id=${payload.taskId}` : ''
+  const prompt = `请诊断失败步骤「${payload.stepTitle}」（step_key=${payload.stepKey}${taskHint}）：请先调用工具读取任务日志并核查上游产物，说明具体失败根因，并视情况给出改参重跑方案草稿。`
+  if (isGenerating.value) {
+    composerBarRef.value?.setContent(prompt)
+    composerBarRef.value?.focus()
+    return
+  }
+  void handleSend({ content: prompt, model: selectedModel.value || undefined })
+}
+
+function handleInspectToolTarget(target: ToolTraceInspectTarget) {
+  workspaceOpen.value = true
+  const plans = currentPlans.value
+  if (target.kind === 'task' && target.taskId) {
+    const rawId = target.taskId.trim()
+    for (const plan of plans) {
+      const matched = plan.steps.find(
+        (step) =>
+          Boolean(step.task_id) &&
+          (step.task_id === rawId || step.task_id!.startsWith(rawId) || rawId.startsWith(step.task_id!))
+      )
+      if (matched) {
+        workspacePlanId.value = plan.id
+        workspaceActiveStepKey.value = matched.key
+        break
+      }
+    }
+    workspaceFocusTab.value = 'overview'
+    workspaceFocusNonce.value += 1
+    return
+  }
+  if (target.kind === 'artifact') {
+    const plan = activePlan.value ?? plans[plans.length - 1]
+    const artId = target.artifactId ?? target.versionId
+    const matchedStep = artId
+      ? plan?.steps.find((step) => {
+          const urls = [
+            step.outputs?.download_url,
+            step.outputs?.preview_url,
+            step.outputs?.result_page
+          ]
+          return urls.some((url) => typeof url === 'string' && url.includes(artId))
+        })
+      : undefined
+    const stageText = `${matchedStep?.stage ?? ''} ${matchedStep?.tool_slug ?? ''}`.toLowerCase()
+    if (
+      stageText.includes('admet') ||
+      stageText.includes('propert') ||
+      matchedStep?.outputs?.kind === 'properties'
+    ) {
+      workspaceFocusTab.value = 'admet'
+    } else if (stageText.includes('structure') || stageText.includes('pocket')) {
+      workspaceFocusTab.value = 'structure'
+    } else if (matchedStep) {
+      workspaceFocusTab.value = 'molecules'
+    } else {
+      const hasAdmet = plan?.steps.some(
+        (step) => step.stage === 'admet' || step.outputs?.kind === 'properties'
+      )
+      workspaceFocusTab.value =
+        target.toolName === 'query_molecule_table' && hasAdmet ? 'admet' : 'molecules'
+    }
+    if (plan) {
+      workspacePlanId.value = plan.id
+    }
+    workspaceFocusNonce.value += 1
+    return
+  }
+  if (target.planId) {
+    workspacePlanId.value = target.planId
+  }
+  workspaceFocusTab.value = 'overview'
+  workspaceFocusNonce.value += 1
 }
 
 watch(workspaceHasContent, (hasContent, previous) => {
@@ -1365,6 +1459,7 @@ watch(
     workspaceOpen.value = false
     workspacePlanId.value = null
     workspaceActiveStepKey.value = null
+    workspaceFocusTab.value = null
     retryTarget.value = null
     retryModalOpen.value = false
     // 切会话 / 切项目时中止在途重跑，并允许下一次重跑立即开始。

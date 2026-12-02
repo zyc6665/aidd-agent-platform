@@ -97,6 +97,24 @@
                           刷新
                         </button>
                         <button
+                          v-if="step.status === 'failed'"
+                          type="button"
+                          class="log-btn log-btn--diagnose"
+                          data-testid="workspace-step-diagnose"
+                          @click="
+                            emit('diagnoseStep', {
+                              planId: plan!.id,
+                              stepKey: step.key,
+                              stepTitle: step.title,
+                              taskId: step.task_id,
+                              error: step.error
+                            })
+                          "
+                        >
+                          <BulbOutlined />
+                          AI 诊断
+                        </button>
+                        <button
                           v-if="step.status === 'success' || step.status === 'failed'"
                           type="button"
                           class="log-btn log-btn--accent"
@@ -352,6 +370,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AppstoreOutlined,
   ArrowRightOutlined,
+  BulbOutlined,
   CloseOutlined,
   CommentOutlined,
   CopyOutlined,
@@ -392,13 +411,24 @@ const props = withDefaults(
     loading?: boolean
     activeStepKey?: string | null
     planId?: string | null
+    focusTab?: TabKey | null
+    focusNonce?: number
   }>(),
-  { loading: false, activeStepKey: null, planId: null }
+  { loading: false, activeStepKey: null, planId: null, focusTab: null, focusNonce: 0 }
 )
 
 const emit = defineEmits<{
   close: []
   retryStep: [payload: { planId: string; stepKey: string }]
+  diagnoseStep: [
+    payload: {
+      planId: string
+      stepKey: string
+      stepTitle: string
+      taskId?: string
+      error?: string
+    }
+  ]
   askAi: [prompt: string]
 }>()
 
@@ -891,21 +921,6 @@ function resetWidth() {
 
 /* ── 响应外部定位 ── */
 watch(
-  () => props.activeStepKey,
-  (stepKey) => {
-    if (!stepKey) {
-      return
-    }
-    activeTab.value = 'overview'
-    const step = plan.value?.steps.find((item) => item.key === stepKey)
-    if (step) {
-      logStepKey.value = step.key
-      void loadLogs(step)
-    }
-  }
-)
-
-watch(
   () => props.session?.id,
   () => {
     activeTab.value = 'overview'
@@ -924,6 +939,34 @@ watch(
       .join(',')}`
   },
   () => resetStepLogs()
+)
+
+watch(
+  [() => props.focusTab, () => props.focusNonce],
+  ([tab]) => {
+    if (tab) {
+      activeTab.value = tab
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.activeStepKey,
+  (stepKey) => {
+    if (!stepKey) {
+      return
+    }
+    if (!props.focusTab || props.focusTab === 'overview') {
+      activeTab.value = 'overview'
+    }
+    const step = plan.value?.steps.find((item) => item.key === stepKey)
+    if (step) {
+      logStepKey.value = step.key
+      void loadLogs(step)
+    }
+  },
+  { immediate: true }
 )
 
 watch(
@@ -1357,6 +1400,17 @@ onBeforeUnmount(() => {
     border-color: @accent-color-border;
     background: @accent-color-light;
     color: @accent-color;
+  }
+
+  &--diagnose {
+    border-color: color-mix(in srgb, @error-color 35%, transparent);
+    background: @error-bg;
+    color: @error-color;
+
+    &:hover:not(:disabled) {
+      border-color: @error-color;
+      color: @error-color;
+    }
   }
 }
 

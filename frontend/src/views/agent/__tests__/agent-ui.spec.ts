@@ -1931,4 +1931,153 @@ describe('ToolCallTrace 与工具调用状态合并', () => {
       wrapper.unmount()
     }
   })
+
+  it('PlanCard 仅在失败步骤显示 AI 诊断按钮并触发 diagnoseStep', async () => {
+    const plan = makePlan({
+      id: 'plan-fail-diag',
+      status: 'failed',
+      approved: true,
+      steps: [
+        {
+          key: 's1',
+          title: '结构预测',
+          tool_slug: 'boltz2',
+          tool_name: 'Boltz2',
+          stage: 'structure',
+          status: 'success',
+          task_id: 'task-ok-1'
+        },
+        {
+          key: 's2',
+          title: 'ADMET 预测',
+          tool_slug: 'molp-pc',
+          tool_name: 'MolP-PC',
+          stage: 'admet',
+          status: 'failed',
+          task_id: 'task-err-2',
+          error: 'SMILES column missing'
+        }
+      ]
+    })
+    const wrapper = mount(PlanCard, {
+      props: { plan, sessionStatus: 'failed', approved: true }
+    })
+    try {
+      await wrapper.get('[data-testid="plan-toggle-details"]').trigger('click')
+      const btns = wrapper.findAll('[data-testid="plan-step-diagnose"]')
+      expect(btns).toHaveLength(1)
+      await btns[0]!.trigger('click')
+      const emitted = wrapper.emitted('diagnoseStep')
+      expect(emitted).toBeTruthy()
+      expect(emitted?.[0]?.[0]).toEqual({
+        planId: 'plan-fail-diag',
+        stepKey: 's2',
+        stepTitle: 'ADMET 预测',
+        taskId: 'task-err-2',
+        error: 'SMILES column missing'
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('WorkspacePanel 支持失败步骤日志 AI 诊断与外部 focusTab 切换', async () => {
+    const plan = makePlan({
+      id: 'plan-ws-diag',
+      status: 'failed',
+      approved: true,
+      steps: [
+        {
+          key: 's-fail',
+          title: 'ADMET 预测',
+          tool_slug: 'molp-pc',
+          tool_name: 'MolP-PC',
+          stage: 'admet',
+          status: 'failed',
+          task_id: 'task-fail-ws',
+          error: 'exit 1'
+        }
+      ]
+    })
+    const session = makeSession({ status: 'failed', plan, plans: [plan] })
+    const wrapper = mount(WorkspacePanel, {
+      props: {
+        session,
+        open: true,
+        activeStepKey: 's-fail',
+        focusTab: 'overview',
+        focusNonce: 1
+      },
+      global: { stubs: { AdmetChart: admetChartStub, MoleculeViewer: true, Smiles2DCell: true } }
+    })
+    try {
+      await flushPromises()
+      const diagBtn = wrapper.get('[data-testid="workspace-step-diagnose"]')
+      await diagBtn.trigger('click')
+      expect(wrapper.emitted('diagnoseStep')?.[0]?.[0]).toMatchObject({
+        planId: 'plan-ws-diag',
+        stepKey: 's-fail',
+        taskId: 'task-fail-ws'
+      })
+
+      await wrapper.setProps({ focusTab: 'molecules', focusNonce: 2 })
+      await nextTick()
+      expect(wrapper.get('[data-testid="agent-workspace-tabs"]').attributes('activekey')).toBe('molecules')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('ToolCallTrace 渲染工作区跳转按钮并独立触发 inspectTarget 不触发展开折叠', async () => {
+    const wrapper = mount(ToolCallTrace, {
+      props: {
+        toolCalls: [
+          {
+            id: 'tc-log',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'done',
+            arguments: { task_id: 'd0de3f36' },
+            result_preview: '返回 6 行日志'
+          },
+          {
+            id: 'tc-mol',
+            name: 'query_molecule_table',
+            label: '筛选与统计分子数据表',
+            status: 'done',
+            arguments: { artifact_id: 'art-123' },
+            result_preview: '命中 3/9 条'
+          }
+        ],
+        streaming: false
+      }
+    })
+    try {
+      await wrapper.get('[data-testid="tool-trace-toggle"]').trigger('click')
+      const jumpButtons = wrapper.findAll('[data-testid="tool-trace-jump"]')
+      expect(jumpButtons).toHaveLength(2)
+      expect(jumpButtons[0]!.text()).toBe('查看日志')
+      expect(jumpButtons[1]!.text()).toBe('打开产物')
+
+      await jumpButtons[0]!.trigger('click')
+      await jumpButtons[1]!.trigger('click')
+      const emitted = wrapper.emitted('inspectTarget')
+      expect(emitted).toHaveLength(2)
+      expect(emitted?.[0]?.[0]).toEqual({
+        kind: 'task',
+        taskId: 'd0de3f36',
+        toolName: 'get_task_logs'
+      })
+      expect(emitted?.[1]?.[0]).toEqual({
+        kind: 'artifact',
+        artifactId: 'art-123',
+        versionId: undefined,
+        toolName: 'query_molecule_table'
+      })
+      // 点击跳转按钮不应意外展开调用参数详情
+      expect(wrapper.find('[data-testid="tool-trace-detail"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

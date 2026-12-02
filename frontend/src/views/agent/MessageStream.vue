@@ -21,6 +21,7 @@
         @request-changes="(id) => emit('requestChanges', id)"
         @update="(payload) => emit('updatePlan', payload)"
         @retry-step="(payload) => emit('retryStep', payload)"
+        @diagnose-step="(payload) => emit('diagnoseStep', payload)"
         @open-step="(payload) => emit('openStep', payload)"
         @open-workspace="(id) => emit('openWorkspace', id)"
       />
@@ -53,6 +54,7 @@
             v-if="item.role === 'assistant' && item.tool_calls && item.tool_calls.length > 0"
             :tool-calls="item.tool_calls"
             :streaming="Boolean(item.streaming)"
+            @inspect-target="emit('inspectTarget', $event)"
           />
 
           <div v-if="item.role === 'user'" class="message__user-wrap">
@@ -129,6 +131,7 @@
           @request-changes="(id) => emit('requestChanges', id)"
           @update="(payload) => emit('updatePlan', payload)"
           @retry-step="(payload) => emit('retryStep', payload)"
+          @diagnose-step="(payload) => emit('diagnoseStep', payload)"
           @open-step="(payload) => emit('openStep', payload)"
           @open-workspace="(id) => emit('openWorkspace', id)"
         />
@@ -151,7 +154,7 @@ import type {
 } from '@/api/agent'
 import { copyToClipboard } from '@/utils/clipboard'
 import ThinkingBlock from './ThinkingBlock.vue'
-import ToolCallTrace from './ToolCallTrace.vue'
+import ToolCallTrace, { type ToolTraceInspectTarget } from './ToolCallTrace.vue'
 import StepEventCard from './StepEventCard.vue'
 import PlanCard from './PlanCard.vue'
 import { renderMarkdown } from './markdown'
@@ -185,6 +188,16 @@ const emit = defineEmits<{
   requestChanges: [planId: string]
   updatePlan: [payload: AgentPlanUpdateRequest]
   retryStep: [payload: { planId: string; stepKey: string }]
+  diagnoseStep: [
+    payload: {
+      planId: string
+      stepKey: string
+      stepTitle: string
+      taskId?: string
+      error?: string
+    }
+  ]
+  inspectTarget: [target: ToolTraceInspectTarget]
   openStep: [payload: { planId: string; stepKey: string }]
   openWorkspace: [planId: string]
   suggestion: [text: string]
