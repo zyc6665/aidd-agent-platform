@@ -1,136 +1,200 @@
 <template>
   <div class="agent-page">
-    <header class="demo-banner">
-      <InfoCircleOutlined class="demo-banner__icon" />
-      <span>本页由大模型驱动，结果来自平台真实计算任务</span>
-    </header>
-
     <div class="agent-workbench">
       <SessionList
         :sessions="sessions"
         :current-id="currentSession?.id ?? ''"
         :loading="sessionsLoading"
         :creating="sessionCreating"
+        :collapsed="sessionListCollapsed"
         @create="handleCreate"
         @select="selectSession"
         @delete="handleDelete"
+        @rename="handleRename"
+        @toggle-collapse="toggleSessionList"
       />
+
+      <!-- 窄屏会话抽屉的遮罩：点击收起，避免抽屉把中间对话区挤成一条缝。 -->
+      <button
+        v-if="!sessionListCollapsed"
+        type="button"
+        class="session-drawer-backdrop"
+        aria-label="收起会话列表"
+        data-testid="agent-session-backdrop"
+        @click="toggleSessionList"
+      ></button>
 
       <section class="conversation">
         <header class="conversation__head">
           <div class="conversation__heading">
-            <h2>{{ currentSession?.title || '新任务' }}</h2>
+            <div class="conversation__title-row">
+              <input
+                v-if="titleEditing"
+                ref="titleInputRef"
+                v-model="titleDraft"
+                class="conversation__title-input"
+                maxlength="80"
+                data-testid="agent-title-input"
+                @keydown.enter.prevent="saveTitle"
+                @keydown.esc.prevent="cancelTitleEdit"
+                @blur="saveTitle"
+              />
+              <button
+                v-else
+                type="button"
+                class="conversation__title"
+                :title="currentSession ? '点击重命名对话' : '新任务'"
+                @click="startTitleEdit"
+              >
+                <span>{{ currentSession?.title || '新任务' }}</span>
+                <EditOutlined v-if="currentSession" class="conversation__title-edit" />
+              </button>
+              <a-tag :color="currentStatusMeta.tag" class="conversation__status">{{ currentStatusMeta.label }}</a-tag>
+            </div>
+
             <div class="conversation__meta">
-              <a-tag :color="currentStatusMeta.tag" class="conversation__status">
-                {{ currentStatusMeta.label }}
-              </a-tag>
               <a-select
                 v-if="projectOptions.length"
-                v-model:value="activeProjectId"
+                :value="activeProjectId"
                 :options="projectOptions"
                 :loading="projectsLoading"
                 size="small"
                 class="conversation__project"
                 data-testid="agent-project-select"
-                :dropdown-match-select-width="260"
+                :dropdown-match-select-width="280"
                 @change="handleProjectChange"
               />
-              <span v-else class="conversation__project-fallback">项目 {{ projectShort }}</span>
+              <span v-else class="conversation__project-fallback">
+                <FolderOpenOutlined />
+                {{ activeProjectName || '选择项目' }}
+              </span>
+              <span v-if="currentSession" class="conversation__meta-sep">·</span>
+              <span v-if="currentSession" class="conversation__meta-time">{{ relativeTime(currentSession.updated_at) }}</span>
             </div>
           </div>
-          <a-button
-            v-if="canCancel"
-            size="small"
-            danger
-            :loading="canceling"
-            data-testid="agent-cancel-session"
-            @click="handleCancel"
-          >
-            取消任务
-          </a-button>
+
+          <div class="conversation__actions">
+            <button
+              v-if="workspaceHasContent"
+              type="button"
+              class="workspace-toggle"
+              :class="{ active: workspaceOpen }"
+              data-testid="agent-workspace-toggle"
+              @click="workspaceOpen = !workspaceOpen"
+            >
+              <FundProjectionScreenOutlined />
+              <span>工作区</span>
+            </button>
+            <a-button
+              v-if="canCancel"
+              size="small"
+              danger
+              :loading="canceling"
+              data-testid="agent-cancel-session"
+              @click="handleCancel"
+            >
+              取消任务
+            </a-button>
+          </div>
         </header>
 
-        <div ref="bodyRef" class="conversation__body">
-          <div v-if="sessionLoading" class="conversation__loading">
-            <a-spin size="small" />
-            <span>正在加载会话…</span>
-          </div>
+        <StickyRunBar v-if="stickyPlan" :plan="stickyPlan" @open="openWorkspace(stickyPlan.id)" />
 
-          <template v-else>
-            <MessageStream
-              v-if="currentSession?.messages?.length || !sending"
-              :messages="currentSession?.messages ?? []"
-            />
-
-            <div v-if="sending" class="agent-thinking">
-              <a-avatar :size="32" class="agent-thinking__avatar">
-                <template #icon><RobotOutlined /></template>
-              </a-avatar>
-              <div class="agent-thinking__bubble">
-                <a-spin size="small" />
-                <span>{{ sendingHint }}</span>
-              </div>
+        <div ref="bodyRef" class="conversation__body" @scroll.passive="handleScroll">
+          <div class="conversation__inner">
+            <div v-if="sessionLoading" class="conversation__loading">
+              <a-spin size="small" />
+              <span>正在加载会话…</span>
             </div>
 
-            <PlanCard
-              v-if="currentSession?.plan"
-              class="conversation__plan"
-              :plan="currentSession.plan"
-              :session-status="currentSession.status"
-              :approved="currentSession.approved === true"
-              :submitting="deciding"
-              @approve="handleApprove"
-              @reject="handleReject"
-            />
-          </template>
+            <template v-else>
+              <WelcomeHero v-if="showWelcome" :context="agentContext" @quick="handleQuickPrompt" />
+
+              <MessageStream
+                v-else
+                :messages="currentSession?.messages ?? []"
+                :plans="currentPlans"
+                :session-status="currentSession?.status ?? 'idle'"
+                :approved="currentSession?.approved === true"
+                :submitting-plan="deciding"
+                :proteins="contextProteins"
+                :tools="tools"
+                :approval-errors="approvalErrors"
+                :highlight-step-key="workspaceActiveStepKey ?? ''"
+                @approve="handleApprovePlan"
+                @reject="handleRejectPlan"
+                @request-changes="handleRequestChanges"
+                @update-plan="handlePlanUpdate"
+                @retry-step="handleRetryStep"
+                @open-step="handleOpenStep"
+                @open-workspace="openWorkspace"
+                @suggestion="handleSuggestion"
+                @content-resize="handleStreamContentResize"
+              />
+
+              <div v-if="sending && !hasStreamingAssistant" class="agent-thinking">
+                <span class="agent-thinking__orb"></span>
+                <div class="agent-thinking__bubble">
+                  <a-spin size="small" />
+                  <span>{{ sendingHint }}</span>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <transition name="scroll-fade">
+            <button
+              v-if="!atBottom"
+              type="button"
+              class="scroll-bottom"
+              title="回到最新消息"
+              data-testid="agent-scroll-bottom"
+              @click="scrollToBottom(true)"
+            >
+              <ArrowDownOutlined />
+            </button>
+          </transition>
         </div>
 
-        <footer ref="composerRef" class="composer">
-          <div class="composer__box">
-            <a-textarea
-              v-model:value="draft"
-              class="composer__input"
-              :auto-size="{ minRows: 2, maxRows: 5 }"
-              :disabled="sending"
-              :placeholder="
-                currentSession
-                  ? '继续描述目标，Enter 发送，Shift+Enter 换行'
-                  : '描述你的研发目标，Enter 发送，Shift+Enter 换行'
-              "
-              data-testid="agent-composer-input"
-              @press-enter="handlePressEnter"
+        <footer class="composer-dock">
+          <div class="composer-dock__inner">
+            <ComposerBar
+              ref="composerBarRef"
+              v-model="selectedModel"
+              :models="modelOptions"
+              :context-entities="contextEntities"
+              :targets="contextTargets"
+              :proteins="contextProteins"
+              :busy="isGenerating"
+              :stopping="stopping"
+              :disabled="sessionLoading"
+              @send="handleSend"
+              @stop="handleStop"
             />
-
-            <div class="composer__actions">
-              <div class="composer__model">
-                <span class="composer__model-label">模型</span>
-                <a-select
-                  v-model:value="selectedModel"
-                  :options="MODEL_OPTIONS"
-                  size="small"
-                  class="composer__model-select"
-                  data-testid="agent-model-select"
-                />
-              </div>
-              <a-button
-                type="primary"
-                :loading="sending"
-                :disabled="!draft.trim()"
-                data-testid="agent-send"
-                @click="handleSend"
-              >
-                <template #icon><SendOutlined /></template>
-                发送
-              </a-button>
-            </div>
           </div>
-
-          <p class="composer__disclaimer">内容由 AI 生成，请核实重要信息</p>
         </footer>
       </section>
 
-      <ArtifactPanel :key="currentSession?.id ?? 'empty'" :session="currentSession" :loading="sessionLoading" />
+      <WorkspacePanel
+        :session="currentSession"
+        :open="workspaceOpen"
+        :loading="sessionLoading"
+        :active-step-key="workspaceActiveStepKey"
+        :plan-id="workspacePlanId"
+        @close="workspaceOpen = false"
+        @retry-step="handleRetryFromWorkspace"
+        @ask-ai="handleAskAi"
+      />
     </div>
+
+    <StepRetryModal
+      :open="retryModalOpen"
+      :step="retryStep"
+      :tools="tools"
+      :submitting="retrySubmitting"
+      @close="retryModalOpen = false"
+      @submit="submitStepRetry"
+    />
   </div>
 </template>
 
@@ -138,109 +202,201 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Modal, message } from 'ant-design-vue'
-import { InfoCircleOutlined, RobotOutlined, SendOutlined } from '@ant-design/icons-vue'
+import {
+  ArrowDownOutlined,
+  EditOutlined,
+  FolderOpenOutlined,
+  FundProjectionScreenOutlined
+} from '@ant-design/icons-vue'
 import {
   agentSessionEventsUrl,
   approveAgentPlan,
   cancelAgentSession,
   createAgentSession,
   deleteAgentSession,
+  getAgentContext,
+  getAgentModels,
   getAgentSession,
   getAgentSessions,
+  getAgentTools,
+  normalizeContextEntity,
+  renameAgentSession,
+  retryAgentStep,
   sendAgentMessage,
+  stopAgentGeneration,
+  updateAgentPlan,
+  type AgentContext,
+  type AgentContextEntity,
   type AgentMessage,
+  type AgentModelOption,
+  type AgentPlan,
+  type AgentPlanDraftStep,
+  type AgentPlanUpdateRequest,
+  type AgentSendMessagePayload,
   type AgentSession,
-  type AgentSessionSummary
+  type AgentSessionSummary,
+  type AgentSessionStatus,
+  type AgentStep,
+  type AgentTool
 } from '@/api/agent'
+import { buildErrorDisplayMessage } from '@/api/request'
+import type { ApiError } from '@/types/api'
+import type { AxiosError } from 'axios'
+import { useActiveProject } from '@/composables/useActiveProject'
 import SessionList from './SessionList.vue'
 import MessageStream from './MessageStream.vue'
-import PlanCard from './PlanCard.vue'
-import ArtifactPanel from './ArtifactPanel.vue'
-import { isTerminalSessionStatus, sessionStatusMeta } from './status'
-import { listProjects } from '@/api/projects'
-import type { ResearchProject } from '@/types/projects'
+import WelcomeHero from './WelcomeHero.vue'
+import ComposerBar from './ComposerBar.vue'
+import StickyRunBar from './StickyRunBar.vue'
+import WorkspacePanel from './WorkspacePanel.vue'
+import StepRetryModal from './StepRetryModal.vue'
+import {
+  planProgress,
+  relativeTime,
+  sessionStatusMeta
+} from './status'
+import {
+  hasStreamingMessage,
+  isLatestPlanSave,
+  preservePendingPlanDrafts,
+  runCompletedFallback,
+  shouldApplySessionSnapshot,
+  shouldStreamSession
+} from './liveState'
 
-const DEFAULT_PROJECT_ID = '84aa392f-8700-40b4-a3a9-ef7ddfdd3f9f'
 const POLL_INTERVAL_MS = 2000
-// 轮询连续失败 3 次就停：后端重启时不能每 2s 弹一次错误，也不能把定时器永远留着。
 const MAX_POLL_FAILURES = 3
+const HEARTBEAT_INTERVAL_MS = 5000
 
-const MODEL_OPTIONS = [
-  { value: 'group/workbuddy', label: 'WorkBuddy Hy4' },
-  { value: 'group/hy4', label: 'Hy4' },
-  { value: 'group/opus', label: 'Opus' }
+const FALLBACK_MODELS: AgentModelOption[] = [
+  { id: 'group/workbuddy', label: 'WorkBuddy Hy4', tag: '默认', description: '平台默认通用科研智能体模型' },
+  { id: 'group/hy4', label: 'Hy4', description: '轻量快速，适合日常对话与信息整理' },
+  { id: 'group/opus', label: 'Opus', tag: '深度思考', description: '复杂方案规划与长链路推理' }
 ]
 
 const route = useRoute()
 const router = useRouter()
+const {
+  projects,
+  loading: projectsLoading,
+  activeProjectId,
+  activeProject,
+  projectOptions,
+  ensureProjects,
+  switchProject
+} = useActiveProject()
 
-/** 当前作用项目：地址栏 project_id 优先，其次回落到用户可见的第一个项目。 */
-const activeProjectId = ref<string>(
-  typeof route.query.project_id === 'string' && route.query.project_id.trim()
-    ? route.query.project_id.trim()
-    : DEFAULT_PROJECT_ID
-)
-const projects = ref<ResearchProject[]>([])
-const projectsLoading = ref(false)
-const projectOptions = computed(() => projects.value.map((item) => ({ value: item.id, label: item.name })))
-const activeProjectName = computed(
-  () => projects.value.find((item) => item.id === activeProjectId.value)?.name ?? ''
-)
-const projectShort = computed(() => activeProjectName.value || activeProjectId.value.slice(0, 8))
+const activeProjectName = computed(() => activeProject.value?.name ?? '')
 
-async function loadProjects() {
-  projectsLoading.value = true
-  try {
-    const response = await listProjects()
-    projects.value = response.data.items ?? []
-    if (!projects.value.some((item) => item.id === activeProjectId.value)) {
-      const first = projects.value[0]
-      if (first) await switchProject(first.id, true)
-    }
-  } catch {
-    projects.value = []
-  } finally {
-    projectsLoading.value = false
-  }
-}
-
-/** 切换项目：清空当前会话与列表，按新项目重新拉一遍。 */
-async function switchProject(nextProjectId: string, persist: boolean) {
-  activeProjectId.value = nextProjectId
-  if (persist) {
-    await router.replace({ query: { ...route.query, project_id: nextProjectId } })
-  }
-  stopPolling()
-  stopStream()
-  currentSession.value = null
-  sessions.value = []
-  await loadSessions()
-  const firstSession = sessions.value[0]
-  if (firstSession) await selectSession(firstSession.id)
-}
-
-function handleProjectChange(value: unknown) {
-  if (typeof value === 'string') void switchProject(value, true)
-}
-
+/* ── 会话与消息 ── */
 const sessions = ref<AgentSessionSummary[]>([])
 const sessionsLoading = ref(false)
 const sessionCreating = ref(false)
 const currentSession = ref<AgentSession | null>(null)
 const sessionLoading = ref(false)
 const sending = ref(false)
+const stopping = ref(false)
 const canceling = ref(false)
-const draft = ref('')
-const selectedModel = ref('group/workbuddy')
 const deciding = ref(false)
-/** 发送后的提示语：规划中和普通对话是两种体验，别都写“规划任务”。 */
+const retrySubmitting = ref(false)
 const sendingHint = ref('正在思考…')
+const selectedModel = ref(FALLBACK_MODELS[0]?.id ?? '')
+const sessionListCollapsed = ref(readSessionListCollapsed())
 
 const bodyRef = ref<HTMLElement | null>(null)
-const composerRef = ref<HTMLElement | null>(null)
+const composerBarRef = ref<InstanceType<typeof ComposerBar> | null>(null)
+const titleInputRef = ref<HTMLInputElement | null>(null)
 
+const titleEditing = ref(false)
+const titleDraft = ref('')
+
+/* ── 模型 / 工具 / 上下文 ── */
+const modelCatalog = ref<AgentModelOption[]>([])
+const tools = ref<AgentTool[]>([])
+const agentContext = ref<AgentContext | null>(null)
+
+const modelOptions = computed<AgentModelOption[]>(() => (modelCatalog.value.length ? modelCatalog.value : FALLBACK_MODELS))
+const contextTargets = computed<AgentContextEntity[]>(() =>
+  (agentContext.value?.targets ?? []).map((entity) => normalizeContextEntity(entity))
+)
+const contextProteins = computed<AgentContextEntity[]>(() =>
+  (agentContext.value?.proteins ?? []).map((entity) => normalizeContextEntity(entity))
+)
+const contextEntities = computed<AgentContextEntity[]>(() => [...contextTargets.value, ...contextProteins.value])
+
+/* ── 派生会话状态 ── */
 const currentStatusMeta = computed(() =>
-  currentSession.value ? sessionStatusMeta[currentSession.value.status] : sessionStatusMeta.idle
+  currentSession.value ? sessionStatusMeta[currentSession.value.status] ?? sessionStatusMeta.idle : sessionStatusMeta.idle
+)
+
+/** 每个 plan 的审批错误（400/409 等），由 PlanCard 在确认闸门旁展示并保留草稿。 */
+const approvalErrors = ref<Record<string, string>>({})
+
+function clearApprovalError(planId?: string) {
+  if (planId) {
+    if (approvalErrors.value[planId]) {
+      const next = { ...approvalErrors.value }
+      delete next[planId]
+      approvalErrors.value = next
+    }
+    return
+  }
+  approvalErrors.value = {}
+}
+
+const currentPlans = computed<AgentPlan[]>(() => {
+  const session = currentSession.value
+  if (!session) {
+    return []
+  }
+  if (session.plans?.length) {
+    return session.plans
+  }
+  return session.plan ? [session.plan] : []
+})
+
+const activePlan = computed<AgentPlan | null>(() => {
+  const plans = currentPlans.value
+  if (!plans.length) {
+    return null
+  }
+  const requested = workspacePlanId.value
+  const requestedPlan = requested ? plans.find((plan) => plan.id === requested) : null
+  if (requestedPlan) {
+    return requestedPlan
+  }
+  const active = plans.find((plan) => plan.id === currentSession.value?.active_plan_id)
+  return active ?? plans[plans.length - 1] ?? null
+})
+
+const stickyPlan = computed<AgentPlan | null>(() => {
+  const plan = activePlan.value
+  if (!plan) {
+    return null
+  }
+  if (plan.status === 'running' || plan.steps.some((step) => step.status === 'running' || step.status === 'waiting')) {
+    return plan
+  }
+  return null
+})
+
+const workspacePlanId = ref<string | null>(null)
+const workspaceOpen = ref(false)
+const workspaceActiveStepKey = ref<string | null>(null)
+
+const workspaceHasContent = computed(() => {
+  const plan = activePlan.value
+  if (!plan) {
+    return false
+  }
+  const hasOutputs = plan.steps.some(
+    (step) => Boolean(step.task_id) || Boolean(step.outputs && (step.outputs.kind || step.outputs.metrics?.length))
+  )
+  return hasOutputs || plan.status === 'running' || plan.status === 'success' || plan.status === 'failed'
+})
+
+const showWelcome = computed(
+  () => !currentSession.value || (currentSession.value.messages.length === 0 && currentPlans.value.length === 0)
 )
 
 const canCancel = computed(() => {
@@ -248,33 +404,193 @@ const canCancel = computed(() => {
   return status === 'planning' || status === 'running'
 })
 
-// 防止「选会话 A → 又点 B」时 A 的慢响应覆盖 B。
-let loadToken = 0
+const isGenerating = computed(() => {
+  const session = currentSession.value
+  if (sending.value) {
+    return true
+  }
+  if (!session) {
+    return false
+  }
+  // 只有「仍在产出文本」才显示停止生成；纯任务执行态（running 无流式输出）
+  // 允许继续输入追问，取消任务走顶部「取消任务」按钮。
+  if (session.status === 'planning') {
+    return true
+  }
+  return hasStreamingMessage(session)
+})
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
-let pollTargetId = ''
-let pollInFlight = false
-let pollFailures = 0
+const shouldStreamCurrent = computed(() => shouldStreamSession(currentSession.value))
 
-/**
- * 新建会话接口按契约只返回「无 messages/plan」的骨架，演示环境也可能省略字段；
- * 统一补空数组，模板里就不用到处判空。
- */
-function normalizeSession(raw: AgentSession): AgentSession {
-  return {
-    ...raw,
-    title: raw.title || '未命名任务',
-    messages: raw.messages ?? [],
-    plan: raw.plan ? { ...raw.plan, steps: raw.plan.steps ?? [] } : null
+const hasStreamingAssistant = computed(
+  () => currentSession.value?.messages.some((item) => item.role === 'assistant' && item.streaming) ?? false
+)
+
+/* ── 重命名 ── */
+function startTitleEdit() {
+  if (!currentSession.value) {
+    return
+  }
+  titleDraft.value = currentSession.value.title || ''
+  titleEditing.value = true
+  void nextTick(() => {
+    titleInputRef.value?.focus()
+    titleInputRef.value?.select()
+  })
+}
+
+function cancelTitleEdit() {
+  titleEditing.value = false
+  titleDraft.value = ''
+}
+
+async function saveTitle() {
+  if (!titleEditing.value || !currentSession.value) {
+    return
+  }
+  const title = titleDraft.value.trim()
+  titleEditing.value = false
+  if (!title || title === currentSession.value.title) {
+    return
+  }
+  await renameSession(currentSession.value.id, title)
+}
+
+async function renameSession(id: string, title: string) {
+  try {
+    const response = await renameAgentSession(id, title)
+    const updated = response.data
+    if (currentSession.value?.id === id) {
+      currentSession.value = { ...currentSession.value, title: updated?.title || title }
+    }
+    sessions.value = sessions.value.map((item) =>
+      item.id === id ? { ...item, title: updated?.title || title } : item
+    )
+  } catch {
+    // 请求层已提示失败；保留原标题。
   }
 }
 
+function handleRename(id: string, title: string) {
+  void renameSession(id, title)
+}
+
+function readSessionListCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem('agent-session-list-collapsed') === '1'
+  } catch {
+    return false
+  }
+}
+
+function toggleSessionList() {
+  sessionListCollapsed.value = !sessionListCollapsed.value
+  try {
+    window.localStorage.setItem('agent-session-list-collapsed', sessionListCollapsed.value ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
+/* ── 数据规范化：兼容旧后端 / 缺字段的演示环境 ── */
+function normalizeSession(raw: AgentSession): AgentSession {
+  const source = raw as AgentSession & { plans?: AgentPlan[]; plan?: AgentPlan | null }
+  const status = (source.status ?? 'idle') as AgentSessionStatus
+  const plansRaw: AgentPlan[] = []
+  const seen = new Set<string>()
+  for (const [index, plan] of [...(source.plans ?? []), ...(source.plan ? [source.plan] : [])].entries()) {
+    const key = plan.id || `__legacy_${index}`
+    if (seen.has(key)) {
+      continue
+    }
+    seen.add(key)
+    plansRaw.push(normalizePlan(plan, plansRaw.length, status, source.approved))
+  }
+  plansRaw.sort((a, b) => (a.version ?? 1) - (b.version ?? 1))
+  const activePlan = plansRaw.find((plan) => plan.id === source.active_plan_id) ?? plansRaw[plansRaw.length - 1] ?? null
+  const messages = (source.messages ?? []).map((message) => normalizeMessage(message))
+
+  // 旧会话没有 message.plan_id：把最后一个「方案说明」消息和最新方案绑定，避免方案卡重复出现。
+  if (activePlan && !messages.some((message) => message.plan_id)) {
+    const planMessages = messages.filter((message) => message.role === 'assistant' && message.kind === 'plan')
+    const anchor = planMessages[planMessages.length - 1]
+    if (anchor) {
+      anchor.plan_id = activePlan.id
+    }
+  }
+
+  return {
+    ...source,
+    title: source.title || '未命名对话',
+    status,
+    messages,
+    plans: plansRaw,
+    plan: activePlan,
+    active_plan_id: source.active_plan_id || activePlan?.id || '',
+    approved: source.approved ?? activePlan?.approved ?? false
+  }
+}
+
+function normalizeMessage(raw: AgentMessage): AgentMessage {
+  return {
+    ...raw,
+    id: raw.id || `msg-${Math.random().toString(36).slice(2)}`,
+    role: raw.role || 'assistant',
+    content: typeof raw.content === 'string' ? raw.content : '',
+    created_at: raw.created_at || new Date().toISOString()
+  }
+}
+
+function normalizePlan(raw: AgentPlan, index: number, sessionStatus: AgentSessionStatus, approved?: boolean): AgentPlan {
+  return {
+    ...raw,
+    id: raw.id || `legacy-plan-${index}`,
+    version: raw.version ?? index + 1,
+    intent: raw.intent || '执行方案',
+    status: raw.status || derivePlanStatus(sessionStatus, approved),
+    approved: raw.approved ?? approved,
+    steps: (raw.steps ?? []).map((step, stepIndex) => normalizeStep(step, stepIndex))
+  }
+}
+
+function normalizeStep(raw: AgentStep, index: number): AgentStep {
+  return {
+    ...raw,
+    key: raw.key || `step-${index + 1}`,
+    title: raw.title || `步骤 ${index + 1}`,
+    tool_slug: raw.tool_slug || '',
+    tool_name: raw.tool_name || raw.tool_slug || '平台工具',
+    status: raw.status || 'pending',
+    enabled: raw.enabled !== false,
+    params: raw.params ?? {}
+  }
+}
+
+function derivePlanStatus(status: AgentSessionStatus, approved?: boolean): string {
+  if (status === 'running' || status === 'success' || status === 'failed' || status === 'canceled') {
+    return status
+  }
+  if (status === 'awaiting_approval') {
+    return 'awaiting_approval'
+  }
+  if (status === 'planning') {
+    return 'draft'
+  }
+  return approved ? 'success' : 'draft'
+}
+
 function upsertSummary(session: AgentSession) {
+  const plan = session.plan ?? session.plans?.[session.plans.length - 1] ?? null
+  const steps = plan?.steps ?? []
+  const total = steps.filter((step) => step.enabled !== false).length
+  const done = steps.filter((step) => step.enabled !== false && step.status === 'success').length
   const summary: AgentSessionSummary = {
     id: session.id,
     project_id: session.project_id,
     title: session.title,
     status: session.status,
+    step_summary: total ? `${done}/${total}` : null,
+    approved: session.approved,
     created_at: session.created_at,
     updated_at: session.updated_at
   }
@@ -288,26 +604,318 @@ function upsertSummary(session: AgentSession) {
   sessions.value = next
 }
 
-async function loadSessions() {
+function errorText(error: unknown): string {
+  if (error && typeof error === 'object') {
+    try {
+      return buildErrorDisplayMessage(error as AxiosError<ApiError>)
+    } catch {
+      // 非 axios 错误走兜底。
+    }
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string' && message.trim()) {
+      return message.trim()
+    }
+  }
+  return '请求失败，请稍后重试'
+}
+
+/**
+ * 统一会话快照合并：
+ * - 只接受同一会话的更新；
+ * - revision 单调不倒退，防止轮询 / 心跳 / SSE 乱序旧帧覆盖新状态；
+ * - 显式切换会话加载（force）直接替换。
+ */
+function applySessionUpdate(
+  raw: AgentSession,
+  options: { force?: boolean; allowEqualRevision?: boolean } = {}
+): AgentSession | null {
+  const normalized = normalizeSession(raw)
+  // 仍有未确认保存的方案：快照里的旧 protein_id / 步骤草稿不得覆盖本地编辑。
+  const session = preservePendingPlanDrafts(normalized, currentSession.value, hasPendingPlanDraft)
+  if (!shouldApplySessionSnapshot(currentSession.value, session, options)) {
+    return null
+  }
+  currentSession.value = session
+  upsertSummary(session)
+  if (session.selected_model) {
+    selectedModel.value = session.selected_model
+  }
+  // 会话切换或方案不再待审批时，清掉旧审批错误。
+  const pendingIds = new Set(
+    [...(session.plans ?? []), ...(session.plan ? [session.plan] : [])]
+      .filter((plan) => plan.status === 'awaiting_approval' || plan.status === 'draft')
+      .map((plan) => plan.id)
+  )
+  const nextErrors: Record<string, string> = {}
+  for (const planId of pendingIds) {
+    if (approvalErrors.value[planId]) {
+      nextErrors[planId] = approvalErrors.value[planId]!
+    }
+  }
+  approvalErrors.value = nextErrors
+  return session
+}
+
+/* ── 加载 ── */
+let projectLoadToken = 0
+let contextToken = 0
+let projectAbort: AbortController | null = null
+let contextAbort: AbortController | null = null
+
+function isCanceledError(error: unknown): boolean {
+  const candidate = error as { code?: string; name?: string } | null
+  return candidate?.code === 'ERR_CANCELED' || candidate?.name === 'CanceledError' || candidate?.name === 'AbortError'
+}
+
+async function loadSessions(token: number, signal: AbortSignal) {
   sessionsLoading.value = true
   try {
-    const response = await getAgentSessions({ project_id: activeProjectId.value, page_size: 30 })
+    const response = await getAgentSessions(
+      {
+        project_id: activeProjectId.value,
+        page_size: 30
+      },
+      { signal, silent: true }
+    )
+    if (token !== projectLoadToken || signal.aborted) {
+      return
+    }
     sessions.value = response.data.items ?? []
-  } catch {
-    // 请求层已经给出错误提示，这里只保证页面有可用的空态。
+  } catch (error) {
+    if (isCanceledError(error) || token !== projectLoadToken) {
+      return
+    }
     sessions.value = []
   } finally {
-    sessionsLoading.value = false
+    if (token === projectLoadToken) {
+      sessionsLoading.value = false
+    }
   }
+}
+
+async function loadAgentContext(projectId: string) {
+  contextAbort?.abort()
+  const controller = new AbortController()
+  contextAbort = controller
+  const token = ++contextToken
+  if (!projectId) {
+    agentContext.value = null
+    return
+  }
+  try {
+    const response = await getAgentContext(projectId, { silent: true, signal: controller.signal })
+    if (token !== contextToken || controller.signal.aborted || projectId !== activeProjectId.value) {
+      return
+    }
+    agentContext.value = response.data
+  } catch (error) {
+    if (isCanceledError(error) || token !== contextToken) {
+      return
+    }
+    agentContext.value = null
+  }
+}
+
+async function loadModels() {
+  try {
+    const response = await getAgentModels({ silent: true })
+    modelCatalog.value = response.data.items ?? []
+    if (!modelCatalog.value.some((model) => model.id === selectedModel.value)) {
+      selectedModel.value = response.data.default_model || modelCatalog.value[0]?.id || selectedModel.value
+    }
+  } catch {
+    modelCatalog.value = []
+  }
+}
+
+async function loadTools() {
+  try {
+    const response = await getAgentTools({ silent: true })
+    tools.value = response.data.items ?? []
+  } catch {
+    tools.value = []
+  }
+}
+
+async function loadProjectData(projectId: string) {
+  projectAbort?.abort()
+  const controller = new AbortController()
+  projectAbort = controller
+  const token = ++projectLoadToken
+  stopPolling()
+  stopStream()
+  sessionAbort?.abort()
+  cancelStepRetry()
+  loadToken += 1
+  currentSession.value = null
+  sessions.value = []
+  sessionLoading.value = false
+  approvalErrors.value = {}
+  retryTarget.value = null
+  retryModalOpen.value = false
+  // 项目已切换：旧项目的蛋白/工具上下文必须立刻消失，等待新上下文返回。
+  agentContext.value = null
+  workspaceOpen.value = false
+  workspacePlanId.value = null
+  workspaceActiveStepKey.value = null
+  composerBarRef.value?.clearContextRefs()
+  atBottom.value = true
+
+  await Promise.all([loadSessions(token, controller.signal), loadAgentContext(projectId), loadTools()])
+  if (token !== projectLoadToken || controller.signal.aborted) {
+    return
+  }
+  const first = sessions.value[0]
+  if (first) {
+    await selectSession(first.id)
+  }
+}
+
+async function bootstrap() {
+  await ensureProjects()
+  if (!activeProjectId.value) {
+    const first = projects.value[0]
+    if (first) {
+      await router.replace({ query: { ...route.query, project_id: first.id } })
+      return
+    }
+    return
+  }
+  await loadProjectData(activeProjectId.value)
+}
+
+watch(activeProjectId, async (value, previous) => {
+  if (!value || value === previous) {
+    return
+  }
+  await loadProjectData(value)
+})
+
+// AppShell 与本页可能同时触发项目列表加载：等列表到位后补上默认 project_id。
+watch(projects, (list) => {
+  if (!activeProjectId.value && list[0]) {
+    void router.replace({ query: { ...route.query, project_id: list[0].id } })
+  }
+})
+
+/* ── 会话操作 ── */
+let sessionAbort: AbortController | null = null
+let createToken = 0
+let actionToken = 0
+/** 步骤重跑独立的取消与序号：不能复用发送消息的 actionToken，否则会误伤正在发送的请求。 */
+let retryToken = 0
+let retryAbort: AbortController | null = null
+
+function cancelStepRetry() {
+  retryAbort?.abort()
+  retryAbort = null
+  retryToken += 1
+  retrySubmitting.value = false
+}
+
+function resetSessionTransientState() {
+  retryTarget.value = null
+  retryModalOpen.value = false
+  approvalErrors.value = {}
+  composerBarRef.value?.clearContextRefs()
+  atBottom.value = true
+}
+
+async function selectSession(id: string) {
+  if (currentSession.value?.id === id && !sessionLoading.value) {
+    return
+  }
+  // 切会话立即作废任何在途的 done 兜底响应，避免旧响应停掉新会话的流。
+  streamGen += 1
+  stopPolling()
+  stopStream()
+  sessionAbort?.abort()
+  cancelStepRetry()
+  const controller = new AbortController()
+  sessionAbort = controller
+  sessionLoading.value = true
+  currentSession.value = null
+  workspaceOpen.value = false
+  workspacePlanId.value = null
+  workspaceActiveStepKey.value = null
+  resetSessionTransientState()
+  const token = ++loadToken
+
+  try {
+    const response = await getAgentSession(id, { silent: true, signal: controller.signal })
+    if (token !== loadToken || controller.signal.aborted) {
+      return
+    }
+    const session = applySessionUpdate(response.data, { force: true })
+    if (session && shouldStreamSession(session)) {
+      startStream(session.id)
+    }
+  } catch (error) {
+    if (!isCanceledError(error)) {
+      // 请求层提示错误，保持空态。
+    }
+  } finally {
+    if (token === loadToken) {
+      sessionLoading.value = false
+    }
+  }
+}
+
+async function createSession(options: { announce?: boolean } = {}): Promise<AgentSession | null> {
+  if (sessionCreating.value) {
+    return currentSession.value
+  }
+  sessionCreating.value = true
+  const token = ++createToken
+  const projectId = activeProjectId.value
+  // 创建期间用户可能切项目、加载/选中其它会话：启动时记下三枚令牌，回来时任何一枚变化都丢弃结果。
+  const projectTokenAtStart = projectLoadToken
+  const sessionLoadTokenAtStart = loadToken
+  const currentSessionIdAtStart = currentSession.value?.id ?? ''
+  try {
+    const response = await createAgentSession({ project_id: projectId })
+    if (
+      token !== createToken ||
+      projectId !== activeProjectId.value ||
+      projectTokenAtStart !== projectLoadToken ||
+      sessionLoadTokenAtStart !== loadToken ||
+      (currentSession.value?.id ?? '') !== currentSessionIdAtStart
+    ) {
+      return null
+    }
+    const session = normalizeSession(response.data)
+    stopPolling()
+    stopStream()
+    loadToken += 1
+    sessionLoading.value = false
+    currentSession.value = session
+    resetSessionTransientState()
+    upsertSummary(session)
+    await nextTick(() => composerBarRef.value?.focus())
+    if (options.announce !== false) {
+      message.success('已创建新对话')
+    }
+    return session
+  } catch {
+    return null
+  } finally {
+    if (token === createToken) {
+      sessionCreating.value = false
+    }
+  }
+}
+
+function handleCreate() {
+  void createSession()
 }
 
 async function handleDelete(id: string) {
   const target = sessions.value.find((item) => item.id === id)
-  const label = target?.title || '未命名任务'
+  const label = target?.title || '未命名对话'
   const confirmed = await new Promise<boolean>((resolve) => {
     Modal.confirm({
-      title: '删除会话',
-      content: `确定删除「${label}」？会话里的对话记录会一并删除；如果还有任务在跑，会先把任务取消。`,
+      title: '删除对话',
+      content: `确定删除「${label}」？对话记录会一并删除；仍在运行的任务会先被取消。`,
       okText: '删除',
       okType: 'danger',
       cancelText: '取消',
@@ -323,7 +931,7 @@ async function handleDelete(id: string) {
   } catch {
     return
   }
-  message.success('会话已删除')
+  message.success('对话已删除')
   const wasCurrent = currentSession.value?.id === id
   sessions.value = sessions.value.filter((item) => item.id !== id)
   if (!wasCurrent) {
@@ -338,81 +946,480 @@ async function handleDelete(id: string) {
   }
 }
 
-async function selectSession(id: string) {
-  if (currentSession.value?.id === id && !sessionLoading.value) {
+async function handleProjectChange(value: unknown) {
+  if (typeof value === 'string') {
+    // 切项目会重建会话与流，先作废当前项目在途的 done 兜底响应。
+    streamGen += 1
+    await switchProject(value)
+  }
+}
+
+/* ── 发送 / 停止 ── */
+let loadToken = 0
+
+async function handleSend(payload: AgentSendMessagePayload) {
+  if (sending.value) {
     return
   }
-  stopPolling()
-  // 切会话必须同时关掉上一条的 SSE，否则旧会话的快照会在加载空窗期把 currentSession 覆盖回去。
-  stopStream()
-  sessionLoading.value = true
-  currentSession.value = null
-  const token = ++loadToken
+  const content = payload.content.trim()
+  if (!content) {
+    return
+  }
+
+  // 发送即开启新一轮：之前 done 事件的延迟兜底响应必须失效。
+  streamGen += 1
+  const action = ++actionToken
+  const projectId = activeProjectId.value
+  sending.value = true
+  sendingHint.value = '正在思考…'
+  let optimisticId = ''
+  let sessionId = currentSession.value?.id ?? ''
 
   try {
-    const response = await getAgentSession(id)
-    if (token !== loadToken) {
+    let session = currentSession.value
+    if (!session) {
+      session = await createSession({ announce: false })
+      if (!session) {
+        composerBarRef.value?.setContent(content)
+        return
+      }
+    }
+    if (action !== actionToken || projectId !== activeProjectId.value) {
       return
     }
-    const session = normalizeSession(response.data)
-    currentSession.value = session
-    upsertSummary(session)
-    if (!isTerminalSessionStatus(session.status)) {
-      startStream(session.id)
+
+    sessionId = session.id
+    optimisticId = `local-${Date.now()}`
+    const optimistic: AgentMessage = {
+      id: optimisticId,
+      role: 'user',
+      content,
+      created_at: new Date().toISOString(),
+      context_refs: payload.context_refs
     }
-  } catch {
-    // 请求层已经给出错误提示；保持空态，用户可重新点选。
+    atBottom.value = true
+    currentSession.value = { ...session, messages: [...session.messages, optimistic] }
+    await scrollToBottom(true)
+
+    const response = await sendAgentMessage(sessionId, payload)
+    if (action !== actionToken || currentSession.value?.id !== sessionId) {
+      return
+    }
+    const data = response.data as typeof response.data & { session?: AgentSession }
+    const raw = data.session ?? (data as unknown as AgentSession)
+    const updated = applySessionUpdate(raw)
+    if (updated && shouldStreamSession(updated)) {
+      startStream(updated.id)
+    }
+  } catch (error) {
+    if (isCanceledError(error)) {
+      return
+    }
+    if (optimisticId && currentSession.value) {
+      currentSession.value = {
+        ...currentSession.value,
+        messages: currentSession.value.messages.filter((item) => item.id !== optimisticId)
+      }
+    }
+    composerBarRef.value?.setContent(content)
   } finally {
-    if (token === loadToken) {
-      sessionLoading.value = false
+    if (action === actionToken) {
+      sending.value = false
     }
   }
 }
 
-async function focusComposer() {
-  await nextTick()
-  composerRef.value?.querySelector('textarea')?.focus()
-}
-
-async function createSession(options: { announce?: boolean } = {}): Promise<AgentSession | null> {
-  if (sessionCreating.value) {
-    return currentSession.value
+async function handleStop() {
+  const session = currentSession.value
+  if (!session || stopping.value) {
+    return
   }
-  sessionCreating.value = true
+  stopping.value = true
   try {
-    const response = await createAgentSession({ project_id: activeProjectId.value })
-    const session = normalizeSession(response.data)
-    stopPolling()
-    stopStream()
-    // 让仍在途的「切换会话」响应失效，避免它把刚建的新会话顶掉。
-    loadToken += 1
-    sessionLoading.value = false
-    currentSession.value = session
-    upsertSummary(session)
-    draft.value = ''
-    await focusComposer()
-    if (options.announce !== false) {
-      message.success('已创建新任务')
-    }
-    return session
+    await stopAgentGeneration(session.id)
+    await refreshCurrentSession(session.id)
   } catch {
-    return null
+    // 请求层已提示失败。
   } finally {
-    sessionCreating.value = false
+    stopping.value = false
   }
 }
 
-function handleCreate() {
-  void createSession()
+async function handleCancel() {
+  const session = currentSession.value
+  if (!session || canceling.value) {
+    return
+  }
+  canceling.value = true
+  try {
+    await cancelAgentSession(session.id)
+    await refreshCurrentSession(session.id)
+    message.info('已取消当前任务')
+  } catch {
+    // 请求层已提示失败。
+  } finally {
+    canceling.value = false
+  }
 }
 
-async function scrollToBottom() {
+async function refreshCurrentSession(id: string) {
+  try {
+    const response = await getAgentSession(id, { silent: true })
+    if (currentSession.value?.id !== id) {
+      return
+    }
+    // 显式单会话刷新：同 revision 且本地没有领先进展时接受，兜底标题/状态等元数据更新。
+    const session = applySessionUpdate(response.data, { allowEqualRevision: true })
+    if (!session) {
+      return
+    }
+    if (shouldStreamSession(session)) {
+      startStream(session.id)
+    } else {
+      stopPolling()
+      stopStream()
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function handleQuickPrompt(prompt: string) {
+  composerBarRef.value?.setContent(prompt)
+  composerBarRef.value?.focus()
+}
+
+function handleSuggestion(text: string) {
+  if (isGenerating.value) {
+    composerBarRef.value?.setContent(text)
+    composerBarRef.value?.focus()
+    return
+  }
+  void handleSend({ content: text, model: selectedModel.value || undefined })
+}
+
+function handleAskAi(prompt: string) {
+  composerBarRef.value?.setContent(prompt)
+  composerBarRef.value?.focus()
+}
+
+/* ── 方案交互 ── */
+let planUpdateQueue: Promise<void> = Promise.resolve()
+/**
+ * 每个 plan 最近一次草稿保存的 saveSeq。
+ * 新保存开始即覆盖旧序号；PATCH 响应回来时只有序号仍等于最新值才允许合入会话，
+ * 防止早发晚到的旧响应把用户刚改的蛋白 / 步骤 / 参数冲回去。
+ * 切会话或切换激活方案时整体清空，避免跨会话复用旧序号。
+ */
+const latestPlanSaveSeq = new Map<string, number>()
+/** 每个 plan 已被服务端确认落库的最新 saveSeq；落后于 latest 即存在未确认草稿。 */
+const ackedPlanSaveSeq = new Map<string, number>()
+
+function hasPendingPlanDraft(planId: string): boolean {
+  const latest = latestPlanSaveSeq.get(planId)
+  return latest !== undefined && latest > (ackedPlanSaveSeq.get(planId) ?? 0)
+}
+
+watch(
+  () => `${currentSession.value?.id ?? ''}|${currentSession.value?.active_plan_id ?? ''}`,
+  () => {
+    latestPlanSaveSeq.clear()
+    ackedPlanSaveSeq.clear()
+  }
+)
+
+function handlePlanUpdate(payload: AgentPlanUpdateRequest) {
+  const session = currentSession.value
+  if (!session) {
+    payload.onResult?.(false, '会话不存在，请刷新后重试')
+    return
+  }
+  const sessionId = session.id
+  const { planId, saveSeq } = payload
+  // 保存一开始就登记为最新序号：此刻仍在途的旧请求全部降级为「过期响应」。
+  latestPlanSaveSeq.set(planId, saveSeq)
+  planUpdateQueue = planUpdateQueue.then(async () => {
+    try {
+      const response = await updateAgentPlan(sessionId, planId, payload.updates, { silent: true })
+      const updated = response.data.session
+      // 服务端已确认该序号落库；只有比已有确认更新才推进（旧响应不能倒退确认位）。
+      if (currentSession.value?.id === sessionId) {
+        const acked = ackedPlanSaveSeq.get(planId) ?? 0
+        if (saveSeq > acked) {
+          ackedPlanSaveSeq.set(planId, saveSeq)
+        }
+      }
+      if (
+        updated &&
+        currentSession.value?.id === sessionId &&
+        isLatestPlanSave(latestPlanSaveSeq, planId, saveSeq)
+      ) {
+        // 这是本 plan 最新一次保存的服务端结果：允许同 revision 合并，但仍拒绝文本回退。
+        applySessionUpdate(updated, { allowEqualRevision: true })
+      }
+      payload.onResult?.(true)
+    } catch (error) {
+      // PlanCard 保留本地草稿并展示失败原因，用户可重试保存或直接修改。
+      payload.onResult?.(false, errorText(error))
+    }
+  })
+}
+
+async function handleApprovePlan(payload: { planId: string; protein_id: string | null; steps: AgentPlanDraftStep[] }) {
+  const session = currentSession.value
+  if (!session || deciding.value) {
+    return
+  }
+  // 审批开启新一轮执行：作废上一轮可能仍在途的 done 兜底响应。
+  streamGen += 1
+  const sessionId = session.id
+  deciding.value = true
+  clearApprovalError(payload.planId)
+  try {
+    await planUpdateQueue
+    if (currentSession.value?.id !== sessionId) {
+      return
+    }
+    // 原子提交：把用户当前看到的完整草稿（蛋白 + 步骤 + 参数）随审批一并提交，
+    // 避免「界面上的草稿」与「后端实际执行参数」不一致。
+    const response = await approveAgentPlan(
+      sessionId,
+      'approve',
+      {
+        plan_id: payload.planId,
+        protein_id: payload.protein_id,
+        steps: payload.steps
+      },
+      { silent: true }
+    )
+    if (currentSession.value?.id !== sessionId) {
+      return
+    }
+    const data = response.data as typeof response.data & { session?: AgentSession }
+    const raw = data.session ?? (data as unknown as AgentSession)
+    const updated = applySessionUpdate(raw)
+    if (updated) {
+      clearApprovalError(payload.planId)
+      message.success('方案已确认，开始执行')
+      workspacePlanId.value = payload.planId
+      if (shouldStreamSession(updated)) {
+        startStream(updated.id)
+      }
+    }
+  } catch (error) {
+    if (isCanceledError(error)) {
+      return
+    }
+    // 400/409 校验拒绝：保留界面草稿，在确认闸门旁展示错误，允许继续修改后重试。
+    approvalErrors.value = {
+      ...approvalErrors.value,
+      [payload.planId]: errorText(error)
+    }
+  } finally {
+    deciding.value = false
+  }
+}
+
+async function handleRejectPlan(planId: string) {
+  const session = currentSession.value
+  if (!session || deciding.value) {
+    return
+  }
+  streamGen += 1
+  deciding.value = true
+  try {
+    const response = await approveAgentPlan(session.id, 'reject', { plan_id: planId })
+    const data = response.data as typeof response.data & { session?: AgentSession }
+    const raw = data.session ?? (data as unknown as AgentSession)
+    const updated = applySessionUpdate(raw)
+    if (updated && shouldStreamSession(updated)) {
+      startStream(updated.id)
+    }
+    clearApprovalError(planId)
+    message.info('已驳回该方案，不会提交任何计算任务')
+  } catch {
+    // 请求层已提示失败。
+  } finally {
+    deciding.value = false
+  }
+}
+
+function handleRequestChanges(planId: string) {
+  const plan = currentPlans.value.find((item) => item.id === planId)
+  const prefix = plan ? `请修改方案 v${plan.version}：` : '请修改方案：'
+  composerBarRef.value?.setContent(prefix)
+  composerBarRef.value?.focus()
+  message.info('请在输入框补充修改意见')
+}
+
+/* ── 步骤重跑 ── */
+const retryModalOpen = ref(false)
+const retryTarget = ref<{ planId: string; stepKey: string } | null>(null)
+
+const retryPlan = computed(
+  () => currentPlans.value.find((plan) => plan.id === retryTarget.value?.planId) ?? activePlan.value
+)
+const retryStep = computed(
+  () => retryPlan.value?.steps.find((step) => step.key === retryTarget.value?.stepKey) ?? null
+)
+
+function handleRetryStep(payload: { planId: string; stepKey: string }) {
+  retryTarget.value = payload
+  retryModalOpen.value = true
+}
+
+function handleRetryFromWorkspace(payload: { planId: string; stepKey: string }) {
+  handleRetryStep(payload)
+}
+
+async function submitStepRetry(payload: { tool_slug: string; params: Record<string, unknown> }) {
+  const session = currentSession.value
+  const target = retryTarget.value
+  if (!session || !target || retrySubmitting.value) {
+    return
+  }
+  // 重跑开启新一轮执行：让旧轮次的延迟兜底响应失效。
+  streamGen += 1
+  // 独立于 actionToken：重新提交重跑不能取消/污染正在发送的消息请求。
+  retryAbort?.abort()
+  const controller = new AbortController()
+  retryAbort = controller
+  const token = ++retryToken
+  const sessionId = session.id
+  retrySubmitting.value = true
+  try {
+    const response = await retryAgentStep(sessionId, target.planId, target.stepKey, payload, {
+      signal: controller.signal,
+      silent: true
+    })
+    if (token !== retryToken || controller.signal.aborted || currentSession.value?.id !== sessionId) {
+      return
+    }
+    const updated = response.data.session
+    if (updated) {
+      applySessionUpdate(updated)
+    } else {
+      await refreshCurrentSession(sessionId)
+    }
+    if (token !== retryToken || controller.signal.aborted || currentSession.value?.id !== sessionId) {
+      return
+    }
+    retryModalOpen.value = false
+    message.success('已提交改参重跑')
+    if (shouldStreamSession(currentSession.value)) {
+      startStream(sessionId)
+    }
+  } catch (error) {
+    if (isCanceledError(error) || token !== retryToken) {
+      return
+    }
+    message.error(errorText(error))
+  } finally {
+    if (token === retryToken) {
+      retrySubmitting.value = false
+      retryAbort = null
+    }
+  }
+}
+
+/* ── 工作区定位 ── */
+function openWorkspace(planId: string) {
+  workspacePlanId.value = planId
+  workspaceActiveStepKey.value = null
+  workspaceOpen.value = true
+}
+
+function handleOpenStep(payload: { planId: string; stepKey: string }) {
+  workspacePlanId.value = payload.planId
+  workspaceActiveStepKey.value = payload.stepKey
+  workspaceOpen.value = true
+}
+
+watch(workspaceHasContent, (hasContent, previous) => {
+  if (hasContent && !previous) {
+    workspaceOpen.value = true
+  } else if (!hasContent) {
+    workspaceOpen.value = false
+  }
+})
+
+watch(
+  () => currentSession.value?.id,
+  () => {
+    workspaceOpen.value = false
+    workspacePlanId.value = null
+    workspaceActiveStepKey.value = null
+    retryTarget.value = null
+    retryModalOpen.value = false
+    // 切会话 / 切项目时中止在途重跑，并允许下一次重跑立即开始。
+    cancelStepRetry()
+    atBottom.value = true
+  }
+)
+
+/* ── 智能滚动 ── */
+const atBottom = ref(true)
+let scrollFrame = 0
+
+function handleScroll() {
+  const element = bodyRef.value
+  if (!element) {
+    return
+  }
+  const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+  atBottom.value = distance <= 96
+}
+
+async function scrollToBottom(force = false) {
+  if (!force && !atBottom.value) {
+    return
+  }
   await nextTick()
   const element = bodyRef.value
   if (element) {
     element.scrollTop = element.scrollHeight
+    atBottom.value = true
   }
 }
+
+/** MessageStream 内容高度变化（打字机/流式增长）时，仅在用户仍停留在底部时跟随。 */
+function handleStreamContentResize() {
+  if (!atBottom.value) {
+    return
+  }
+  if (scrollFrame) {
+    cancelAnimationFrame(scrollFrame)
+  }
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    void scrollToBottom(false)
+  })
+}
+
+watch(
+  () => [
+    currentSession.value?.id ?? '',
+    currentSession.value?.messages.length ?? 0,
+    currentSession.value?.messages.map((item) => item.content.length).join(','),
+    currentSession.value?.messages.map((item) => (item.streaming ? 1 : 0)).join(''),
+    currentSession.value?.plan?.steps.map((step) => `${step.status}:${step.progress ?? ''}`).join(',') ?? ''
+  ],
+  () => {
+    if (scrollFrame) {
+      cancelAnimationFrame(scrollFrame)
+    }
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0
+      void scrollToBottom(false)
+    })
+  }
+)
+
+/* ── 轮询 / SSE / 心跳 ── */
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollTargetId = ''
+let pollInFlight = false
+let pollFailures = 0
 
 function startPolling(id: string) {
   stopHeartbeat()
@@ -438,12 +1445,7 @@ function stopPolling() {
 
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 let heartbeatTargetId = ''
-const HEARTBEAT_INTERVAL_MS = 5000
 
-/**
- * 兜底心跳：浏览器会节流后台标签页的 SSE/定时器，标签页切回来时往往已经漏了几帧。
- * 这里独立按 5s 再拉一次完整会话，保证右栏进度一定跟得上，不依赖 SSE 是否还活着。
- */
 function startHeartbeat(id: string) {
   if (heartbeatTimer !== null && heartbeatTargetId === id) {
     return
@@ -472,15 +1474,13 @@ async function heartbeatRefresh(id: string) {
     if (heartbeatTargetId !== id || currentSession.value?.id !== id) {
       return
     }
-    const session = normalizeSession(response.data)
-    currentSession.value = session
-    upsertSummary(session)
-    if (isTerminalSessionStatus(session.status)) {
+    const session = applySessionUpdate(response.data, { allowEqualRevision: true })
+    if (session && !shouldStreamSession(session)) {
       stopHeartbeat()
       stopStream()
     }
   } catch {
-    // 心跳失败静默处理，SSE 仍可能是好的，不要打扰用户。
+    // 心跳失败静默处理。
   }
 }
 
@@ -488,50 +1488,73 @@ function handleVisibilityChange() {
   if (document.visibilityState !== 'visible') {
     return
   }
-  const id = currentSession.value?.id
-  if (id && !isTerminalSessionStatus(currentSession.value!.status)) {
-    void heartbeatRefresh(id)
+  const session = currentSession.value
+  if (session && shouldStreamSession(session)) {
+    void heartbeatRefresh(session.id)
   }
 }
 
 let eventSource: EventSource | null = null
 let streamTargetId = ''
 let streamFailures = 0
+/** 单调流代次：关闭 / 重开流以及新一轮发送、审批、重跑、切会话都会递增。 */
+let streamGen = 0
+/** 当前 EventSource 所属代次；代次已前进时即使目标 id 相同也必须重连。 */
+let activeStreamGen = 0
 
 /**
- * 优先用 SSE 拿状态（后端 1.2s 节流推快照，助手消息是边生成边落库的）；
- * 浏览器不支持 EventSource、或连续失败 3 次时退回原来的 2s 轮询，保证演示环境不漏状态。
+ * done(completed) 兜底：服务端已宣告本轮结束，但本地可能还没收到最后一帧快照，
+ * 于是 streaming 光标或 running 状态会一直停在界面上。
+ * 延迟返回的响应必须同时匹配流代次与会话 id，且走普通版本比较合入；
+ * 若期间用户已开始新一轮 / 切了会话，旧响应直接丢弃，绝不能停掉新流。
  */
+async function refreshAfterCompletedEvent(id: string, myGen: number) {
+  await runCompletedFallback({
+    expectedGeneration: myGen,
+    currentGeneration: () => streamGen,
+    expectedSessionId: id,
+    currentSessionId: () => currentSession.value?.id,
+    fetchSession: async () => (await getAgentSession(id, { silent: true })).data,
+    applySession: (raw) => applySessionUpdate(raw),
+    shouldStream: () => shouldStreamSession(currentSession.value),
+    startStream: (sessionId) => startStream(sessionId),
+    stopStream,
+    stopPolling,
+    startPolling
+  })
+}
+
 function startStream(id: string) {
   if (typeof EventSource === 'undefined') {
+    streamGen += 1
+    activeStreamGen = 0
     startPolling(id)
     return
   }
-  if (eventSource !== null && streamTargetId === id) {
+  if (eventSource !== null && streamTargetId === id && activeStreamGen === streamGen) {
     return
   }
+  // stopStream 递增 streamGen，旧连接的所有回调随即失效。
   stopStream()
+  const myGen = streamGen
+  activeStreamGen = myGen
   streamTargetId = id
   streamFailures = 0
+  let reconnecting = false
   const source = new EventSource(agentSessionEventsUrl(id), { withCredentials: true })
   eventSource = source
   startHeartbeat(id)
 
   source.addEventListener('snapshot', (event) => {
-    if (streamTargetId !== id) {
+    if (myGen !== streamGen || streamTargetId !== id) {
       return
     }
     streamFailures = 0
     try {
       const payload = JSON.parse((event as MessageEvent).data) as { session?: AgentSession } & AgentSession
       const raw = payload.session ?? payload
-      const session = normalizeSession(raw as AgentSession)
-      if (currentSession.value?.id && currentSession.value.id !== session.id) {
-        return
-      }
-      currentSession.value = session
-      upsertSummary(session)
-      if (isTerminalSessionStatus(session.status)) {
+      const session = applySessionUpdate(raw as AgentSession)
+      if (session && !shouldStreamSession(session)) {
         stopStream()
       }
     } catch {
@@ -539,8 +1562,40 @@ function startStream(id: string) {
     }
   })
 
+  // 服务端显式结束事件：completed 属正常完成，不能计入连接失败；timeout_reconnect 立即静默重连一次。
+  source.addEventListener('done', (event) => {
+    if (myGen !== streamGen || streamTargetId !== id) {
+      return
+    }
+    let reason = ''
+    try {
+      reason = (JSON.parse((event as MessageEvent).data) as { reason?: string }).reason ?? ''
+    } catch {
+      reason = ''
+    }
+    if (reason === 'timeout_reconnect' && !reconnecting) {
+      reconnecting = true
+      stopStream()
+      startStream(id)
+      return
+    }
+    if (
+      reason === 'completed' &&
+      currentSession.value?.id === id &&
+      shouldStreamSession(currentSession.value)
+    ) {
+      // 本地仍需流（流式消息或 running 方案）：done 可能先于最后一帧快照到达，
+      // 先停下旧 SSE 再拉全量；期间若开始新一轮，延迟响应会被 runCompletedFallback 丢弃。
+      stopStream()
+      const fallbackGen = streamGen
+      void refreshAfterCompletedEvent(id, fallbackGen)
+      return
+    }
+    stopStream()
+  })
+
   source.onerror = () => {
-    if (streamTargetId !== id) {
+    if (myGen !== streamGen || streamTargetId !== id) {
       return
     }
     streamFailures += 1
@@ -552,6 +1607,9 @@ function startStream(id: string) {
 }
 
 function stopStream() {
+  // 任何一次停流都代表旧流的异步结果不再可信；递增代次让兜底响应与旧回调失效。
+  streamGen += 1
+  activeStreamGen = 0
   stopHeartbeat()
   if (eventSource !== null) {
     eventSource.close()
@@ -560,6 +1618,21 @@ function stopStream() {
   streamTargetId = ''
   streamFailures = 0
 }
+
+// 统一流式订阅：planning / running / 仍在流式输出的总结消息都保持推送；
+// 纯 idle / awaiting_approval 或无流式输出时关闭，避免无意义重连。
+watch(shouldStreamCurrent, (streaming) => {
+  const session = currentSession.value
+  if (!session) {
+    return
+  }
+  if (streaming) {
+    startStream(session.id)
+  } else {
+    stopPolling()
+    stopStream()
+  }
+})
 
 async function pollSession(id: string) {
   if (pollTargetId !== id || pollInFlight) {
@@ -572,10 +1645,8 @@ async function pollSession(id: string) {
       return
     }
     pollFailures = 0
-    const session = normalizeSession(response.data)
-    currentSession.value = session
-    upsertSummary(session)
-    if (isTerminalSessionStatus(session.status)) {
+    const session = applySessionUpdate(response.data)
+    if (session && !shouldStreamSession(session)) {
       stopPolling()
     }
   } catch {
@@ -592,167 +1663,30 @@ async function pollSession(id: string) {
   }
 }
 
-function handlePressEnter(event: KeyboardEvent) {
-  // Shift+Enter 保留换行；中文输入法组合态下的 Enter 不当作发送。
-  if (event.shiftKey || event.isComposing) {
-    return
-  }
-  event.preventDefault()
-  void handleSend()
-}
-
-async function handleSend() {
-  if (sending.value) {
-    return
-  }
-  const content = draft.value.trim()
-  if (!content) {
-    return
-  }
-
-  sending.value = true
-  sendingHint.value = '正在思考…'
-  let sessionId = currentSession.value?.id ?? ''
-  let optimisticId = ''
-
-  try {
-    let session = currentSession.value
-    if (!session) {
-      session = await createSession({ announce: false })
-      if (!session) {
-        draft.value = content
-        return
-      }
-    }
-
-    sessionId = session.id
-    optimisticId = `local-${Date.now()}`
-    const optimistic: AgentMessage = {
-      id: optimisticId,
-      role: 'user',
-      content,
-      created_at: new Date().toISOString()
-    }
-    // 先上屏，不等后端：用户点下发送的即时反馈比请求往返更重要。
-    currentSession.value = { ...session, messages: [...session.messages, optimistic] }
-    draft.value = ''
-    await scrollToBottom()
-
-    const response = await sendAgentMessage(sessionId, content)
-    if (currentSession.value?.id !== sessionId) {
-      return
-    }
-
-    const updated = normalizeSession(response.data.session)
-    currentSession.value = updated
-    upsertSummary(updated)
-    // chat：助手回复由后端流式写入，SSE 会把增量推到页面上；
-    // plan：进入待确认态，此时不提交任务，等用户点「确认并开始执行」。
-    if (!isTerminalSessionStatus(updated.status)) {
-      startStream(updated.id)
-    }
-  } catch {
-    // 请求层已经提示失败：撤回乐观消息，把输入内容还给用户，避免“话发了但没发出去”。
-    if (optimisticId && currentSession.value) {
-      currentSession.value = {
-        ...currentSession.value,
-        messages: currentSession.value.messages.filter((item) => item.id !== optimisticId)
-      }
-    }
-    if (!draft.value) {
-      draft.value = content
-    }
-  } finally {
-    sending.value = false
-  }
-}
-
-async function handleCancel() {
-  const session = currentSession.value
-  if (!session || canceling.value) {
-    return
-  }
-  canceling.value = true
-  try {
-    await cancelAgentSession(session.id)
-    const response = await getAgentSession(session.id, { silent: true })
-    const updated = normalizeSession(response.data)
-    currentSession.value = updated
-    upsertSummary(updated)
-    if (isTerminalSessionStatus(updated.status)) {
-      stopPolling()
-      stopStream()
-    } else {
-      startStream(updated.id)
-    }
-  } catch {
-    // 请求层已经提示失败。
-  } finally {
-    canceling.value = false
-  }
-}
-
-async function decide(action: 'approve' | 'reject') {
-  const session = currentSession.value
-  if (!session || deciding.value) {
-    return
-  }
-  deciding.value = true
-  try {
-    const response = await approveAgentPlan(session.id, action)
-    const updated = normalizeSession(response.data.session)
-    currentSession.value = updated
-    upsertSummary(updated)
-    if (action === 'approve') {
-      message.success('方案已确认，开始执行')
-      startStream(updated.id)
-    } else {
-      message.info('已驳回该方案，不会提交任务')
-      stopPolling()
-      stopStream()
-    }
-  } catch {
-    // 请求层已经提示失败。
-  } finally {
-    deciding.value = false
-  }
-}
-
-function handleApprove() {
-  void decide('approve')
-}
-
-function handleReject() {
-  void decide('reject')
-}
-
-watch(
-  () => [
-    currentSession.value?.id ?? '',
-    currentSession.value?.messages.length ?? 0,
-    currentSession.value?.messages.map((item) => item.content.length).join(','),
-    currentSession.value?.plan?.steps.length ?? 0,
-    sending.value
-  ],
-  () => {
-    void scrollToBottom()
-  }
-)
-
+/* ── 生命周期 ── */
 onMounted(async () => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  await loadProjects()
-  await loadSessions()
-  const firstSession = sessions.value[0]
-  if (!currentSession.value && firstSession) {
-    await selectSession(firstSession.id)
-  }
+  void loadModels()
+  await bootstrap()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
+  projectAbort?.abort()
+  contextAbort?.abort()
+  sessionAbort?.abort()
+  projectLoadToken += 1
+  contextToken += 1
+  loadToken += 1
+  createToken += 1
+  actionToken += 1
+  cancelStepRetry()
   stopPolling()
   stopStream()
+  if (scrollFrame) {
+    cancelAnimationFrame(scrollFrame)
+    scrollFrame = 0
+  }
 })
 </script>
 
@@ -766,35 +1700,17 @@ onBeforeUnmount(() => {
   background: @bg-body;
 }
 
-.demo-banner {
-  display: flex;
-  align-items: center;
-  flex: 0 0 auto;
-  gap: @spacing-sm;
-  height: 40px;
-  padding: 0 @spacing-lg;
-  border-bottom: 1px solid @accent-color-border;
-  background: @accent-color-light;
-  color: @text-secondary;
-  font-size: @font-size-xs;
-
-  strong {
-    color: @accent-color;
-    font-weight: @font-weight-semibold;
-  }
-}
-
-.demo-banner__icon {
-  color: @accent-color;
-  font-size: 14px;
-}
-
 .agent-workbench {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: hidden;
+}
+
+/* 仅窄屏抽屉态显示；宽屏完全隐藏，不占布局。 */
+.session-drawer-backdrop {
+  display: none;
 }
 
 .conversation {
@@ -803,7 +1719,9 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-width: 420px;
   min-height: 0;
-  background: @bg-body;
+  background:
+    radial-gradient(1200px 400px at 50% -160px, color-mix(in srgb, @accent-color 4%, transparent), transparent 60%),
+    @bg-body;
 }
 
 .conversation__head {
@@ -812,62 +1730,170 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex: 0 0 auto;
   gap: @spacing-md;
-  padding: 12px @spacing-lg;
+  height: 56px;
+  padding: 0 @spacing-lg;
   border-bottom: 1px solid @border-color;
-  background: @bg-surface;
+  background: color-mix(in srgb, @bg-surface 92%, transparent);
+  backdrop-filter: blur(10px);
 }
 
 .conversation__heading {
   min-width: 0;
 }
 
-.conversation__heading h2 {
-  margin: 0;
-  overflow: hidden;
+.conversation__title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.conversation__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(520px, 48vw);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: @text-primary;
   font-size: @font-size-md;
   font-weight: @font-weight-semibold;
   line-height: 1.45;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  cursor: text;
+
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &:hover .conversation__title-edit {
+    opacity: 1;
+  }
+}
+
+.conversation__title-edit {
+  flex: 0 0 auto;
+  color: @text-tertiary;
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity @transition-fast;
+}
+
+.conversation__title-input {
+  width: min(420px, 42vw);
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid @accent-color-border;
+  border-radius: @border-radius-md;
+  background: @bg-surface;
+  color: @text-primary;
+  font-size: @font-size-md;
+  font-weight: @font-weight-semibold;
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, @accent-color 8%, transparent);
+}
+
+.conversation__status {
+  margin: 0;
+  font-size: 10px;
 }
 
 .conversation__meta {
   display: flex;
   align-items: center;
-  gap: @spacing-sm;
-  margin-top: 4px;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 2px;
   color: @text-tertiary;
-  font-size: @font-size-xs;
+  font-size: 10px;
 }
 
-.conversation__status {
-  margin: 0;
-  font-size: 11px;
-}
-
-/* 项目选择器：跟状态标签同一行，尺寸压到标签级别。 */
 .conversation__project {
-  min-width: 180px;
-  max-width: 260px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(260px, 100%);
 
   :deep(.ant-select-selector) {
-    height: 22px !important;
-    padding: 0 6px !important;
-    font-size: 12px;
-    border-radius: @border-radius-sm;
+    height: 20px !important;
+    padding: 0 5px !important;
+    border: 0 !important;
+    background: transparent !important;
+    font-size: 10px;
+    box-shadow: none !important;
   }
 
   :deep(.ant-select-selection-item) {
-    line-height: 20px !important;
+    line-height: 18px !important;
+    color: @text-tertiary;
+  }
+}
+
+.conversation__project-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: @text-tertiary;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation__meta-sep {
+  opacity: 0.6;
+}
+
+.conversation__meta-time {
+  white-space: nowrap;
+}
+
+.conversation__actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+}
+
+.workspace-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid @border-color;
+  border-radius: 999px;
+  background: transparent;
+  color: @text-secondary;
+  font-size: 10px;
+  cursor: pointer;
+  transition: all @transition-fast;
+
+  &:hover,
+  &.active {
+    border-color: @accent-color-border;
+    background: @accent-color-light;
+    color: @accent-color;
   }
 }
 
 .conversation__body {
+  position: relative;
   flex: 1;
   min-height: 0;
-  padding: @spacing-lg @spacing-xl @spacing-xl;
+  padding: 18px @spacing-xl 12px;
   overflow-y: auto;
+  scroll-behavior: smooth;
+}
+
+.conversation__inner {
+  width: 100%;
+  max-width: 840px;
+  min-height: 100%;
+  margin: 0 auto;
 }
 
 .conversation__loading {
@@ -880,10 +1906,6 @@ onBeforeUnmount(() => {
   font-size: @font-size-sm;
 }
 
-.conversation__plan {
-  margin-top: @spacing-lg;
-}
-
 .agent-thinking {
   display: flex;
   align-items: flex-start;
@@ -891,73 +1913,144 @@ onBeforeUnmount(() => {
   margin-top: @spacing-md;
 }
 
-.agent-thinking__avatar {
+.agent-thinking__orb {
   flex: 0 0 auto;
-  margin-top: 2px;
-  border: 1px solid @accent-color-border;
-  background: @accent-color-light;
-  color: @accent-color;
+  width: 14px;
+  height: 14px;
+  margin-top: 9px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, color-mix(in srgb, @chart-5 55%, white), @accent-color 70%);
+  box-shadow: 0 0 0 4px color-mix(in srgb, @accent-color 10%, transparent);
+  animation: thinking-orb 1.8s ease-in-out infinite;
 }
 
 .agent-thinking__bubble {
   display: flex;
   align-items: center;
   gap: @spacing-sm;
-  padding: 10px @spacing-md;
+  padding: 9px 14px;
   border: 1px solid @border-color;
   border-radius: @border-radius-lg;
   background: @bg-surface;
   color: @text-secondary;
-  font-size: @font-size-sm;
-}
-
-.composer {
-  flex: 0 0 auto;
-  padding: 12px @spacing-lg 10px;
-  border-top: 1px solid @border-color;
-  background: @bg-surface;
-}
-
-.composer__box {
-  max-width: 920px;
-  margin: 0 auto;
-}
-
-.composer__input {
-  :deep(.ant-input) {
-    border-radius: @border-radius-lg;
-    background: @bg-body;
-    line-height: @line-height-base;
-  }
-}
-
-.composer__actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: @spacing-md;
-  margin-top: 10px;
-}
-
-.composer__model {
-  display: flex;
-  align-items: center;
-  gap: @spacing-sm;
-}
-
-.composer__model-label {
-  color: @text-tertiary;
   font-size: @font-size-xs;
 }
 
-.composer__model-select {
-  width: 190px;
+.scroll-bottom {
+  position: sticky;
+  bottom: 8px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin: 0 auto;
+  border: 1px solid @border-color;
+  border-radius: 50%;
+  background: @bg-elevated;
+  color: @text-secondary;
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: @shadow-md;
+
+  &:hover {
+    border-color: @accent-color-border;
+    color: @accent-color;
+  }
 }
 
-.composer__disclaimer {
-  margin: 8px 0 0;
-  color: @text-tertiary;
-  font-size: 11px;
-  text-align: center;
+.scroll-fade-enter-active,
+.scroll-fade-leave-active {
+  transition: opacity @transition-fast, transform @transition-fast;
+}
+
+.scroll-fade-enter-from,
+.scroll-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.composer-dock {
+  flex: 0 0 auto;
+  padding: 10px @spacing-lg 8px;
+  background: linear-gradient(to top, @bg-body 76%, transparent);
+}
+
+.composer-dock__inner {
+  max-width: 840px;
+  margin: 0 auto;
+}
+
+@keyframes thinking-orb {
+  0%,
+  100% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, @accent-color 12%, transparent);
+    transform: scale(1);
+  }
+
+  50% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, @accent-color 2%, transparent);
+    transform: scale(0.86);
+  }
+}
+
+/* 窄屏收尾：256px 会话列表 + 420px 会话最小宽度会把标题/操作按钮挤出视口。 */
+@media (max-width: 1280px) {
+  .conversation {
+    min-width: 0;
+  }
+
+  .conversation__head {
+    gap: @spacing-sm;
+    padding: 0 @spacing-md;
+  }
+
+  .conversation__heading {
+    flex: 1 1 auto;
+  }
+
+  .conversation__title {
+    max-width: min(320px, 38vw);
+  }
+}
+
+@media (max-width: 900px) {
+  .session-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 9;
+    display: block;
+    padding: 0;
+    border: 0;
+    background: rgba(15, 23, 42, 0.34);
+    cursor: pointer;
+  }
+
+  .conversation__title {
+    max-width: 34vw;
+  }
+
+  .conversation__meta {
+    width: 100%;
+  }
+
+  .conversation__project {
+    max-width: 100%;
+  }
+
+  .workspace-toggle span {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation__body {
+    scroll-behavior: auto;
+  }
+
+  .agent-thinking__orb {
+    animation: none;
+  }
 }
 </style>
