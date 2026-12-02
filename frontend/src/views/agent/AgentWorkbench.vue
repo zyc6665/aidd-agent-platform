@@ -118,7 +118,7 @@
                 :approved="currentSession?.approved === true"
                 :submitting-plan="deciding"
                 :proteins="contextProteins"
-                :tools="tools"
+                :tools="effectiveTools"
                 :approval-errors="approvalErrors"
                 :highlight-step-key="workspaceActiveStepKey ?? ''"
                 @approve="handleApprovePlan"
@@ -190,7 +190,7 @@
     <StepRetryModal
       :open="retryModalOpen"
       :step="retryStep"
-      :tools="tools"
+      :tools="effectiveTools"
       :submitting="retrySubmitting"
       @close="retryModalOpen = false"
       @submit="submitStepRetry"
@@ -314,6 +314,10 @@ const titleDraft = ref('')
 const modelCatalog = ref<AgentModelOption[]>([])
 const tools = ref<AgentTool[]>([])
 const agentContext = ref<AgentContext | null>(null)
+// /agent/tools 独立加载失败或滞后时，降级复用 /agent/context 已返回的工具目录，避免「参数调优」与工具切换消失。
+const effectiveTools = computed<AgentTool[]>(() =>
+  tools.value.length ? tools.value : (agentContext.value?.tools ?? [])
+)
 
 const modelOptions = computed<AgentModelOption[]>(() => (modelCatalog.value.length ? modelCatalog.value : FALLBACK_MODELS))
 const contextTargets = computed<AgentContextEntity[]>(() =>
@@ -966,8 +970,6 @@ async function handleSend(payload: AgentSendMessagePayload) {
     return
   }
 
-  // 发送即开启新一轮：之前 done 事件的延迟兜底响应必须失效。
-  streamGen += 1
   const action = ++actionToken
   const projectId = activeProjectId.value
   sending.value = true
@@ -1005,6 +1007,9 @@ async function handleSend(payload: AgentSendMessagePayload) {
     if (action !== actionToken || currentSession.value?.id !== sessionId) {
       return
     }
+    // 服务端已受理新消息，此刻才开启新一轮：作废上一轮可能仍在途的 done 兜底响应。
+    // 发送失败时不能提前作废它，否则兜底 GET 被丢弃后就没有人再接管流。
+    streamGen += 1
     const data = response.data as typeof response.data & { session?: AgentSession }
     const raw = data.session ?? (data as unknown as AgentSession)
     const updated = applySessionUpdate(raw)
@@ -1022,6 +1027,17 @@ async function handleSend(payload: AgentSendMessagePayload) {
       }
     }
     composerBarRef.value?.setContent(content)
+    // 发送失败但会话仍在运行：本轮没有成功开启，若 done 兜底已停掉 SSE 且当前没有轮询，
+    // 必须立刻恢复订阅，否则界面会永远停在 running 且再也收不到更新。
+    if (
+      sessionId &&
+      currentSession.value?.id === sessionId &&
+      shouldStreamSession(currentSession.value) &&
+      eventSource === null &&
+      pollTimer === null
+    ) {
+      startStream(sessionId)
+    }
   } finally {
     if (action === actionToken) {
       sending.value = false
@@ -1694,8 +1710,9 @@ onBeforeUnmount(() => {
 .agent-page {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 42px);
-  min-height: 620px;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 540px;
   overflow: hidden;
   background: @bg-body;
 }
@@ -1738,7 +1755,9 @@ onBeforeUnmount(() => {
 }
 
 .conversation__heading {
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .conversation__title-row {
@@ -1752,7 +1771,10 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: min(520px, 48vw);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(520px, 100%);
+  overflow: hidden;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1763,6 +1785,7 @@ onBeforeUnmount(() => {
   cursor: text;
 
   span {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1782,7 +1805,10 @@ onBeforeUnmount(() => {
 }
 
 .conversation__title-input {
-  width: min(420px, 42vw);
+  flex: 1 1 auto;
+  width: min(420px, 100%);
+  min-width: 0;
+  max-width: 100%;
   height: 28px;
   padding: 0 8px;
   border: 1px solid @accent-color-border;
@@ -1796,6 +1822,7 @@ onBeforeUnmount(() => {
 }
 
 .conversation__status {
+  flex: 0 0 auto;
   margin: 0;
   font-size: 10px;
 }
@@ -1973,7 +2000,7 @@ onBeforeUnmount(() => {
 
 .composer-dock {
   flex: 0 0 auto;
-  padding: 10px @spacing-lg 8px;
+  padding: 8px @spacing-lg 10px;
   background: linear-gradient(to top, @bg-body 76%, transparent);
 }
 
@@ -2041,6 +2068,14 @@ onBeforeUnmount(() => {
 
   .workspace-toggle span {
     display: none;
+  }
+}
+
+@media (max-width: @screen-md) {
+  .agent-page {
+    height: calc(100vh - 56px);
+    height: calc(100dvh - 56px);
+    min-height: 0;
   }
 }
 

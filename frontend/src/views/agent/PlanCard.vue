@@ -132,14 +132,14 @@
 
                 <a-select
                   v-if="field.kind === 'select'"
-                  :value="draftOf(step.key).params[field.key]"
+                  :value="draftOf(step.key).params[field.key] ?? field.defaultValue"
                   :options="field.options"
                   size="small"
                   @change="(value: unknown) => handleParamChange(step, field.key, value)"
                 />
                 <a-switch
                   v-else-if="field.kind === 'switch'"
-                  :checked="Boolean(draftOf(step.key).params[field.key])"
+                  :checked="Boolean(draftOf(step.key).params[field.key] ?? field.defaultValue)"
                   size="small"
                   @change="(value: unknown) => handleParamChange(step, field.key, Boolean(value))"
                 />
@@ -149,6 +149,7 @@
                   :min="field.minimum"
                   :max="field.maximum"
                   :step="field.step ?? 1"
+                  :placeholder="field.defaultValue !== undefined ? String(field.defaultValue) : '默认'"
                   size="small"
                   class="plan-param__control"
                   @change="(value: unknown) => handleParamChange(step, field.key, value)"
@@ -156,6 +157,7 @@
                 <a-input
                   v-else
                   :value="String(draftOf(step.key).params[field.key] ?? '')"
+                  :placeholder="field.defaultValue !== undefined && field.defaultValue !== '' ? String(field.defaultValue) : '留空使用默认'"
                   size="small"
                   class="plan-param__control"
                   @change="(event: Event) => handleParamChange(step, field.key, (event.target as HTMLInputElement).value)"
@@ -649,6 +651,7 @@ interface ParamField {
   key: string
   label: string
   kind: 'number' | 'select' | 'switch' | 'text'
+  defaultValue?: unknown
   minimum?: number
   maximum?: number
   step?: number
@@ -696,6 +699,7 @@ function paramFields(step: AgentStep): ParamField[] {
       key,
       label: schema.label ?? schema.title ?? key,
       kind: paramKind(key, schema),
+      defaultValue: schema.default,
       minimum: schema.minimum ?? schema.min,
       maximum: schema.maximum ?? schema.max,
       step: schema.step,
@@ -768,7 +772,21 @@ function handleToolChange(step: AgentStep, slug: string) {
 }
 
 function handleParamChange(step: AgentStep, key: string, value: unknown) {
-  draftOf(step.key).params[key] = value
+  const schema = currentTool(step)?.params_schema?.[key]
+  const kind = schema ? paramKind(key, schema) : 'text'
+  const isEmptyNumeric =
+    kind === 'number' && (value === '' || (typeof value === 'number' && Number.isNaN(value)))
+  if (
+    value === null ||
+    value === undefined ||
+    isEmptyNumeric ||
+    (kind === 'select' && value === '')
+  ) {
+    // 后端显式拒绝 null / 非法空字符串；清空数值/枚举输入等价于移除该参数、沿用后端默认。
+    delete draftOf(step.key).params[key]
+  } else {
+    draftOf(step.key).params[key] = value
+  }
   markEdited()
   scheduleUpdate(step)
 }

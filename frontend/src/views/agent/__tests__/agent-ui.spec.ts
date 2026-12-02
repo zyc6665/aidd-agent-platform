@@ -1,12 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { nextTick } from 'vue'
-import { mount } from '@vue/test-utils'
-import type { AgentMessage, AgentPlan, AgentSession, AgentThinking, AgentTool } from '@/api/agent'
+import { flushPromises, mount } from '@vue/test-utils'
+import type {
+  AgentMessage,
+  AgentPlan,
+  AgentSession,
+  AgentThinking,
+  AgentTool,
+  AgentToolCallTrace
+} from '@/api/agent'
+import AgentWorkbench from '../AgentWorkbench.vue'
 import ThinkingBlock from '../ThinkingBlock.vue'
+import ToolCallTrace from '../ToolCallTrace.vue'
 import PlanCard from '../PlanCard.vue'
 import MessageStream from '../MessageStream.vue'
 import WorkspacePanel from '../WorkspacePanel.vue'
+
 import {
   isLatestPlanSave,
   preservePendingPlanDrafts,
@@ -23,6 +33,40 @@ import {
   sessionStatusMeta,
   stepStatusMeta
 } from '../status'
+
+const workbenchApi = vi.hoisted(() => ({
+  getAgentSessions: vi.fn(),
+  getAgentSession: vi.fn(),
+  getAgentContext: vi.fn(),
+  getAgentModels: vi.fn(),
+  getAgentTools: vi.fn(),
+  sendAgentMessage: vi.fn()
+}))
+
+vi.mock('@/api/agent', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/agent')>()
+  return { ...actual, ...workbenchApi }
+})
+
+vi.mock('@/api/projects', () => ({
+  listProjects: vi.fn(async () => ({ data: { items: [{ id: 'project-1', name: '项目一' }] } }))
+}))
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({
+    name: 'agent',
+    path: '/agent',
+    fullPath: '/agent?project_id=project-1',
+    params: {},
+    query: { project_id: 'project-1' }
+  }),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() })
+}))
+
+vi.mock('ant-design-vue', () => ({
+  Modal: { confirm: vi.fn() },
+  message: { success: vi.fn(), info: vi.fn(), warning: vi.fn(), error: vi.fn() }
+}))
 
 const antdStubs = {
   AButton: {
@@ -159,6 +203,17 @@ const moleculeViewerStub = {
 const routerLinkStub = {
   props: ['to'],
   template: '<a data-testid="router-link-stub" :data-to="to"><slot /></a>'
+}
+
+const composerStub = {
+  name: 'ComposerBar',
+  emits: ['send'],
+  template: '<div data-testid="agent-composer-stub"></div>',
+  methods: {
+    setContent: () => {},
+    focus: () => {},
+    clearContextRefs: () => {}
+  }
 }
 
 afterEach(() => {
@@ -713,6 +768,61 @@ describe('PlanCard', () => {
     // 后发出的防抖请求携带此刻完整草稿（step-1 参数 + step-2 最新启用态）。
     expect(debounced.updates.steps?.[0]?.params).toMatchObject({ temperature: 0.3 })
     expect(debounced.updates.steps?.[1]?.enabled).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('清空数值参数时移除该键而不发出 null，select 缺失值时显示 schema 默认值', async () => {
+    vi.useFakeTimers()
+    const lddmTool: AgentTool = {
+      slug: 'lddm-pocket-ligand-generation',
+      name: 'LDDM',
+      category: 'generation',
+      stage: 'generation',
+      params_schema: {
+        n_samples: { type: 'integer', title: '生成数量', default: 10, minimum: 1, maximum: 500 },
+        sampler: {
+          type: 'string',
+          title: '积分采样器',
+          default: 'ForwardEuler',
+          enum: ['ForwardEuler', 'HeunSampler']
+        },
+        molecule_size: { type: 'string', title: '目标分子大小', default: '' }
+      }
+    }
+    const plan = makePlan({
+      steps: [
+        {
+          key: 'step-1',
+          title: '生成候选分子',
+          tool_slug: 'lddm-pocket-ligand-generation',
+          tool_name: 'LDDM',
+          stage: 'generation',
+          status: 'pending',
+          enabled: true,
+          params: { n_samples: 200 }
+        }
+      ]
+    })
+    const wrapper = mount(PlanCard, {
+      props: { plan, tools: [lddmTool], proteins: [] },
+      global: { stubs: antdStubs }
+    })
+
+    await wrapper.get('[data-testid="plan-step-params-toggle-step-1"]').trigger('click')
+    const select = wrapper.get('[data-testid="plan-param-sampler"] select')
+    expect((select.element as HTMLSelectElement).value).toBe('ForwardEuler')
+
+    // AntD InputNumber 清空时触发 @change="null"，草稿不得保留 null，否则后端会 400。
+    const inputNumber = wrapper.get('[data-testid="plan-param-n_samples"]').findComponent(antdStubs.AInputNumber)
+    inputNumber.vm.$emit('change', null)
+    vi.advanceTimersByTime(500)
+    await nextTick()
+
+    const updates = wrapper.emitted('update') as Array<[{ updates: { steps: Array<{ params: Record<string, unknown> }> } }]>
+    expect(updates).toHaveLength(1)
+    const sentParams = updates[0]![0].updates.steps[0]!.params
+    expect('n_samples' in sentParams).toBe(false)
 
     wrapper.unmount()
   })
@@ -1424,6 +1534,138 @@ describe('WorkspacePanel 结构产物', () => {
   })
 })
 
+describe('AgentWorkbench 发送失败恢复流', () => {
+  class FakeEventSource {
+    static instances: FakeEventSource[] = []
+    readonly url: string
+    closed = false
+    onerror: ((event?: unknown) => void) | null = null
+    private listeners = new Map<string, Array<(event: MessageEvent) => void>>()
+
+    constructor(url: string, _options?: unknown) {
+      this.url = url
+      FakeEventSource.instances.push(this)
+    }
+
+    addEventListener(type: string, listener: (event: MessageEvent) => void) {
+      const list = this.listeners.get(type) ?? []
+      list.push(listener)
+      this.listeners.set(type, list)
+    }
+
+    close() {
+      this.closed = true
+    }
+
+    emit(type: string, payload: unknown) {
+      for (const listener of this.listeners.get(type) ?? []) {
+        listener({ data: JSON.stringify(payload) } as unknown as MessageEvent)
+      }
+    }
+  }
+
+  it('done 兜底 GET 在途时发送失败，仍恢复 SSE 而不是停在 running 无订阅', async () => {
+    const running = makeSession({
+      status: 'running',
+      revision: 4,
+      messages: [makeMessage({ id: 'assistant-1', content: '正在分析…', streaming: true })]
+    })
+    workbenchApi.getAgentSessions.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'session-1',
+            project_id: 'project-1',
+            title: '测试会话',
+            status: 'running',
+            created_at: '2026-12-01T08:00:00Z',
+            updated_at: '2026-12-01T08:00:00Z'
+          }
+        ]
+      }
+    })
+    workbenchApi.getAgentContext.mockResolvedValue({ data: { targets: [], proteins: [] } })
+    workbenchApi.getAgentModels.mockResolvedValue({ data: { items: [], default_model: '' } })
+    workbenchApi.getAgentTools.mockResolvedValue({ data: { items: [] } })
+    workbenchApi.sendAgentMessage.mockRejectedValue(new Error('network down'))
+
+    let resolveFallback!: (value: { data: AgentSession }) => void
+    workbenchApi.getAgentSession
+      .mockResolvedValueOnce({ data: running })
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: AgentSession }>((resolve) => {
+            resolveFallback = resolve
+          })
+      )
+
+    const scope = globalThis as unknown as { EventSource?: typeof EventSource }
+    const originalEventSource = scope.EventSource
+    scope.EventSource = FakeEventSource as unknown as typeof EventSource
+    FakeEventSource.instances = []
+
+    const wrapper = mount(AgentWorkbench, {
+      global: {
+        stubs: {
+          SessionList: true,
+          MessageStream: true,
+          WelcomeHero: true,
+          ComposerBar: composerStub,
+          StickyRunBar: true,
+          WorkspacePanel: true,
+          StepRetryModal: true,
+          ATag: true,
+          ASelect: true,
+          AButton: true,
+          ASpin: true
+        }
+      }
+    })
+
+    try {
+      await flushPromises()
+      await flushPromises()
+      expect(FakeEventSource.instances).toHaveLength(1)
+
+      // done(completed)：旧 SSE 关闭，兜底 GET 仍在途。
+      FakeEventSource.instances[0]!.emit('done', { reason: 'completed' })
+      await nextTick()
+      expect(FakeEventSource.instances[0]!.closed).toBe(true)
+
+      // 兜底 GET 未返回时继续发消息，且发送失败。
+      wrapper.findComponent({ name: 'ComposerBar' }).vm.$emit('send', {
+        content: '补充一个结合口袋分析',
+        model: 'group/hy4'
+      })
+      await flushPromises()
+
+      // 界面必须重新接上 SSE，否则会永远停在 running。
+      expect(FakeEventSource.instances).toHaveLength(2)
+      expect(FakeEventSource.instances[1]!.url).toContain('/sessions/session-1/events')
+      expect(FakeEventSource.instances[1]!.closed).toBe(false)
+
+      // 旧兜底响应迟到：代次已失效，不能关闭刚恢复的流。
+      resolveFallback({ data: running })
+      await flushPromises()
+      expect(FakeEventSource.instances).toHaveLength(2)
+      expect(FakeEventSource.instances[1]!.closed).toBe(false)
+
+      // 发送不得提前推进流代次：必须等 sendAgentMessage 成功受理后才作废在途兜底。
+      const source = readFileSync('src/views/agent/AgentWorkbench.vue', 'utf8')
+      const sendBody = source.slice(
+        source.indexOf('async function handleSend'),
+        source.indexOf('async function handleStop')
+      )
+      expect(sendBody.indexOf('await sendAgentMessage')).toBeLessThan(sendBody.indexOf('streamGen += 1'))
+      expect(sendBody).toContain('startStream(sessionId)')
+    } finally {
+      wrapper.unmount()
+      scope.EventSource = originalEventSource
+      FakeEventSource.instances = []
+    }
+  })
+})
+
 describe('窄视口会话栏布局', () => {
   function sourceOf(file: string): string {
     return readFileSync(new URL(file, import.meta.url), 'utf8')
@@ -1443,5 +1685,250 @@ describe('窄视口会话栏布局', () => {
     expect(workbench).toContain('.session-drawer-backdrop')
     expect(workbench).toContain('max-width: min(260px, 100%);')
     expect(workbench).toContain('@media (max-width: 900px)')
+  })
+})
+
+describe('AgentWorkbench 工具目录兜底', () => {
+  it('getAgentTools 失败时降级使用 agentContext.tools 保留参数调优能力', async () => {
+    const lvpocketTool: AgentTool = {
+      slug: 'lvpocket-pocket-prediction',
+      name: 'LVpocket 口袋预测',
+      category: 'pocket',
+      stage: 'pocket',
+      params_schema: {
+        model_choice: {
+          type: 'string',
+          default: 'auto',
+          enum: ['auto', 'alpha', 'beta']
+        },
+        device: {
+          type: 'string',
+          default: 'auto',
+          enum: ['auto', 'gpu', 'cpu']
+        }
+      }
+    }
+    const awaiting = makeSession({
+      status: 'awaiting_approval',
+      messages: [makeMessage({ id: 'assistant-plan', kind: 'plan', plan_id: 'plan-1', content: '方案说明' })],
+      plan: makePlan({
+        id: 'plan-1',
+        steps: [
+          {
+            key: 'step-1',
+            title: 'LVpocket 识别结合口袋',
+            tool_slug: 'lvpocket-pocket-prediction',
+            tool_name: 'LVpocket 口袋预测',
+            stage: 'pocket',
+            status: 'pending',
+            enabled: true,
+            params: {}
+          }
+        ]
+      })
+    })
+    workbenchApi.getAgentSessions.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'session-1',
+            project_id: 'project-1',
+            title: '测试会话',
+            status: 'awaiting_approval',
+            created_at: '2026-12-01T08:00:00Z',
+            updated_at: '2026-12-01T08:00:00Z'
+          }
+        ]
+      }
+    })
+    workbenchApi.getAgentSession.mockResolvedValue({ data: awaiting })
+    workbenchApi.getAgentTools.mockRejectedValue(new Error('tools endpoint unavailable'))
+    workbenchApi.getAgentModels.mockResolvedValue({ data: { items: [], default_model: '' } })
+    workbenchApi.getAgentContext.mockResolvedValue({
+      data: { targets: [], proteins: [], tools: [lvpocketTool] }
+    })
+
+    const wrapper = mount(AgentWorkbench, {
+      global: {
+        stubs: {
+          ...antdStubs,
+          AAvatar: true,
+          ASpin: true,
+          SessionList: true,
+          WelcomeHero: true,
+          ComposerBar: composerStub,
+          StickyRunBar: true,
+          WorkspacePanel: true,
+          StepRetryModal: true,
+          ThinkingBlock: true,
+          StepEventCard: true,
+          RouterLink: routerLinkStub
+        }
+      }
+    })
+
+    try {
+      await flushPromises()
+      await flushPromises()
+
+      const toggle = wrapper.get('[data-testid="plan-step-params-toggle-step-1"]')
+      expect(toggle.text()).toContain('2')
+      await toggle.trigger('click')
+
+      expect(wrapper.find('[data-testid="plan-param-model_choice"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="plan-param-device"]').exists()).toBe(true)
+      expect((wrapper.get('[data-testid="plan-param-model_choice"] select').element as HTMLSelectElement).value).toBe('auto')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('短用户气泡外层限宽而不二次缩窄 82%，避免两个字被压成竖排', () => {
+    const source = readFileSync('src/views/agent/MessageStream.vue', 'utf8')
+    const stackRule = source.match(/\.is-user\s+\.message__stack\s*\{[^}]*\}/)?.[0] ?? ''
+    const wrapRule = source.match(/\.message__user-wrap\s*\{[^}]*\}/)?.[0] ?? ''
+
+    expect(stackRule).toContain('max-width: 82%;')
+    expect(wrapRule).toContain('max-width: 100%;')
+  })
+
+  it('下载按钮脱离文档流为右下角悬浮气泡，智能体工作台铺满视口无上下空白', () => {
+    const appShell = readFileSync('src/components/layout/AppShell.vue', 'utf8')
+    const topbarActionsRule = appShell.match(/\.shell-topbar-actions\s*\{[^}]*\}/)?.[0] ?? ''
+    expect(appShell).toContain('data-testid="topbar-downloads"')
+    expect(topbarActionsRule).toContain('position: fixed;')
+
+    const workbench = readFileSync('src/views/agent/AgentWorkbench.vue', 'utf8')
+    const agentPageRule = workbench.match(/\.agent-page\s*\{[^}]*\}/)?.[0] ?? ''
+    const mobileBlock = workbench.slice(workbench.indexOf('@media (max-width: @screen-md)'))
+    expect(agentPageRule).toContain('height: 100vh;')
+    expect(agentPageRule).not.toContain('calc(100vh - 42px)')
+    expect(mobileBlock).toContain('height: calc(100vh - 56px);')
+  })
+})
+
+describe('ToolCallTrace 与工具调用状态合并', () => {
+  it('运行中自动展开、完成后折叠并安全渲染纯文本预览与参数', async () => {
+    const runningCalls: AgentToolCallTrace[] = [
+      {
+        id: 'call-1',
+        name: 'get_task_logs',
+        label: '读取任务执行日志',
+        status: 'running',
+        arguments: { task_id: 'd0de3f36' }
+      }
+    ]
+    const wrapper = mount(ToolCallTrace, {
+      props: { toolCalls: runningCalls, streaming: true }
+    })
+    try {
+      expect(wrapper.get('[data-testid="tool-trace-summary"]').text()).toContain('正在调用工具')
+      expect(wrapper.find('[data-testid="tool-trace-list"]').exists()).toBe(true)
+
+      await wrapper.setProps({
+        streaming: false,
+        toolCalls: [
+          {
+            id: 'call-1',
+            name: 'get_task_logs',
+            label: '读取任务执行日志',
+            status: 'done',
+            arguments: { task_id: 'd0de3f36' },
+            result_preview: '<script>alert(1)</script> 返回 12 行日志',
+            duration_ms: 420
+          }
+        ]
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="tool-trace-summary"]').text()).toContain('已调用 1 项平台工具')
+      expect(wrapper.find('[data-testid="tool-trace-list"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid="tool-trace-toggle"]').trigger('click')
+      const item = wrapper.get('[data-testid="tool-trace-item"]')
+      expect(item.text()).toContain('<script>alert(1)</script>')
+      expect(item.element.querySelector('script')).toBeNull()
+
+      await item.get('.tool-trace__row').trigger('click')
+      const detail = wrapper.get('[data-testid="tool-trace-detail"]')
+      expect(detail.text()).toContain('"task_id": "d0de3f36"')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('liveState 正确识别 tool_calls 增量推进与回退', () => {
+    const baseMsg: AgentMessage = {
+      id: 'm-1',
+      role: 'assistant',
+      content: '',
+      created_at: '2026-12-02T10:00:00Z',
+      streaming: true,
+      tool_calls: []
+    }
+    const baseSession: AgentSession = {
+      id: 's-1',
+      project_id: 'p-1',
+      title: 'T',
+      status: 'planning',
+      revision: 1,
+      messages: [baseMsg],
+      plan: null,
+      plans: [],
+      approved: false,
+      created_at: '2026-12-02T10:00:00Z',
+      updated_at: '2026-12-02T10:00:00Z'
+    }
+    const progressedSession: AgentSession = {
+      ...baseSession,
+      revision: 1,
+      messages: [
+        {
+          ...baseMsg,
+          tool_calls: [
+            {
+              id: 'c-1',
+              name: 'get_task_logs',
+              status: 'done',
+              result_preview: 'ok'
+            }
+          ]
+        }
+      ]
+    }
+    expect(shouldApplySessionSnapshot(baseSession, progressedSession)).toBe(true)
+    expect(shouldApplySessionSnapshot(progressedSession, baseSession)).toBe(false)
+  })
+
+  it('MessageStream 在助手消息内渲染 ToolCallTrace', () => {
+    const wrapper = mount(MessageStream, {
+      props: {
+        messages: [
+          {
+            id: 'msg-a1',
+            role: 'assistant',
+            content: '已查明缺少 SMILES 列。',
+            created_at: '2026-12-02T10:00:00Z',
+            tool_calls: [
+              {
+                id: 'c-1',
+                name: 'get_task_logs',
+                label: '读取任务执行日志',
+                status: 'done',
+                result_preview: '返回 8 行日志'
+              }
+            ]
+          }
+        ],
+        plans: [],
+        proteins: [],
+        tools: []
+      }
+    })
+    try {
+      expect(wrapper.find('[data-testid="tool-call-trace"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="tool-trace-summary"]').text()).toContain('已调用 1 项平台工具')
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

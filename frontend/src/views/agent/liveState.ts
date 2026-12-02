@@ -41,10 +41,35 @@ function timestampOf(value?: string | null): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-function messageProgress(message: AgentMessage): { content: number; thinking: number } {
+function toolCallScore(message: AgentMessage): { count: number; completed: number; previewLen: number } {
+  const list = Array.isArray(message.tool_calls) ? message.tool_calls : []
+  let completed = 0
+  let previewLen = 0
+  for (const item of list) {
+    if (item && (item.status === 'done' || item.status === 'error')) {
+      completed += 1
+    }
+    if (item && typeof item.result_preview === 'string') {
+      previewLen += item.result_preview.length
+    }
+  }
+  return { count: list.length, completed, previewLen }
+}
+
+function messageProgress(message: AgentMessage): {
+  content: number
+  thinking: number
+  toolsCount: number
+  toolsCompleted: number
+  toolsPreview: number
+} {
+  const tools = toolCallScore(message)
   return {
     content: typeof message.content === 'string' ? message.content.length : 0,
-    thinking: typeof message.thinking?.reasoning === 'string' ? message.thinking.reasoning.length : 0
+    thinking: typeof message.thinking?.reasoning === 'string' ? message.thinking.reasoning.length : 0,
+    toolsCount: tools.count,
+    toolsCompleted: tools.completed,
+    toolsPreview: tools.previewLen
   }
 }
 
@@ -71,7 +96,12 @@ function hasRegression(current: AgentSession, next: AgentSession): boolean {
     if (!previous) continue
     const incoming = messageProgress(message)
     const existing = messageProgress(previous)
-    if (incoming.content < existing.content || incoming.thinking < existing.thinking) {
+    if (
+      incoming.content < existing.content ||
+      incoming.thinking < existing.thinking ||
+      incoming.toolsCount < existing.toolsCount ||
+      incoming.toolsCompleted < existing.toolsCompleted
+    ) {
       return true
     }
     // 已结束的消息不允许重新回到 streaming；已标记 stopped 的消息不允许被抹掉。
@@ -93,7 +123,15 @@ function hasSubstantiveProgress(current: AgentSession, next: AgentSession): bool
     if (!previous) return true
     const incoming = messageProgress(message)
     const existing = messageProgress(previous)
-    if (incoming.content > existing.content || incoming.thinking > existing.thinking) return true
+    if (
+      incoming.content > existing.content ||
+      incoming.thinking > existing.thinking ||
+      incoming.toolsCount > existing.toolsCount ||
+      incoming.toolsCompleted > existing.toolsCompleted ||
+      incoming.toolsPreview > existing.toolsPreview
+    ) {
+      return true
+    }
   }
   return timestampOf(next.updated_at) > timestampOf(current.updated_at)
 }

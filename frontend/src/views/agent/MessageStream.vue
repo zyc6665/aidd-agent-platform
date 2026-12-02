@@ -49,6 +49,12 @@
             :streaming="Boolean(item.streaming)"
           />
 
+          <ToolCallTrace
+            v-if="item.role === 'assistant' && item.tool_calls && item.tool_calls.length > 0"
+            :tool-calls="item.tool_calls"
+            :streaming="Boolean(item.streaming)"
+          />
+
           <div v-if="item.role === 'user'" class="message__user-wrap">
             <div v-if="item.context_refs?.length" class="message__refs">
               <span v-for="ref in item.context_refs" :key="`${ref.type}-${ref.id}`" class="message__ref">
@@ -145,6 +151,7 @@ import type {
 } from '@/api/agent'
 import { copyToClipboard } from '@/utils/clipboard'
 import ThinkingBlock from './ThinkingBlock.vue'
+import ToolCallTrace from './ToolCallTrace.vue'
 import StepEventCard from './StepEventCard.vue'
 import PlanCard from './PlanCard.vue'
 import { renderMarkdown } from './markdown'
@@ -473,6 +480,7 @@ onBeforeUnmount(() => {
 .is-user .message__stack {
   align-items: flex-end;
   flex: 0 1 auto;
+  max-width: 82%;
 }
 
 .message__user-wrap {
@@ -480,7 +488,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: flex-end;
   gap: 5px;
-  max-width: 82%;
+  max-width: 100%;
 }
 
 .message__refs {

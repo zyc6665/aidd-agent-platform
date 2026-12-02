@@ -143,13 +143,14 @@
         <button
           type="button"
           class="topbar-download-btn"
-          :class="{ 'has-error': downloadErrorCount > 0 }"
+          :class="{ 'has-error': downloadErrorCount > 0, 'is-open': downloadTrayOpen }"
           data-testid="topbar-downloads"
           :aria-label="t('downloads.title')"
+          :title="t('downloads.title')"
           @click="downloadTrayOpen = true"
         >
-          <DownloadOutlined />
-          <span>{{ t('nav.downloads') }}</span>
+          <DownloadOutlined class="topbar-download-icon" />
+          <span class="topbar-download-label">{{ t('nav.downloads') }}</span>
           <span v-if="downloadBadge > 0" class="topbar-download-badge">{{ downloadBadge }}</span>
         </button>
       </div>
@@ -645,9 +646,11 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 }
 
 .shell-topbar-actions {
-  display: flex;
-  justify-content: flex-end;
-  padding: 10px 24px 0;
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: @z-index-sticky;
+  pointer-events: none;
 }
 
 @media (max-width: @screen-md) {
@@ -657,22 +660,32 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 }
 
 .topbar-download-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
+  justify-content: center;
+  gap: 0;
+  min-width: 42px;
+  height: 42px;
   padding: 0 12px;
   border: 1px solid @border-color;
   border-radius: 999px;
-  background: @bg-surface;
+  background: color-mix(in srgb, @bg-surface 92%, transparent);
+  backdrop-filter: blur(12px);
   color: @text-secondary;
   font-size: @font-size-xs;
   font-weight: @font-weight-medium;
-  box-shadow: @shadow-sm;
+  box-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.08);
+  pointer-events: auto;
   cursor: pointer;
   transition: all @transition-fast;
 
-  &:hover {
+  &:hover,
+  &:focus-visible,
+  &.is-open {
+    gap: 6px;
+    padding: 0 14px;
+    transform: translateY(-2px);
     border-color: @accent-color;
     color: @accent-color;
   }
@@ -680,16 +693,50 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   &.has-error {
     border-color: fade(@error-color, 50%);
     color: @error-color;
+
+    .topbar-download-badge {
+      background: @error-color;
+    }
   }
 }
 
+.topbar-download-icon {
+  flex-shrink: 0;
+  font-size: 16px;
+}
+
+.topbar-download-label {
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  white-space: nowrap;
+  transition: max-width @transition-fast, opacity @transition-fast;
+}
+
+.topbar-download-btn:hover .topbar-download-label,
+.topbar-download-btn:focus-visible .topbar-download-label,
+.topbar-download-btn.is-open .topbar-download-label {
+  max-width: 64px;
+  opacity: 1;
+}
+
 .topbar-download-badge {
-  padding: 0 6px;
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid @bg-body;
   border-radius: 999px;
-  background: @accent-color-light;
-  color: @accent-color;
-  font-size: 11px;
+  background: @accent-color;
+  color: #fff;
+  font-size: 10px;
   font-weight: @font-weight-semibold;
+  line-height: 1;
 }
 
 .sidebar-collapsed .shell-content {

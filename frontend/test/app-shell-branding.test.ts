@@ -17,7 +17,7 @@ test('应用 HTML 外壳应使用平台品牌资源而不是 Vite 默认资源',
   assert.equal(html.includes('/src/assets/logo.svg'), true)
   assert.equal(html.includes('<html lang="zh">'), true)
   // 标题必须是交付方的产品名，而不是上游产品线名（docs/06 §4 的全局框架稿）
-  assert.equal(html.includes('<title>中国医药 AI 药物研发平台</title>'), true)
+  assert.equal(html.includes('<title>先声药业 AI 药物研发平台</title>'), true)
 })
 
 test('前端源码中不应保留未使用的 Vite 模板文件', () => {
@@ -30,7 +30,7 @@ test('前端源码中不应保留未使用的 Vite 模板文件', () => {
 test('品牌名应集中在 config/brand.ts，界面各处不得再硬编码上游产品名', () => {
   const brandSource = readSource('src/config/brand.ts')
 
-  assert.equal(brandSource.includes("export const PLATFORM_NAME = '中国医药 AI 药物研发平台'"), true)
+  assert.equal(brandSource.includes("export const PLATFORM_NAME = '先声药业 AI 药物研发平台'"), true)
   assert.equal(brandSource.includes('export function buildDocumentTitle'), true)
 
   // 这些是这个缺陷当初所在的全部位置。逐个断言它们改成引用集中常量，

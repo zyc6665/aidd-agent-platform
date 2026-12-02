@@ -130,6 +130,18 @@ export interface AgentContextRef {
   meta?: string
 }
 
+export interface AgentToolCallTrace {
+  id: string
+  name: string
+  label?: string
+  status: 'running' | 'done' | 'error'
+  arguments?: Record<string, unknown>
+  result_preview?: string
+  started_at?: string
+  finished_at?: string | null
+  duration_ms?: number
+}
+
 export interface AgentMessage {
   id: string
   role: AgentMessageRole
@@ -148,6 +160,7 @@ export interface AgentMessage {
   suggestions?: string[]
   issues?: string[]
   context_refs?: AgentContextRef[]
+  tool_calls?: AgentToolCallTrace[]
 }
 
 export type AgentPlanStatus =
