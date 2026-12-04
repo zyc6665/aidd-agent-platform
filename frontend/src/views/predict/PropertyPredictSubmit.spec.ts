@@ -7,6 +7,7 @@ const replaceMock = vi.fn()
 const pushMock = vi.fn()
 
 const listProjectsMock = vi.fn()
+const getAllProjectArtifactsMock = vi.fn()
 const listCandidateSetsMock = vi.fn()
 const exportCandidateSetMock = vi.fn()
 const listTargetsMock = vi.fn()
@@ -14,6 +15,7 @@ const getTargetMock = vi.fn()
 const listStructuresMock = vi.fn()
 const submitToolTaskMock = vi.fn()
 const uploadFileMock = vi.fn()
+let mockedAffinitySlug = 'tool-slug'
 
 vi.mock('vue-router', () => ({
   useRoute: () => route,
@@ -30,6 +32,10 @@ vi.mock('ant-design-vue', () => ({
 
 vi.mock('@/api/projects', () => ({
   listProjects: (...args: unknown[]) => listProjectsMock(...args)
+}))
+
+vi.mock('@/api/artifacts', () => ({
+  getAllProjectArtifacts: (...args: unknown[]) => getAllProjectArtifactsMock(...args)
 }))
 
 vi.mock('@/api/compounds', () => ({
@@ -84,7 +90,13 @@ vi.mock('@/composables/useModelOptions', async () => {
   return {
     useModelOptions: (family?: string) => ({
       options: ref([]),
-      selectedSlug: ref(family === 'property_prediction' ? 'builtin-rdkit-properties' : 'tool-slug'),
+      selectedSlug: ref(
+        family === 'property_prediction'
+          ? 'builtin-rdkit-properties'
+          : family === 'affinity'
+            ? mockedAffinitySlug
+            : 'tool-slug'
+      ),
       selectedOption,
       loading: ref(false),
       load: vi.fn()
@@ -151,14 +163,41 @@ describe('PropertyPredictSubmit', () => {
   beforeEach(() => {
     route.params = {}
     route.query = {}
+    mockedAffinitySlug = 'tool-slug'
     replaceMock.mockReset()
     pushMock.mockReset()
     listProjectsMock.mockResolvedValue({
       data: { items: [{ id: 'p1', name: '演示项目' }, { id: 'proj-a', name: '项目 A' }, { id: 'proj-b', name: '项目 B' }] }
     })
+    getAllProjectArtifactsMock.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'art-sdf-1',
+            name: 'docked_poses.sdf',
+            artifact_type: 'ligand_structure',
+            latest_version: { id: 'ver-sdf-1', filename: 'docked_poses.sdf', version: 1 }
+          },
+          {
+            id: 'art-pdb-1',
+            name: '4yhj.pdb',
+            artifact_type: 'protein_structure',
+            latest_version: { id: 'ver-pdb-1', filename: '4yhj.pdb', version: 1 }
+          },
+          {
+            id: 'art-smi-1',
+            name: 'molecules.csv',
+            artifact_type: 'molecule_table',
+            latest_version: { id: 'ver-smi-1', filename: 'molecules.csv', version: 1 }
+          }
+        ],
+        total: 3
+      }
+    })
     listCandidateSetsMock.mockResolvedValue({
       data: { items: [{ id: 'set-1', name: '候选集 A' }] }
     })
+    exportCandidateSetMock.mockReset()
     exportCandidateSetMock.mockResolvedValue({ data: { file_id: 'file-ligands' } })
     listTargetsMock.mockResolvedValue({ data: { items: [{ id: 't1', name: 'EGFR' }] } })
     getTargetMock.mockResolvedValue({ data: { proteins: [{ id: 'pr1', name: 'EGFR 激酶域' }] } })
@@ -169,6 +208,7 @@ describe('PropertyPredictSubmit', () => {
         ]
       }
     })
+    submitToolTaskMock.mockReset()
     submitToolTaskMock.mockResolvedValue({ id: 'task-1' })
     uploadFileMock.mockReset()
     uploadFileMock.mockResolvedValue({ data: { id: 'file-uploaded' } })
@@ -412,5 +452,56 @@ describe('PropertyPredictSubmit', () => {
     route.query = { project_id: 'p1', file_id: 'file-2', filename: 'second.csv' }
     await flushPromises()
     expect(wrapper.find('[data-testid="predict-submit-preuploaded"]').text()).toContain('second.csv')
+  })
+
+  it('MSIGN 亲和力预测强制要求 3D 配体 SDF：隐藏 SMILES 输入并在项目模式下绑定对接 SDF 产物', async () => {
+    mockedAffinitySlug = 'msign-affinity-prediction'
+    route.query = { project_id: 'p1', type: 'affinity' }
+    const wrapper = mountPage({ initialType: 'affinity' })
+    await flushPromises()
+
+    // 显示 3D 复合物提示，本地上传模式不展示 SMILES CSV 上传项
+    expect(wrapper.find('[data-testid="predict-affinity-msign-notice"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('predict.submit.ligandSmiles')
+
+    // 切到项目资产模式：展示 3D 配体 SDF 产物选择器，不展示纯 SMILES 候选集选择器
+    const radioGroups = wrapper.findAllComponents(ARadioGroupStub)
+    radioGroups[1]!.vm.$emit('update:value', 'project')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="predict-affinity-candidateset"]').exists()).toBe(false)
+    const ligandSelect = wrapper.find('[data-testid="predict-affinity-ligand-artifact"]')
+    expect(ligandSelect.exists()).toBe(true)
+    // 只过滤出 ligand_structure SDF 产物，不包含 protein_structure 和 molecule_table
+    const options = ligandSelect.findAll('option').map(option => option.attributes('value'))
+    expect(options).toEqual(['ver-sdf-1'])
+
+    // 选择靶点 → 蛋白 → 结构 + 项目 3D SDF 产物并提交
+    await wrapper.find('[data-testid="predict-affinity-target"]').setValue('t1')
+    await flushPromises()
+    await wrapper.find('[data-testid="predict-affinity-protein"]').setValue('pr1')
+    await flushPromises()
+    await wrapper.find('[data-testid="predict-affinity-structure"]').setValue('s1')
+    await flushPromises()
+
+    // 未选 3D 配体 SDF 时禁止提交
+    expect(wrapper.find('[data-testid="predict-submit-button"]').attributes('disabled')).toBeDefined()
+
+    await ligandSelect.setValue('ver-sdf-1')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="predict-submit-button"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="predict-submit-button"]').trigger('click')
+    await flushPromises()
+
+    expect(exportCandidateSetMock).not.toHaveBeenCalled()
+    expect(submitToolTaskMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolSlug: 'msign-affinity-prediction',
+        projectId: 'p1',
+        inputBindings: { ligand_sdf: 'ver-sdf-1' },
+        standardInputUploads: { protein_pdb: 'file-receptor' }
+      })
+    )
   })
 })

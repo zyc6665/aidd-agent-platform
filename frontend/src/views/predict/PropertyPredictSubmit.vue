@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import AppPageHeader from '@/components/common/AppPageHeader.vue'
+import { getAllProjectArtifacts } from '@/api/artifacts'
 import { uploadFile } from '@/api/files'
 import { exportCandidateSet, listCandidateSets } from '@/api/compounds'
 import { submitToolTask } from '@/api/predict'
@@ -29,6 +30,7 @@ import {
   PREDICT_TASK_GROUPS
 } from '@/types/predict'
 import type { PredictTaskGroup } from '@/types/predict'
+import type { TypedArtifact } from '@/types/artifacts'
 import type { CandidateSet } from '@/types/compounds'
 import type { ResearchProject } from '@/types/projects'
 import type { ProteinDetail, ProteinStructureDetail, TargetSummary } from '@/types/targets'
@@ -80,7 +82,7 @@ const candidateSets = ref<CandidateSet[]>([])
 const candidateSetId = ref<string>('')
 const admetParams = ref<ParameterValues>({})
 
-const requestTrackers = { targets: useRequestSequence(), proteins: useRequestSequence(), structures: useRequestSequence(), candidateSets: useRequestSequence(), preview: useRequestSequence() }
+const requestTrackers = { targets: useRequestSequence(), proteins: useRequestSequence(), structures: useRequestSequence(), candidateSets: useRequestSequence(), artifacts: useRequestSequence(), preview: useRequestSequence() }
 
 
 const EXAMPLE_SMILES = [
@@ -168,6 +170,37 @@ const selectedTargetId = ref('')
 const selectedProteinId = ref('')
 const selectedStructureId = ref('')
 const affinityCandidateSetId = ref('')
+const projectArtifacts = ref<TypedArtifact[]>([])
+const affinityLigandArtifactId = ref('')
+
+const requires3dLigandSdf = computed(() => affinitySlug.value === 'msign-affinity-prediction')
+
+function is3dLigandSdfArtifact(artifact: TypedArtifact): boolean {
+  const filename = artifact.latest_version?.filename || artifact.name || ''
+  const explicitTypes = [artifact.artifact_type, artifact.semantic_type, artifact.standard_type]
+    .filter((value): value is string => typeof value === 'string' && Boolean(value))
+  if (explicitTypes.length > 0) {
+    const isLigand = explicitTypes.some(value => value === 'ligand_structure' || value.startsWith('ligand_structure@'))
+    if (!isLigand) return false
+    return !filename || /\.(sdf|sd)$/i.test(filename)
+  }
+  return /\.(sdf|sd)$/i.test(filename)
+}
+
+const affinityLigandArtifactOptions = computed(() =>
+  projectArtifacts.value
+    .filter(is3dLigandSdfArtifact)
+    .map(artifact => {
+      const filename = artifact.latest_version?.filename || artifact.name || ''
+      const name = artifact.name || filename || artifact.id
+      const version = artifact.latest_version?.version
+      const detail = [filename, typeof version === 'number' ? `v${version}` : ''].filter(Boolean).join(' · ')
+      return {
+        label: detail ? `${name} (${detail})` : name,
+        value: artifact.latest_version?.id || artifact.id
+      }
+    })
+)
 
 const admetSchema = computed(() => admetSelected.value?.parameterSchema ?? null)
 const affinitySchema = computed(() => affinitySelected.value?.parameterSchema ?? null)
@@ -227,11 +260,17 @@ const affinityCanSubmit = computed(() => {
   if (affinitySource.value === 'project') {
     if (fields.includes('protein_pdb') && !selectedStructureFileId.value) return false
     if (!fields.includes('protein_pdb') && fields.length === 0) return false
-    if (ligandFieldsNeeded.value && !affinityCandidateSetId.value) return false
+    if (requires3dLigandSdf.value) {
+      if (!affinityLigandArtifactId.value) return false
+    } else if (ligandFieldsNeeded.value && !affinityCandidateSetId.value) {
+      return false
+    }
     return validateParameters(affinitySchema.value, effectiveAffinityParams.value).length === 0
   }
   if (fields.includes('protein_pdb') && !proteinPdbFile.value) return false
-  if (ligandFieldsNeeded.value) {
+  if (requires3dLigandSdf.value) {
+    if (!ligandSdfFile.value) return false
+  } else if (ligandFieldsNeeded.value) {
     const hasLigand =
       (fields.includes('ligand_sdf') && Boolean(ligandSdfFile.value)) ||
       (fields.includes('ligand_smiles') && Boolean(ligandSmilesFile.value))
@@ -264,6 +303,16 @@ watch(
   { immediate: true }
 )
 
+watch(affinitySlug, () => {
+  if (requires3dLigandSdf.value) {
+    ligandSmilesFile.value = null
+    ligandSmilesName.value = ''
+    affinityCandidateSetId.value = ''
+  } else {
+    affinityLigandArtifactId.value = ''
+  }
+})
+
 watch(
   projectId,
   (id, oldId) => {
@@ -272,17 +321,21 @@ watch(
       preuploadedFilename.value = ''
       candidateSetId.value = ''
       affinityCandidateSetId.value = ''
+      affinityLigandArtifactId.value = ''
       source.value = 'upload'
       // The URL replacement may not have completed yet; mark this project's stale query as handled.
       appliedHandoffKey = getHandoffKey()
     }
     candidateSetId.value = ''
     affinityCandidateSetId.value = ''
+    affinityLigandArtifactId.value = ''
     selectedTargetId.value = ''
     candidateSets.value = []
+    projectArtifacts.value = []
     targets.value = []
     if (id) {
       void loadCandidateSets()
+      void loadProjectArtifacts()
       void loadTargets()
     }
   },
@@ -531,8 +584,10 @@ async function handleAffinitySubmit(): Promise<void> {
     projectId: projectId.value,
     source: affinitySource.value,
     fields: [...affinityInputFields.value],
+    requires3dLigandSdf: requires3dLigandSdf.value,
     structureFileId: selectedStructureFileId.value,
     candidateSetId: affinityCandidateSetId.value,
+    ligandArtifactId: affinityLigandArtifactId.value,
     proteinPdbFile: proteinPdbFile.value,
     ligandSdfFile: ligandSdfFile.value,
     ligandSmilesFile: ligandSmilesFile.value,
@@ -543,18 +598,32 @@ async function handleAffinitySubmit(): Promise<void> {
   const fields = new Set(snapshot.fields)
   if (!snapshot.projectId || validateParameters(snapshot.schema, snapshot.params).length > 0) return
   if (snapshot.source === 'project') {
-    if ((fields.has('protein_pdb') && !snapshot.structureFileId) || (ligandFieldsNeeded.value && !snapshot.candidateSetId)) return
-  } else if (
-    (fields.has('protein_pdb') && !snapshot.proteinPdbFile) ||
-    (fields.has('ligand_sdf') && !snapshot.ligandSdfFile && !snapshot.ligandSmilesFile) ||
-    (fields.has('ligand_smiles') && !snapshot.ligandSmilesFile && !snapshot.ligandSdfFile)
-  ) return
+    if (fields.has('protein_pdb') && !snapshot.structureFileId) return
+    if (snapshot.requires3dLigandSdf) {
+      if (!snapshot.ligandArtifactId) return
+    } else if (ligandFieldsNeeded.value && !snapshot.candidateSetId) {
+      return
+    }
+  } else {
+    if (fields.has('protein_pdb') && !snapshot.proteinPdbFile) return
+    if (snapshot.requires3dLigandSdf) {
+      if (!snapshot.ligandSdfFile) return
+    } else if (
+      (fields.has('ligand_sdf') && !snapshot.ligandSdfFile && !snapshot.ligandSmilesFile) ||
+      (fields.has('ligand_smiles') && !snapshot.ligandSmilesFile && !snapshot.ligandSdfFile)
+    ) {
+      return
+    }
+  }
   submitting.value = true
   try {
     const standardInputUploads: Record<string, string> = {}
+    const inputBindings: Record<string, string> = {}
     if (snapshot.source === 'project') {
       if (fields.has('protein_pdb')) standardInputUploads.protein_pdb = snapshot.structureFileId
-      if (fields.has('ligand_smiles')) {
+      if (snapshot.requires3dLigandSdf) {
+        inputBindings.ligand_sdf = snapshot.ligandArtifactId
+      } else if (fields.has('ligand_smiles')) {
         const exported = await exportCandidateSet(snapshot.candidateSetId)
         if (!exported.data.file_id) throw new Error(t('predict.submit.uploadFailed'))
         standardInputUploads.ligand_smiles = exported.data.file_id
@@ -566,7 +635,7 @@ async function handleAffinitySubmit(): Promise<void> {
       if (fields.has('ligand_sdf') && snapshot.ligandSdfFile) {
         standardInputUploads.ligand_sdf = (await uploadFile(snapshot.ligandSdfFile)).data.id
       }
-      if (fields.has('ligand_smiles') && snapshot.ligandSmilesFile) {
+      if (!snapshot.requires3dLigandSdf && fields.has('ligand_smiles') && snapshot.ligandSmilesFile) {
         standardInputUploads.ligand_smiles = (await uploadFile(snapshot.ligandSmilesFile)).data.id
       }
     }
@@ -577,6 +646,7 @@ async function handleAffinitySubmit(): Promise<void> {
       projectId: snapshot.projectId,
       name: `亲和力预测 ${new Date().toISOString().slice(0, 10)}`,
       params: normalizedAffinity,
+      ...(Object.keys(inputBindings).length ? { inputBindings } : {}),
       standardInputUploads
     })
     message.success(t('predict.submit.success'))
@@ -639,6 +709,20 @@ async function loadCandidateSets(): Promise<void> {
     if (requestTrackers.candidateSets.isCurrent(seq) && projectId.value === parent) candidateSets.value = response.data.items ?? []
   } catch {
     if (requestTrackers.candidateSets.isCurrent(seq) && projectId.value === parent) candidateSets.value = []
+  }
+}
+
+async function loadProjectArtifacts(): Promise<void> {
+  const parent = projectId.value
+  const seq = requestTrackers.artifacts.next()
+  if (!parent) { projectArtifacts.value = []; return }
+  try {
+    const response = await getAllProjectArtifacts(parent)
+    if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) {
+      projectArtifacts.value = response.data.items ?? []
+    }
+  } catch {
+    if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) projectArtifacts.value = []
   }
 }
 
@@ -933,6 +1017,14 @@ onMounted(() => {
     </a-card>
 
     <a-card v-if="predictType === 'affinity'" class="predict-submit__card" :title="t('predict.submit.affinityInputs')">
+      <a-alert
+        v-if="requires3dLigandSdf"
+        class="predict-submit__notice"
+        type="info"
+        show-icon
+        :message="t('predict.submit.msign3dNotice')"
+        data-testid="predict-affinity-msign-notice"
+      />
       <a-radio-group v-model:value="affinitySource" button-style="solid">
         <a-radio-button value="upload" data-testid="predict-affinity-source-upload">
           {{ t('predict.submit.affinitySourceUpload') }}
@@ -957,7 +1049,7 @@ onMounted(() => {
           </a-upload>
           <p v-if="ligandSdfName" class="predict-submit__selected">{{ ligandSdfName }}</p>
         </div>
-        <div v-if="affinityInputFields.includes('ligand_smiles')" class="predict-submit__block">
+        <div v-if="affinityInputFields.includes('ligand_smiles') && !requires3dLigandSdf" class="predict-submit__block">
           <p class="predict-submit__hint">{{ t('predict.submit.ligandSmiles') }}</p>
           <a-upload :before-upload="handleLigandSmilesUpload" :max-count="1" accept=".csv" :file-list="[]">
             <a-button>{{ t('predict.submit.chooseInputFile') }}</a-button>
@@ -1009,7 +1101,19 @@ onMounted(() => {
             </p>
           </div>
         </template>
-        <div v-if="ligandFieldsNeeded && affinityInputFields.includes('ligand_smiles')" class="predict-submit__block">
+        <div v-if="requires3dLigandSdf" class="predict-submit__block">
+          <p class="predict-submit__hint">{{ t('predict.submit.ligandArtifact') }}</p>
+          <a-select
+            v-model:value="affinityLigandArtifactId"
+            style="width: 100%; max-width: 420px"
+            :options="affinityLigandArtifactOptions"
+            :placeholder="t('predict.submit.ligandArtifactPlaceholder')"
+            :not-found-content="t('predict.submit.noLigandArtifacts')"
+            data-testid="predict-affinity-ligand-artifact"
+          />
+          <p class="predict-submit__hint">{{ t('predict.submit.ligandArtifactHint') }}</p>
+        </div>
+        <div v-else-if="ligandFieldsNeeded && affinityInputFields.includes('ligand_smiles')" class="predict-submit__block">
           <p class="predict-submit__hint">{{ t('predict.submit.candidateSet') }}</p>
           <a-select
             v-model:value="affinityCandidateSetId"
