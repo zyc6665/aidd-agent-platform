@@ -171,20 +171,32 @@ const selectedProteinId = ref('')
 const selectedStructureId = ref('')
 const affinityCandidateSetId = ref('')
 const projectArtifacts = ref<TypedArtifact[]>([])
+const artifactsLoading = ref(false)
 const affinityLigandArtifactId = ref('')
 
-const requires3dLigandSdf = computed(() => affinitySlug.value === 'msign-affinity-prediction')
+const requires3dLigandSdf = computed(
+  () => affinitySlug.value === 'msign-affinity-prediction' && affinityInputFields.value.includes('ligand_sdf')
+)
+
+function artifactCandidateFilenames(artifact: TypedArtifact): string[] {
+  const names = [
+    artifact.latest_version?.filename,
+    ...(artifact.latest_version?.files ?? []).map(file => file.filename),
+    artifact.name
+  ]
+  return names.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+}
 
 function is3dLigandSdfArtifact(artifact: TypedArtifact): boolean {
-  const filename = artifact.latest_version?.filename || artifact.name || ''
+  const filenames = artifactCandidateFilenames(artifact)
+  const hasSdfFilename = filenames.some(name => /\.(sdf|sd)$/i.test(name.trim()))
   const explicitTypes = [artifact.artifact_type, artifact.semantic_type, artifact.standard_type]
     .filter((value): value is string => typeof value === 'string' && Boolean(value))
   if (explicitTypes.length > 0) {
     const isLigand = explicitTypes.some(value => value === 'ligand_structure' || value.startsWith('ligand_structure@'))
-    if (!isLigand) return false
-    return !filename || /\.(sdf|sd)$/i.test(filename)
+    return isLigand && hasSdfFilename
   }
-  return /\.(sdf|sd)$/i.test(filename)
+  return hasSdfFilename
 }
 
 const affinityLigandArtifactOptions = computed(() =>
@@ -715,7 +727,8 @@ async function loadCandidateSets(): Promise<void> {
 async function loadProjectArtifacts(): Promise<void> {
   const parent = projectId.value
   const seq = requestTrackers.artifacts.next()
-  if (!parent) { projectArtifacts.value = []; return }
+  if (!parent) { projectArtifacts.value = []; artifactsLoading.value = false; return }
+  artifactsLoading.value = true
   try {
     const response = await getAllProjectArtifacts(parent)
     if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) {
@@ -723,6 +736,14 @@ async function loadProjectArtifacts(): Promise<void> {
     }
   } catch {
     if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) projectArtifacts.value = []
+  } finally {
+    if (requestTrackers.artifacts.isCurrent(seq)) artifactsLoading.value = false
+  }
+}
+
+function handleLigandArtifactDropdownOpen(open: boolean): void {
+  if (open && projectId.value) {
+    void loadProjectArtifacts()
   }
 }
 
@@ -1047,6 +1068,9 @@ onMounted(() => {
           <a-upload :before-upload="handleLigandSdfUpload" :max-count="1" accept=".sdf" :file-list="[]">
             <a-button>{{ t('predict.submit.chooseInputFile') }}</a-button>
           </a-upload>
+          <p v-if="requires3dLigandSdf" class="predict-submit__hint" data-testid="predict-affinity-sdf-upload-hint">
+            {{ t('predict.submit.msign3dUploadHint') }}
+          </p>
           <p v-if="ligandSdfName" class="predict-submit__selected">{{ ligandSdfName }}</p>
         </div>
         <div v-if="affinityInputFields.includes('ligand_smiles') && !requires3dLigandSdf" class="predict-submit__block">
@@ -1107,9 +1131,11 @@ onMounted(() => {
             v-model:value="affinityLigandArtifactId"
             style="width: 100%; max-width: 420px"
             :options="affinityLigandArtifactOptions"
+            :loading="artifactsLoading"
             :placeholder="t('predict.submit.ligandArtifactPlaceholder')"
             :not-found-content="t('predict.submit.noLigandArtifacts')"
             data-testid="predict-affinity-ligand-artifact"
+            @dropdown-visible-change="handleLigandArtifactDropdownOpen"
           />
           <p class="predict-submit__hint">{{ t('predict.submit.ligandArtifactHint') }}</p>
         </div>

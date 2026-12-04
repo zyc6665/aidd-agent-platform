@@ -16,6 +16,7 @@ const listStructuresMock = vi.fn()
 const submitToolTaskMock = vi.fn()
 const uploadFileMock = vi.fn()
 let mockedAffinitySlug = 'tool-slug'
+let mockedAffinityInputFields = ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
 
 vi.mock('vue-router', () => ({
   useRoute: () => route,
@@ -83,10 +84,6 @@ vi.mock('@/components/design/ModelParameterForm.vue', () => ({
 
 vi.mock('@/composables/useModelOptions', async () => {
   const { computed, ref } = await import('vue')
-  const selectedOption = computed(() => ({
-    parameterSchema: null,
-    inputFields: ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
-  }))
   return {
     useModelOptions: (family?: string) => ({
       options: ref([]),
@@ -97,7 +94,10 @@ vi.mock('@/composables/useModelOptions', async () => {
             ? mockedAffinitySlug
             : 'tool-slug'
       ),
-      selectedOption,
+      selectedOption: computed(() => ({
+        parameterSchema: null,
+        inputFields: [...mockedAffinityInputFields]
+      })),
       loading: ref(false),
       load: vi.fn()
     })
@@ -108,8 +108,8 @@ import PropertyPredictSubmit from './PropertyPredictSubmit.vue'
 
 /** `a-select` 用原生 select 替身：同时支持 `:value` + `@change` 与 `v-model:value`。 */
 const ASelectStub = {
-  props: ['value', 'options', 'placeholder', 'notFoundContent'],
-  emits: ['update:value', 'change'],
+  props: ['value', 'options', 'placeholder', 'notFoundContent', 'loading'],
+  emits: ['update:value', 'change', 'dropdownVisibleChange'],
   template: `<select class="a-select" :value="value" @change="$emit('update:value', $event.target.value); $emit('change', $event.target.value)">
     <option v-for="option in options" :key="option.value" :value="option.value">{{ option.label }}</option>
   </select>`
@@ -164,11 +164,13 @@ describe('PropertyPredictSubmit', () => {
     route.params = {}
     route.query = {}
     mockedAffinitySlug = 'tool-slug'
+    mockedAffinityInputFields = ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
     replaceMock.mockReset()
     pushMock.mockReset()
     listProjectsMock.mockResolvedValue({
       data: { items: [{ id: 'p1', name: '演示项目' }, { id: 'proj-a', name: '项目 A' }, { id: 'proj-b', name: '项目 B' }] }
     })
+    getAllProjectArtifactsMock.mockReset()
     getAllProjectArtifactsMock.mockResolvedValue({
       data: {
         items: [
@@ -177,6 +179,29 @@ describe('PropertyPredictSubmit', () => {
             name: 'docked_poses.sdf',
             artifact_type: 'ligand_structure',
             latest_version: { id: 'ver-sdf-1', filename: 'docked_poses.sdf', version: 1 }
+          },
+          {
+            id: 'art-sdf-rolefile',
+            name: 'Vina Docking Poses',
+            artifact_type: 'ligand_structure',
+            latest_version: {
+              id: 'ver-sdf-role',
+              filename: '',
+              version: 1,
+              files: [{ id: 'f1', role: 'structure_file', file_id: 'fid1', is_primary: true, sort_order: 0, filename: 'vina_poses.sdf', download_url: '/dl' }]
+            }
+          },
+          {
+            id: 'art-empty-ligand',
+            name: 'Unlabeled Ligand',
+            artifact_type: 'ligand_structure',
+            latest_version: { id: 'ver-empty-lig', filename: '', version: 1 }
+          },
+          {
+            id: 'art-mol2-ligand',
+            name: 'pose.mol2',
+            artifact_type: 'ligand_structure',
+            latest_version: { id: 'ver-mol2', filename: 'pose.mol2', version: 1 }
           },
           {
             id: 'art-pdb-1',
@@ -191,7 +216,7 @@ describe('PropertyPredictSubmit', () => {
             latest_version: { id: 'ver-smi-1', filename: 'molecules.csv', version: 1 }
           }
         ],
-        total: 3
+        total: 6
       }
     })
     listCandidateSetsMock.mockResolvedValue({
@@ -460,8 +485,9 @@ describe('PropertyPredictSubmit', () => {
     const wrapper = mountPage({ initialType: 'affinity' })
     await flushPromises()
 
-    // 显示 3D 复合物提示，本地上传模式不展示 SMILES CSV 上传项
+    // 显示 3D 复合物提示与上传块提示，本地上传模式不展示 SMILES CSV 上传项
     expect(wrapper.find('[data-testid="predict-affinity-msign-notice"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="predict-affinity-sdf-upload-hint"]').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('predict.submit.ligandSmiles')
 
     // 切到项目资产模式：展示 3D 配体 SDF 产物选择器，不展示纯 SMILES 候选集选择器
@@ -472,9 +498,16 @@ describe('PropertyPredictSubmit', () => {
     expect(wrapper.find('[data-testid="predict-affinity-candidateset"]').exists()).toBe(false)
     const ligandSelect = wrapper.find('[data-testid="predict-affinity-ligand-artifact"]')
     expect(ligandSelect.exists()).toBe(true)
-    // 只过滤出 ligand_structure SDF 产物，不包含 protein_structure 和 molecule_table
+    // 严格过滤出含 .sdf/.sd 文件名的 ligand_structure（含 role files 兜底），排除无文件名、.mol2、protein_structure 和 molecule_table
     const options = ligandSelect.findAll('option').map(option => option.attributes('value'))
-    expect(options).toEqual(['ver-sdf-1'])
+    expect(options).toEqual(['ver-sdf-1', 'ver-sdf-role'])
+
+    // 展开下拉时重新拉取项目产物，避免跨标签页跑完对接后看不到最新 docked_poses.sdf
+    const callsBeforeOpen = getAllProjectArtifactsMock.mock.calls.length
+    const ligandSelectCmp = wrapper.findAllComponents(ASelectStub).find(cmp => cmp.attributes('data-testid') === 'predict-affinity-ligand-artifact')
+    ligandSelectCmp!.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(getAllProjectArtifactsMock.mock.calls.length).toBe(callsBeforeOpen + 1)
 
     // 选择靶点 → 蛋白 → 结构 + 项目 3D SDF 产物并提交
     await wrapper.find('[data-testid="predict-affinity-target"]').setValue('t1')
@@ -503,5 +536,17 @@ describe('PropertyPredictSubmit', () => {
         standardInputUploads: { protein_pdb: 'file-receptor' }
       })
     )
+  })
+
+  it('MSIGN 契约不含 ligand_sdf 槽位时不强行启用 3D SDF 绑定分支', async () => {
+    mockedAffinitySlug = 'msign-affinity-prediction'
+    mockedAffinityInputFields = ['protein_pdb', 'ligand_smiles']
+    route.query = { project_id: 'p1', type: 'affinity' }
+    const wrapper = mountPage({ initialType: 'affinity' })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="predict-affinity-msign-notice"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="predict-affinity-sdf-upload-hint"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('predict.submit.ligandSmiles')
   })
 })

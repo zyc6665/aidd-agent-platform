@@ -146,6 +146,8 @@ MSIGN 支持两种批量入口（迁移 `20261031_10` / `20261031_11`，工具�
 > `ligand_sdf`（真实位姿）。镜像构建时必须让 MSIGN 的 `platform_run.sh` 调
 > `smiles_to_sdf.py` 时带 `--center-from-protein "${PROTEIN_PDB}"`，否则配体停在原点，
 > 会报 `No protein pocket atoms were found within 5 Angstrom of the ligand`。
+>
+> **前端提交入口约束**：Web 端 `/predict?type=affinity` 选择 MSIGN 时已收口为**仅支持结合口袋坐标系内的 3D `ligand_sdf`**（本地上传 SDF 或直接绑定项目内虚拟筛选/对接产出的 `docked_poses.sdf`），不再在界面暴露 `ligand_smiles`；仅有 SMILES 时请在页面先运行虚拟筛选/分子对接，或切换为 `boltz2-affinity-prediction`。
 
 ## 7. 踩坑清单
 

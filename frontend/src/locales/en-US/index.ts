@@ -2558,6 +2558,7 @@ export default {
       ligandSdf: 'Docked / co-crystallized 3D ligands (SDF)',
       ligandSmiles: 'Ligand SMILES (CSV)',
       msign3dNotice: 'MSIGN is a 3D complex-based affinity model and requires 3D ligand SDF coordinates in the same binding-pocket frame as the protein (co-crystallized ligand or docked_poses.sdf from Vina/GNINA). If you only have SMILES, run virtual screening/docking first or switch to Boltz-2 Affinity Prediction.',
+      msign3dUploadHint: 'Upload 3D ligand SDF coordinates already docked or co-crystallized in the same pocket frame as the protein above; undocked free conformers produce unreliable scores.',
       ligandArtifact: 'Project 3D ligand artifact (SDF)',
       ligandArtifactPlaceholder: 'Select a docking output (e.g. docked_poses.sdf) or uploaded 3D ligand SDF',
       noLigandArtifacts: 'No 3D ligand SDF artifacts in this project yet; run docking first or switch to local upload',

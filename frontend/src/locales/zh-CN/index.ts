@@ -2538,6 +2538,7 @@ export default {
       ligandSdf: '已对接 / 共晶 3D 配体文件（SDF）',
       ligandSmiles: '配体 SMILES（CSV）',
       msign3dNotice: 'MSIGN 为基于 3D 复合物结构的亲和力模型，必须输入与蛋白处于同一结合口袋坐标系内的 3D 配体 SDF（共晶配体或 Vina/GNINA 对接产出的 docked_poses.sdf）。若仅有 SMILES，请先运行虚拟筛选/分子对接，或切换为 Boltz-2 亲和力预测。',
+      msign3dUploadHint: '请上传与上方蛋白处于同一结合口袋坐标系内的 3D 配体 SDF（如共晶配体或对接产出的 docked_poses.sdf）；未对接的自由构象会导致打分失真。',
       ligandArtifact: '项目 3D 配体产物（SDF）',
       ligandArtifactPlaceholder: '选择虚拟筛选对接产物（如 docked_poses.sdf）或已上传的 3D 配体 SDF',
       noLigandArtifacts: '当前项目暂无 3D 配体 SDF 产物，请先完成分子对接或切换为本地上传',
