@@ -19,7 +19,7 @@ import { dockingPosesFromCsv } from './docking-poses'
 import type { VisualizationScene, VisualizationSceneEntry } from '@/domain/tasks'
 import { resolveMdProvenance } from './md-provenance'
 import ResultDisclaimer from '@/components/common/ResultDisclaimer.vue'
-import { findUniquePoseByTitle, getCachedDockingTask, parseResidueFocus, resolveDockingPose, setCachedDockingTask, sortDockingPoseCatalog } from './docking-poses'
+import { findUniquePoseByTitle, getCachedDockingTask, parseResidueFocus, pickReceptorFromResultInputs, resolveDockingPose, setCachedDockingTask, sortDockingPoseCatalog } from './docking-poses'
 
 interface ResidueFocusTarget {
   chain?: string
@@ -85,9 +85,13 @@ function pickReceptorUrl(task: Task): string {
   return proteinExts.length === 1 ? proteinExts[0]!.url! : ''
 }
 
-function inferFormat(task: Task | null, url: string): { format: VisualizationSceneEntry['format']; extension: string } {
+function inferFormat(
+  task: Task | null,
+  url: string,
+  fallbackFilename?: string,
+): { format: VisualizationSceneEntry['format']; extension: string } {
   const matched = (task?.input_files ?? []).find(file => file.url === url)
-  const name = (matched?.filename ?? matched?.original_name ?? url.split(/[?#]/, 1)[0] ?? '').toLowerCase()
+  const name = (matched?.filename ?? matched?.original_name ?? fallbackFilename ?? url.split(/[?#]/, 1)[0] ?? '').toLowerCase()
   if (/\.mmcif$/.test(name) || /\.cif$/.test(name)) return { format: 'mmcif', extension: '.cif' }
   if (/\.pdbqt$/.test(name)) return { format: 'pdbqt', extension: '.pdbqt' }
   return { format: 'pdb', extension: '.pdb' }
@@ -318,9 +322,10 @@ async function load(): Promise<void> {
       const taskData = (await getTaskDetail(currentTask)).data
       if (seq !== loadSeq) return
       taskDetailRef.value = taskData
-      const rawReceptorUrl = pickReceptorUrl(taskData)
+      const fallbackReceptor = pickReceptorFromResultInputs(detail.inputs)
+      const rawReceptorUrl = pickReceptorUrl(taskData) || fallbackReceptor?.url || ''
       if (rawReceptorUrl) {
-        const inferred = inferFormat(taskData, rawReceptorUrl)
+        const inferred = inferFormat(taskData, rawReceptorUrl, fallbackReceptor?.filename)
         if (inferred.format === 'pdb' || inferred.format === 'mmcif' || inferred.format === 'pdbqt') {
           receptorFmt = { format: inferred.format, extension: inferred.extension }
           receptorText = await fetchProtectedFileText(rawReceptorUrl)

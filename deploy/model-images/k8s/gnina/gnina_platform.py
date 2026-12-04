@@ -1349,8 +1349,8 @@ def main() -> int:
             )
             row["num_poses"] = len(records)
             row["stage_docked"] = _flag(best is not None)
-            if mode == "template_dock":
-                row["stage_core_rmsd"] = _flag(best is not None and filter_core is not None)
+            if mode == "template_dock" and filter_core is not None:
+                row["stage_core_rmsd"] = _flag(best is not None)
             if best is None:
                 row["error"] = "no_pose_after_filtering"
                 rows.append(row)

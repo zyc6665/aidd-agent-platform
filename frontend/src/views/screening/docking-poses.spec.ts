@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { dockingPosesFromCsv, findUniquePoseByTitle, resolveDockingPose, sortDockingPoseCatalog } from './docking-poses'
+import {
+  dockingPosesFromCsv,
+  findUniquePoseByTitle,
+  pickReceptorFromResultInputs,
+  resolveDockingPose,
+  sortDockingPoseCatalog,
+} from './docking-poses'
 
 describe('docking pose catalog helpers', () => {
   const catalog = sortDockingPoseCatalog([
@@ -43,5 +49,14 @@ describe('docking pose catalog helpers', () => {
       { pose_id: 'dup', rank: 2, __recordIndex: 0 },
       { pose_id: 'dup', rank: 1, __recordIndex: 1 },
     ])
+  })
+  it('resolves receptor download URL and filename from standard result inputs', () => {
+    expect(pickReceptorFromResultInputs([
+      { inputRole: 'LIGAND', fileId: 'f-lig', detail: { filename: 'ligs.csv', slots: ['ligand_smiles'] } },
+      { inputRole: 'RECEPTOR', fileId: 'f-rec', detail: { filename: '4yhj.pdb', slots: ['protein_pdb'] } },
+    ])).toEqual({ url: '/api/v1/files/f-rec/download', filename: '4yhj.pdb' })
+    expect(pickReceptorFromResultInputs([
+      { inputRole: 'LIGAND', fileId: 'f-lig', detail: { filename: 'ligand.pdb' } },
+    ])).toBeNull()
   })
 })

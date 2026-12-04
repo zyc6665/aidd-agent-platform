@@ -60,6 +60,44 @@ export function findUniquePoseByTitle(titles: readonly string[], moleculeId: str
   return matches.length === 1 ? matches[0]! : null
 }
 
+export interface ResolvedReceptorInput {
+  url: string
+  filename: string
+}
+
+/** Resolve receptor download URL from ResultDetail.inputs when legacy task.input_files is empty. */
+export function pickReceptorFromResultInputs(
+  inputs: ReadonlyArray<{
+    inputRole?: string | null
+    entityType?: string | null
+    fileId?: string | null
+    detail?: Record<string, unknown> | null
+  }> | null | undefined,
+): ResolvedReceptorInput | null {
+  if (!inputs?.length) return null
+  const withFileId = inputs.filter(item => typeof item.fileId === 'string' && item.fileId.trim().length > 0)
+  const explicit = withFileId.find(item => {
+    const role = (item.inputRole ?? '').toUpperCase()
+    const slot = typeof item.detail?.slot === 'string' ? item.detail.slot : ''
+    const slots = Array.isArray(item.detail?.slots) ? item.detail.slots : []
+    return (
+      role === 'RECEPTOR' ||
+      /^(?:protein|receptor)(?:$|[_-])/i.test(slot) ||
+      slots.some(s => typeof s === 'string' && /^(?:protein|receptor)(?:$|[_-])/i.test(s))
+    )
+  })
+  const picked = explicit ?? withFileId.find(item => {
+    const filename = typeof item.detail?.filename === 'string' ? item.detail.filename : ''
+    return /\.(pdb|cif|mmcif|ent)$/i.test(filename) && !/ligand/i.test(filename)
+  })
+  if (!picked?.fileId) return null
+  const filename = typeof picked.detail?.filename === 'string' ? picked.detail.filename : ''
+  return {
+    url: `/api/v1/files/${picked.fileId.trim()}/download`,
+    filename,
+  }
+}
+
 export interface ParsedResidueFocus {
   chain?: string
   authSeqId: number

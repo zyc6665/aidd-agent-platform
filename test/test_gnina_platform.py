@@ -825,3 +825,47 @@ def test_shared_template_docking_integration_mcs_and_shape():
     )
     assert len(shape_confs) == 2
     assert shape_core is None
+
+
+def test_main_template_dock_shape_leaves_stage_core_rmsd_blank(tmp_path, monkeypatch):
+    Chem = pytest.importorskip("rdkit.Chem")
+    AllChem = pytest.importorskip("rdkit.Chem.AllChem")
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    _receptor_pdb(inputs / "protein.pdb")
+    tpl = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1C(=O)O"))
+    assert AllChem.EmbedMolecule(tpl, randomSeed=42) == 0
+    gnina.write_sdf([tpl], inputs / "template.sdf")
+    (inputs / "ligand_smiles.csv").write_text(
+        "molecule_id,smiles\nshape_mol,c1ccccc1C(=O)NCC\n", encoding="utf-8"
+    )
+    (inputs / "manifest.json").write_text(json.dumps([
+        {"name": "protein_pdb", "path": "input/protein.pdb"},
+        {"name": "ligand_smiles", "path": "input/ligand_smiles.csv"},
+        {"name": "template_ligand", "path": "input/template.sdf"},
+    ]), encoding="utf-8")
+    output = tmp_path / "output"
+    work = tmp_path / "work"
+    params = tmp_path / "params.json"
+    params.write_text(
+        json.dumps({"params": {"mode": "template_dock", "template_mode": "shape", "device": "cpu"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gnina_platform.py", "--input-dir", str(inputs), "--work-dir", str(work),
+        "--output-dir", str(output), "--params-json", str(params),
+    ])
+    monkeypatch.setattr(gnina, "prepare_receptor", lambda *_: (work / "receptor.pdbqt", []))
+
+    def mock_run(command, log):
+        shutil.copyfile(_flag_value(command, "--ligand"), _flag_value(command, "--out"))
+        return "Affinity: -6.5\n"
+
+    monkeypatch.setattr(gnina, "run_gnina", mock_run)
+    assert gnina.main() == 0
+    with (output / "artifacts" / "docking_results.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    assert rows[0]["stage_docked"] == "true"
+    assert rows[0]["stage_core_rmsd"] == ""
+    assert rows[0]["passes"] == "true"
