@@ -2563,6 +2563,7 @@ export default {
       ligandArtifactPlaceholder: 'Select a docking output (e.g. docked_poses.sdf) or uploaded 3D ligand SDF',
       noLigandArtifacts: 'No 3D ligand SDF artifacts in this project yet; run docking first or switch to local upload',
       ligandArtifactHint: 'Binds the selected 3D ligand SDF artifact version directly as MSIGN ligand input.',
+      ligandArtifactRemoved: 'The previously selected 3D ligand artifact is no longer available; please select another.',
       affinityHint: 'Affinity prediction belongs to Evaluation → Property prediction; upload protein and ligands as required by the selected model contract.',
       chooseInputFile: 'Choose file',
       project: 'Project',

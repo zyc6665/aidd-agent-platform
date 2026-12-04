@@ -15,6 +15,7 @@ const getTargetMock = vi.fn()
 const listStructuresMock = vi.fn()
 const submitToolTaskMock = vi.fn()
 const uploadFileMock = vi.fn()
+const messageWarningMock = vi.fn()
 let mockedAffinitySlug = 'tool-slug'
 let mockedAffinityInputFields = ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
 
@@ -28,7 +29,7 @@ vi.mock('vue-i18n', () => ({
 }))
 
 vi.mock('ant-design-vue', () => ({
-  message: { success: vi.fn(), error: vi.fn(), warning: vi.fn() }
+  message: { success: vi.fn(), error: vi.fn(), warning: (...args: unknown[]) => messageWarningMock(...args) }
 }))
 
 vi.mock('@/api/projects', () => ({
@@ -165,6 +166,7 @@ describe('PropertyPredictSubmit', () => {
     route.query = {}
     mockedAffinitySlug = 'tool-slug'
     mockedAffinityInputFields = ['protein_pdb', 'ligand_sdf', 'ligand_smiles']
+    messageWarningMock.mockReset()
     replaceMock.mockReset()
     pushMock.mockReset()
     listProjectsMock.mockResolvedValue({
@@ -199,7 +201,7 @@ describe('PropertyPredictSubmit', () => {
           },
           {
             id: 'art-mol2-ligand',
-            name: 'pose.mol2',
+            name: 'poses.sdf',
             artifact_type: 'ligand_structure',
             latest_version: { id: 'ver-mol2', filename: 'pose.mol2', version: 1 }
           },
@@ -502,12 +504,38 @@ describe('PropertyPredictSubmit', () => {
     const options = ligandSelect.findAll('option').map(option => option.attributes('value'))
     expect(options).toEqual(['ver-sdf-1', 'ver-sdf-role'])
 
-    // 展开下拉时重新拉取项目产物，避免跨标签页跑完对接后看不到最新 docked_poses.sdf
+    // 展开下拉：30s TTL 内复用缓存不重复全量翻页；超过 30s 后重新拉取，且若已选产物被删除则自动清空并提示
     const callsBeforeOpen = getAllProjectArtifactsMock.mock.calls.length
     const ligandSelectCmp = wrapper.findAllComponents(ASelectStub).find(cmp => cmp.attributes('data-testid') === 'predict-affinity-ligand-artifact')
     ligandSelectCmp!.vm.$emit('dropdownVisibleChange', true)
     await flushPromises()
-    expect(getAllProjectArtifactsMock.mock.calls.length).toBe(callsBeforeOpen + 1)
+    expect(getAllProjectArtifactsMock.mock.calls.length).toBe(callsBeforeOpen)
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
+    try {
+      await ligandSelect.setValue('ver-sdf-role')
+      await flushPromises()
+      getAllProjectArtifactsMock.mockResolvedValueOnce({
+        data: {
+          items: [
+            {
+              id: 'art-sdf-1',
+              name: 'docked_poses.sdf',
+              artifact_type: 'ligand_structure',
+              latest_version: { id: 'ver-sdf-1', filename: 'docked_poses.sdf', version: 1 }
+            }
+          ],
+          total: 1
+        }
+      })
+      ligandSelectCmp!.vm.$emit('dropdownVisibleChange', true)
+      await flushPromises()
+      expect(getAllProjectArtifactsMock.mock.calls.length).toBe(callsBeforeOpen + 1)
+      expect(messageWarningMock).toHaveBeenCalledWith('predict.submit.ligandArtifactRemoved')
+      expect((ligandSelect.element as HTMLSelectElement).value).toBe('')
+    } finally {
+      nowSpy.mockRestore()
+    }
 
     // 选择靶点 → 蛋白 → 结构 + 项目 3D SDF 产物并提交
     await wrapper.find('[data-testid="predict-affinity-target"]').setValue('t1')

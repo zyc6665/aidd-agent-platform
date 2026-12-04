@@ -2543,6 +2543,7 @@ export default {
       ligandArtifactPlaceholder: '选择虚拟筛选对接产物（如 docked_poses.sdf）或已上传的 3D 配体 SDF',
       noLigandArtifacts: '当前项目暂无 3D 配体 SDF 产物，请先完成分子对接或切换为本地上传',
       ligandArtifactHint: '提交时直接绑定所选 3D 配体 SDF 产物版本作为 MSIGN 配体输入。',
+      ligandArtifactRemoved: '原选中的 3D 配体产物已不存在，请重新选择。',
       affinityHint: '亲和力预测属于「评估验证 → 性质预测」环节；按所选模型契约要求上传蛋白与配体。',
       chooseInputFile: '选择文件',
       project: '所属项目',

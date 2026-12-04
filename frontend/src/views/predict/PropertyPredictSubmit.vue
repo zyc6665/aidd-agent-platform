@@ -170,20 +170,22 @@ const selectedTargetId = ref('')
 const selectedProteinId = ref('')
 const selectedStructureId = ref('')
 const affinityCandidateSetId = ref('')
+const ARTIFACT_REFRESH_TTL_MS = 30_000
 const projectArtifacts = ref<TypedArtifact[]>([])
 const artifactsLoading = ref(false)
 const affinityLigandArtifactId = ref('')
+let artifactsLoadedAt = 0
+let artifactsLoadedProjectId = ''
 
 const requires3dLigandSdf = computed(
   () => affinitySlug.value === 'msign-affinity-prediction' && affinityInputFields.value.includes('ligand_sdf')
 )
 
 function artifactCandidateFilenames(artifact: TypedArtifact): string[] {
-  const names = [
-    artifact.latest_version?.filename,
-    ...(artifact.latest_version?.files ?? []).map(file => file.filename),
-    artifact.name
-  ]
+  const version = artifact.latest_version
+  const names = version
+    ? [version.filename, ...(version.files ?? []).map(file => file.filename)]
+    : [artifact.name]
   return names.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
 }
 
@@ -344,6 +346,8 @@ watch(
     selectedTargetId.value = ''
     candidateSets.value = []
     projectArtifacts.value = []
+    artifactsLoadedAt = 0
+    artifactsLoadedProjectId = ''
     targets.value = []
     if (id) {
       void loadCandidateSets()
@@ -727,12 +731,27 @@ async function loadCandidateSets(): Promise<void> {
 async function loadProjectArtifacts(): Promise<void> {
   const parent = projectId.value
   const seq = requestTrackers.artifacts.next()
-  if (!parent) { projectArtifacts.value = []; artifactsLoading.value = false; return }
+  if (!parent) {
+    projectArtifacts.value = []
+    artifactsLoadedAt = 0
+    artifactsLoadedProjectId = ''
+    artifactsLoading.value = false
+    return
+  }
   artifactsLoading.value = true
   try {
     const response = await getAllProjectArtifacts(parent)
     if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) {
       projectArtifacts.value = response.data.items ?? []
+      artifactsLoadedAt = Date.now()
+      artifactsLoadedProjectId = parent
+      if (
+        affinityLigandArtifactId.value &&
+        !affinityLigandArtifactOptions.value.some(option => option.value === affinityLigandArtifactId.value)
+      ) {
+        affinityLigandArtifactId.value = ''
+        message.warning(t('predict.submit.ligandArtifactRemoved'))
+      }
     }
   } catch {
     if (requestTrackers.artifacts.isCurrent(seq) && projectId.value === parent) projectArtifacts.value = []
@@ -742,7 +761,12 @@ async function loadProjectArtifacts(): Promise<void> {
 }
 
 function handleLigandArtifactDropdownOpen(open: boolean): void {
-  if (open && projectId.value) {
+  if (!open || !projectId.value) return
+  const isFresh =
+    artifactsLoadedProjectId === projectId.value &&
+    artifactsLoadedAt > 0 &&
+    Date.now() - artifactsLoadedAt < ARTIFACT_REFRESH_TTL_MS
+  if (!isFresh) {
     void loadProjectArtifacts()
   }
 }
