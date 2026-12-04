@@ -126,6 +126,9 @@ import { ArrowLeftOutlined, ArrowRightOutlined } from '@ant-design/icons-vue'
 
 import type { Task } from '@/types/models'
 import type { TypedArtifact } from '@/types/artifacts'
+import type { ProjectResultDetail } from '@/types/compounds'
+import { getResult } from '@/api/results'
+import { pickReceptorFromResultInputs } from '@/views/screening/docking-poses'
 
 import ArtifactRenderer from '@/components/artifacts/ArtifactRenderer.vue'
 import CsvResultViewer from './CsvResultViewer.vue'
@@ -154,8 +157,49 @@ const isCompact = computed(() => props.variant === 'compact')
 
 const hasOutputFiles = computed(() => Boolean(props.task.output_files?.length))
 const typedArtifacts = computed<TypedArtifact[]>(() => props.task.artifacts ?? [])
+const fallbackInputFiles = ref<NonNullable<Task['input_files']>>([])
+let receptorLookupSeq = 0
+
+function hasLigandStructureOutput(task: Task): boolean {
+  return (task.output_files ?? []).some(file =>
+    /\.(sdf|sd|mol|mol2)$/i.test(file.filename ?? file.original_name ?? file.relative_path ?? '')
+  )
+}
+
+watch(
+  () => [
+    props.task.id,
+    props.task.input_files?.length ?? 0,
+    hasLigandStructureOutput(props.task),
+  ] as const,
+  async ([taskId, inputCount, hasLigandOutput]) => {
+    const seq = ++receptorLookupSeq
+    fallbackInputFiles.value = []
+    if (!taskId || inputCount > 0 || !hasLigandOutput) return
+    try {
+      const response = await getResult(taskId)
+      if (seq !== receptorLookupSeq) return
+      const detail = response?.data as ProjectResultDetail | undefined
+      const resolved = pickReceptorFromResultInputs(detail?.inputs)
+      if (!resolved) return
+      const filename = resolved.filename || 'receptor.pdb'
+      fallbackInputFiles.value = [{
+        id: `result-receptor-${taskId}`,
+        filename,
+        original_name: filename,
+        relative_path: 'protein_pdb',
+        url: resolved.url,
+      }]
+    } catch {
+      // 标准输入受体查询失败时退化为仅展示配体，不阻塞结果页。
+    }
+  },
+  { immediate: true },
+)
+
 const preferredTask = computed(() => ({
   ...props.task,
+  input_files: props.task.input_files?.length ? props.task.input_files : fallbackInputFiles.value,
   output_files: preferTopRankedSdfFiles(props.task.output_files)
 }))
 const baseScene = computed(() => buildVisualizationScene(preferredTask.value))

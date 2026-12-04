@@ -92,7 +92,7 @@
             <span class="results-filters__label">{{ t('design.results.sortBy') }}</span>
             <a-select :value="sortKey" class="filter-control" data-testid="results-sort-key" @change="onSortKeyChange">
               <a-select-option v-for="column in numericColumns" :key="column.key" :value="column.key">
-                {{ column.title }}
+                {{ columnLabel(column) }}
               </a-select-option>
             </a-select>
             <span class="results-filters__label">{{ t(isLowerBetterColumn(sortKey) ? 'design.results.lowerIsBetter' : 'design.results.higherIsBetter') }}</span>
@@ -375,13 +375,13 @@
                     <th class="col-smiles">{{ t('design.results.smilesColumn') }}</th>
                     <th v-for="column in tableNumericColumns" :key="column.key" class="col-num">
                       <a-tooltip v-if="metricKindForColumn(column)" :title="metricHint(column)">
-                        <span class="results-table__th">{{ column.title }}</span>
+                        <span class="results-table__th">{{ columnLabel(column) }}</span>
                       </a-tooltip>
-                      <template v-else>{{ column.title }}</template>
+                      <template v-else>{{ columnLabel(column) }}</template>
                     </th>
                     <th v-if="showScaffoldColumn" class="col-scaffold">
                       <a-tooltip :title="t('design.results.thresholds.scaffold.hint')">
-                        <span class="results-table__th">{{ scaffoldColumn?.title ?? t('design.results.scaffold.column') }}</span>
+                        <span class="results-table__th">{{ scaffoldColumn ? columnLabel(scaffoldColumn) : t('design.results.scaffold.column') }}</span>
                       </a-tooltip>
                     </th>
                     <th v-if="showDruglikenessColumn" class="col-druglikeness">
@@ -797,7 +797,7 @@
 
   const route = useRoute()
   const router = useRouter()
-  const { t } = useI18n()
+  const { t, te } = useI18n()
 
   const taskId = computed(() => String(route.params.id ?? ''))
 
@@ -981,9 +981,9 @@
   )
 
   const columnToggleOptions = computed(() => {
-    const options = numericColumns.value.map(column => ({ key: column.key, label: column.title }))
+    const options = numericColumns.value.map(column => ({ key: column.key, label: columnLabel(column) }))
     if (scaffoldColumn.value) {
-      options.push({ key: scaffoldColumn.value.key, label: scaffoldColumn.value.title })
+      options.push({ key: scaffoldColumn.value.key, label: columnLabel(scaffoldColumn.value) })
     }
     if (hasAnyDruglikenessData.value) {
       options.push({ key: COLUMN_DRUGLIKENESS_KEY, label: t('design.results.druglikenessColumn') })
@@ -1463,7 +1463,7 @@
       )
       .map(column => ({
         key: column.key,
-        label: column.title,
+        label: columnLabel(column),
         value: formatMetric(row[column.key]),
         tone: classifyMetricTone(column.key, row[column.key]),
       }))
@@ -1477,6 +1477,12 @@
   function shortenScaffold(value: string, limit = 28): string {
     if (value.length <= limit) return value
     return `${value.slice(0, limit - 1)}…`
+  }
+
+  function columnLabel(column: DesignTableColumn): string {
+    const key = column.key.toLowerCase()
+    const labelKey = `design.results.columns.labels.${key === 'mw' ? 'molecular_weight' : key}`
+    return te(labelKey) ? t(labelKey) : column.title
   }
 
   function metricKindForColumn(column: DesignTableColumn): MetricKind | null {
@@ -1642,6 +1648,45 @@
     compareOpen.value = true
   }
 
+  function coordinateQueryValue(value: unknown): string | undefined {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return
+    const number = Number(value)
+    if (Number.isFinite(number)) return String(number)
+  }
+
+  function screeningContextQuery(): Record<string, string> {
+    const query: Record<string, string> = {}
+    const snapshots = [...(detail.value?.inputs ?? []), ...(taskDetail.value?.input_snapshots ?? [])]
+    const isReceptorSlot = (slot: unknown) => slot === 'protein_pdb' || slot === 'receptor'
+    const receptor = snapshots.find(input => {
+      const slots = input.detail?.slots
+      return input.fileId?.trim() && (input.inputRole === 'RECEPTOR' ||
+        isReceptorSlot(input.detail?.slot) || (Array.isArray(slots) && slots.some(isReceptorSlot)))
+    })
+    if (receptor?.fileId) {
+      query.receptor_file_id = receptor.fileId.trim()
+      const filename = receptor.detail?.filename
+      if (typeof filename === 'string' && filename.trim()) query.receptor_filename = filename.trim()
+    }
+
+    const params = taskDetail.value?.inputs?.params
+    const axes = ['x', 'y', 'z'] as const
+    const explicit = axes.map(axis => coordinateQueryValue(params?.[`center_${axis}`]))
+    const pocket = params?.pocket_center
+    const nested = axes.map((axis, index) => coordinateQueryValue(
+      Array.isArray(pocket) ? pocket[index] :
+        pocket && typeof pocket === 'object' ? (pocket as Record<string, unknown>)[axis] : undefined
+    ))
+    const center = explicit.every(value => value !== undefined) ? explicit :
+      nested.every(value => value !== undefined) ? nested :
+        explicit.some(value => value !== undefined) ? explicit : nested
+    axes.forEach((axis, index) => {
+      const value = center[index]
+      if (value !== undefined) query[`center_${axis}`] = value
+    })
+    return query
+  }
+
   /** 下游管线交接：选中行 → CSV → 上传 → 带 file_id 跳到 ADMET 预测 / 虚拟筛选配置页。 */
   async function sendToPipeline(target: 'admet' | 'screening'): Promise<void> {
     const projectId = detail.value?.project_id
@@ -1663,6 +1708,7 @@
     const fileName = `generation-${taskId.value || 'result'}-${
       target === 'admet' ? 'admet' : 'screening'
     }.csv`
+    const screeningQuery = target === 'screening' ? screeningContextQuery() : {}
     handoffPending.value = target
     try {
       const file = new File([csv], fileName, { type: 'text/csv' })
@@ -1673,7 +1719,7 @@
       }
       await router.push({
         name: target === 'admet' ? 'PropertyPredict' : 'ScreenConfig',
-        query: { project_id: projectId, file_id: fileId, filename: fileName },
+        query: { project_id: projectId, file_id: fileId, filename: fileName, ...screeningQuery },
       })
       message.success(
         t(target === 'admet' ? 'design.results.handoff.sentAdmet' : 'design.results.handoff.sentScreening', {

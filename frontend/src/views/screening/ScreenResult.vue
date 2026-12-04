@@ -35,6 +35,19 @@ const handoffBusy = ref(false)
 const mdBusy = ref(false)
 const taskProjectId = ref('')
 const taskDetail = ref<Task | null>(null)
+const taskFailed = computed(() => {
+  const status = String(taskDetail.value?.status ?? '').toLowerCase()
+  return status === 'failure' || status === 'failed'
+})
+const FAILURE_MESSAGE_MAX_LENGTH = 240
+const taskFailureMessage = computed(() => {
+  const raw = taskDetail.value?.error_message ?? ''
+  const firstLine = raw.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ''
+  const message = firstLine.length > FAILURE_MESSAGE_MAX_LENGTH
+    ? `${firstLine.slice(0, FAILURE_MESSAGE_MAX_LENGTH)}…`
+    : firstLine
+  return message || t('design.results.inlinePreview.failureFallback')
+})
 
 function rowStableKey(record: CsvPreviewRow): string { return record.__rowKey ?? '' }
 const passedRows = computed(() => rows.value.filter(row => isTruthyFlag(row.passes) && isValidHandoffSmiles(row.smiles ?? '')))
@@ -174,6 +187,7 @@ async function load(): Promise<void> {
   const id = taskId.value
   const request = ++requestId
   loading.value = true; errorMessage.value = ''; rows.value = []; selectedRowKeys.value = []; taskProjectId.value = ''; taskDetail.value = null
+  let loadError: unknown = null
   try {
     const data = await loadMoleculeTable(id)
     if (request !== requestId) return
@@ -181,10 +195,22 @@ async function load(): Promise<void> {
     const taskSlug = data.detail.tool_slug
     isGnina.value = data.rows.some(row => 'stage_docked' in row || 'minimized_affinity' in row) || taskSlug === GNINA_TOOL_SLUG
     taskProjectId.value = data.detail.project_id ?? ''
-    void getTaskDetail(id, { silent: true }).then(res => { if (request === requestId) taskDetail.value = res.data }).catch(() => undefined)
   } catch (error) {
-    if (request === requestId) errorMessage.value = error instanceof Error ? error.message : t('screening.result.loadFailed')
-  } finally { if (request === requestId) loading.value = false }
+    loadError = error
+  }
+  try {
+    const res = await getTaskDetail(id, { silent: true })
+    if (request !== requestId) return
+    taskDetail.value = res.data
+    taskProjectId.value = taskProjectId.value || res.data.project_id || ''
+  } catch {
+    // 任务详情不可用时保留结果加载错误本身。
+  }
+  if (request !== requestId) return
+  if (loadError && !taskFailed.value) {
+    errorMessage.value = loadError instanceof Error ? loadError.message : t('screening.result.loadFailed')
+  }
+  loading.value = false
 }
 watch(taskId, () => { void load() }, { immediate: true })
 </script>
@@ -200,10 +226,18 @@ watch(taskId, () => { void load() }, { immediate: true })
       </a-space></template>
     </AppPageHeader>
     <TaskContextBar :task-id="taskId" active="result" :result-path="route.fullPath" />
-    <a-alert v-if="errorMessage" type="error" show-icon data-testid="screen-result-error" :message="errorMessage" />
+    <a-alert v-if="errorMessage && !taskFailed" type="error" show-icon data-testid="screen-result-error" :message="errorMessage" />
+    <a-alert
+      v-if="taskFailed && !rows.length"
+      type="error"
+      show-icon
+      data-testid="screen-task-failure"
+      :message="t('design.results.taskFailed')"
+      :description="taskFailureMessage"
+    />
     <div v-if="loading" data-testid="screen-result-loading"><a-spin /> {{ t('screening.result.loading') }}</div>
-    <a-empty v-else-if="!errorMessage && !rows.length" data-testid="screen-result-empty" :description="t('screening.result.empty')" />
-    <template v-else-if="!errorMessage">
+    <a-empty v-else-if="!errorMessage && !rows.length && !taskFailed" data-testid="screen-result-empty" :description="t('screening.result.empty')" />
+    <template v-else-if="!errorMessage && (rows.length || !taskFailed)">
       <a-row :gutter="16">
         <a-col :xs="24" :lg="12"><a-card :title="t('screening.result.funnel')" data-testid="screen-result-funnel"><FunnelChart :stages="funnelStages" :labels="stageLabels" /></a-card></a-col>
         <a-col :xs="24" :lg="12"><a-card :title="t('screening.result.stats')"><a-statistic :title="t('screening.result.count')" :value="rows.length" /><a-statistic :title="t('screening.result.kept')" :value="keptCount" /><a-table :columns="[{ title: '', dataIndex: 'label', key: 'label' }, { title: t('screening.result.passed'), dataIndex: 'remaining', key: 'remaining', align: 'right' }, { title: t('screening.result.eliminated'), dataIndex: 'eliminated', key: 'eliminated', align: 'right' }]" :data-source="stageRows" :pagination="false" row-key="key" size="small" /></a-card></a-col>

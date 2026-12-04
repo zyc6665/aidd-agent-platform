@@ -1,4 +1,4 @@
-import { get, post, del } from './request'
+import { get, post, del, type RequestOptions } from './request'
 import type { ApiResponse } from '@/types/api'
 import type {
   ArtifactFile,
@@ -13,6 +13,7 @@ export const uploadFile = (
   file: File,
   options?: {
     is_public?: boolean
+    project_id?: string
     onProgress?: (percent: number) => void
     signal?: AbortSignal
   }
@@ -21,6 +22,9 @@ export const uploadFile = (
   formData.append('file', file)
   if (options?.is_public !== undefined) {
     formData.append('is_public', String(options.is_public))
+  }
+  if (options?.project_id) {
+    formData.append('project_id', options.project_id)
   }
 
   return post<FileUploadResponse>('/files/upload', formData, {
@@ -64,6 +68,20 @@ export const getArtifactFiles = (
 // 获取文件信息
 export const getFileInfo = (id: string): Promise<ApiResponse<FileInfo>> => {
   return get<FileInfo>(`/files/${id}`)
+}
+
+/**
+ * 查询文件元信息。默认静默：调用方通常用它做可用性校验，
+ * 失败提示由页面按业务语境展示，避免被全局错误弹窗打断。
+ */
+export const getFileDetail = (
+  fileId: string,
+  config?: RequestOptions
+): Promise<ApiResponse<FileInfo>> => {
+  return get<FileInfo>(`/files/${encodeURIComponent(fileId)}`, undefined, {
+    silent: true,
+    ...config
+  })
 }
 
 // 获取文件下载 URL

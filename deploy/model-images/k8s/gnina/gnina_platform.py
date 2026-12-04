@@ -1546,7 +1546,13 @@ def main() -> int:
         },
     }
     write_json(output_dir / "result.json", result)
-    return 0 if docked_count else 1
+    if docked_count:
+        return 0
+    for row in rows[:5]:
+        molecule_id = " ".join(str(row["molecule_id"]).split())
+        error = " ".join(str(row["error"]).split()) or "unknown failure"
+        print(f"gnina batch failed (0/{len(rows)} docked): {molecule_id}: {error}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

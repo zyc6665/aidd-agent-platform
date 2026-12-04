@@ -247,7 +247,7 @@ describe('GenerationResults', () => {
       const wrapper = await mountResults()
 
       expect(wrapper.get('[data-testid="viewer-smiles"]').text()).toContain('CCN')
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain('sa_score')
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain(t('design.results.columns.labels.sa_score'))
       const viewer = wrapper.getComponent({ name: 'MoleculeViewer' })
       expect(viewer.props('mode')).toBe('docking')
       expect(viewer.props('scene').entries).toEqual([
@@ -333,12 +333,29 @@ describe('GenerationResults', () => {
   describe('full property results', () => {
     beforeEach(() => mockTable(fullTable))
 
+    it('updates the table header when the language changes', async () => {
+      const wrapper = await mountResults()
+      const locale = i18n.global.locale.value
+      try {
+        const headers = () => wrapper.get('[data-testid="molecule-table"] thead').text()
+        i18n.global.locale.value = 'zh-CN'
+        await flushPromises()
+        expect(headers()).toContain('分子量')
+        i18n.global.locale.value = 'en-US'
+        await flushPromises()
+        expect(headers()).toContain('Molecular weight')
+      } finally {
+        wrapper.unmount()
+        i18n.global.locale.value = locale
+      }
+    })
+
     it('renders numeric columns, the sort dropdown and range sliders', async () => {
       const wrapper = await mountResults()
 
       expect(wrapper.find('[data-testid="results-sort-key"]').exists()).toBe(true)
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain('mw')
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain('qed')
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain(t('design.results.columns.labels.molecular_weight'))
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain(t('design.results.columns.labels.qed'))
       expect(wrapper.find('[data-testid="results-mw-range"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="results-logp-range"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="results-property-guidance"]').exists()).toBe(false)
@@ -480,13 +497,14 @@ describe('GenerationResults', () => {
     it('hides columns through the column toggle', async () => {
       const wrapper = await mountResults()
 
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain('mw')
+      const label = t('design.results.columns.labels.molecular_weight')
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain(label)
 
       await wrapper.get('[data-testid="results-column-option-mw"] input').setValue(false)
       await flushPromises()
 
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).not.toContain('mw')
-      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain('qed')
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).not.toContain(label)
+      expect(wrapper.get('[data-testid="molecule-table"]').text()).toContain(t('design.results.columns.labels.qed'))
     })
 
     it('persists favorite / excluded marks and filters by them', async () => {
@@ -560,6 +578,9 @@ describe('GenerationResults', () => {
   describe('downstream pipeline handoff', () => {
     it('uploads the selected molecules as CSV and opens ADMET prediction', async () => {
       vi.mocked(uploadFile).mockResolvedValue({ data: { id: 'file-9' } } as never)
+      vi.mocked(getTaskDetail).mockResolvedValue({
+        data: { inputs: { params: { center_x: 1, center_y: 2, center_z: 3 } } },
+      } as never)
       const wrapper = await mountResults()
 
       await wrapper.get('[data-testid="results-handoff"] [data-testid="results-send-admet"]').trigger('click')
@@ -588,6 +609,36 @@ describe('GenerationResults', () => {
           project_id: 'p1',
           file_id: 'file-10',
           filename: expect.stringContaining('screening') as unknown as string,
+        },
+      })
+    })
+
+    it.each([
+      {
+        snapshot: { inputRole: 'RECEPTOR', fileId: 'receptor-1', detail: { filename: 'protein.pdb' } },
+        params: { center_x: 0, center_y: '-1.5', center_z: 2 },
+      },
+      {
+        snapshot: { fileId: 'receptor-1', detail: { slots: ['receptor'], filename: 'protein.pdb' } },
+        params: { center_x: ' ', pocket_center: { x: 0, y: -1.5, z: 2 } },
+      },
+    ])('passes the result receptor and coordinates to screening', async ({ snapshot, params }) => {
+      vi.mocked(getDesignGenerationResult).mockResolvedValue({
+        status: 'success', project_id: 'p1', outputs: [], inputs: [snapshot],
+      } as never)
+      vi.mocked(getTaskDetail).mockResolvedValue({ data: { inputs: { params } } } as never)
+      vi.mocked(uploadFile).mockResolvedValue({ data: { id: 'file-10' } } as never)
+      const wrapper = await mountResults()
+
+      await wrapper.get('[data-testid="results-send-screening"]').trigger('click')
+      await flushPromises()
+
+      expect(push).toHaveBeenCalledWith({
+        name: 'ScreenConfig',
+        query: {
+          project_id: 'p1', file_id: 'file-10', filename: expect.stringContaining('screening'),
+          receptor_file_id: 'receptor-1', receptor_filename: 'protein.pdb',
+          center_x: '0', center_y: '-1.5', center_z: '2',
         },
       })
     })

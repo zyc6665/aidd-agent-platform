@@ -2304,6 +2304,9 @@ export default {
       loadFailed: '结果加载失败，请稍后重试',
       statusLabel: '任务状态',
       taskFailed: '任务执行失败',
+      inlinePreview: {
+        failureFallback: '任务执行失败，请查看任务详情日志排查原因。'
+      },
       moleculeCount: '共 {count} 个分子',
       peptideCount: '共 {count} 条多肽',
       missingExcludedNotice: ' · {count} 个分子因缺少性质值被筛选排除',
@@ -2422,7 +2425,23 @@ export default {
       },
       columns: {
         toggle: '显示列',
-        title: '勾选需要展示的列'
+        title: '勾选需要展示的列',
+        labels: {
+          mol_index: '分子序号',
+          smiles: 'SMILES',
+          sequence: '序列',
+          score: '评分',
+          molecular_weight: '分子量',
+          logp: '脂水分配系数（LogP）',
+          hbd: '氢键供体数',
+          hba: '氢键受体数',
+          tpsa: '拓扑极性表面积（TPSA）',
+          rotatable_bonds: '可旋转键数',
+          qed: '类药性（QED）',
+          sa_score: '合成可及性评分',
+          lipinski_violations: 'Lipinski 规则违反数',
+          scaffold: '分子骨架'
+        }
       },
       marks: {
         column: '标记',
@@ -2756,6 +2775,8 @@ export default {
       chooseFiles: '选择文件（可多选）',
       clearLigands: '清空配体文件',
       preuploadedLigands: '沿用上游生成的分子文件，提交时直接复用，无需重新上传。',
+      preuploadedReceptorHint: '沿用上游任务的受体文件，提交时直接复用。',
+      receptorHandoffUnavailable: '上游受体文件已不可用或无权访问，请重新上传受体。',
       ligandLibraryHint: '支持一个多分子 SDF；或一个 CSV（含 SMILES 列）；或每个分子一个 SDF/MOL 文件；多个 CSV 会合并。同一批只用一种格式。',
       ligandCountValue: '共 {count} 个分子',
       onlySdfOrCsv: '只支持 SDF、MOL 或 CSV 文件。',
@@ -2794,14 +2815,14 @@ export default {
       workflowSingleVina: '单分子对接 · Vina',
       workflowLibraryGeneric: '配体库虚拟筛选',
       workflowSingleGeneric: '单分子对接',
-      workflowSingleLddm: '单分子对接 · LDDM',
+      workflowSingleLddm: '局部原子重对接 · LDDM（高级）',
       workflowTemplateDock: '模板对接',
       workflowHint: {
         'library-vina': '对一个受体和一组候选配体逐个执行 Vina 对接、阈值过滤与排序。',
         'single-vina': '仅对一个 3D 配体执行 Vina 对接；请使用 SDF/MOL 文件，不支持候选集或批量输入。',
         'library-gnina': '对一个受体和一组候选配体逐个执行 GNINA 对接与 CNN 亲和力打分，并按最优亲和力排序。',
         'single-gnina': '仅对一个 3D 配体执行 GNINA 对接与 CNN 打分；请使用 SDF/MOL 文件，不支持候选集或批量输入。',
-        'single-lddm': '对单个 3D 配体生成口袋结合构象；支持全配体或局部原子重采样，不是配体库筛选。',
+        'single-lddm': '仅用于固定单个 3D 配体骨架、重采样局部柔性基团（也支持全配体扩散采样）；常规对接与批量筛选请使用 GNINA / Vina 或模板对接。',
         'template-dock': '以一个模板配体约束对接姿态：可限定 MCS 母核或按形状叠合，适合已知结合模式的骨架跃迁。'
       },
       dockingEngine: '对接引擎',

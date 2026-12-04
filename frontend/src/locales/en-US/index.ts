@@ -2322,6 +2322,9 @@ export default {
       loadFailed: 'Failed to load results. Please try again later.',
       statusLabel: 'Task status',
       taskFailed: 'Task execution failed',
+      inlinePreview: {
+        failureFallback: 'Task execution failed. Check the task detail logs for diagnostics.'
+      },
       moleculeCount: '{count} molecules',
       peptideCount: '{count} peptides',
       missingExcludedNotice: ' · {count} molecule(s) excluded due to missing property values',
@@ -2440,7 +2443,23 @@ export default {
       },
       columns: {
         toggle: 'Columns',
-        title: 'Choose the columns to display'
+        title: 'Choose the columns to display',
+        labels: {
+          mol_index: 'Molecule index',
+          smiles: 'SMILES',
+          sequence: 'Sequence',
+          score: 'Score',
+          molecular_weight: 'Molecular weight',
+          logp: 'LogP',
+          hbd: 'H-bond donors',
+          hba: 'H-bond acceptors',
+          tpsa: 'Topological polar surface area (TPSA)',
+          rotatable_bonds: 'Rotatable bonds',
+          qed: 'Drug-likeness (QED)',
+          sa_score: 'Synthetic accessibility score',
+          lipinski_violations: 'Lipinski violations',
+          scaffold: 'Scaffold'
+        }
       },
       marks: {
         column: 'Mark',
@@ -2777,6 +2796,8 @@ export default {
       chooseFiles: 'Choose files',
       clearLigands: 'Clear ligand files',
       preuploadedLigands: 'Reusing the molecules produced upstream; no re-upload needed.',
+      preuploadedReceptorHint: 'Reusing the upstream receptor file; no re-upload needed.',
+      receptorHandoffUnavailable: 'The upstream receptor file is no longer available or accessible. Please upload a receptor file again.',
       ligandLibraryHint: 'One multi-molecule SDF; or one CSV with a SMILES column; or one SDF/MOL per molecule; multiple CSV files are merged. Use one format per batch.',
       ligandCountValue: '{count} molecules',
       onlySdfOrCsv: 'Only SDF, MOL or CSV files are supported.',
@@ -2815,14 +2836,14 @@ export default {
       workflowSingleVina: 'Single-ligand docking · Vina',
       workflowLibraryGeneric: 'Ligand-library screening',
       workflowSingleGeneric: 'Single-ligand docking',
-      workflowSingleLddm: 'Single-ligand docking · LDDM',
+      workflowSingleLddm: 'Partial-atom redocking · LDDM (Advanced)',
       workflowTemplateDock: 'Template docking',
       workflowHint: {
         'library-vina': 'Run Vina docking for each ligand against one receptor, then apply score filtering and ranking.',
         'single-vina': 'Dock exactly one 3D ligand with Vina. Use an SDF/MOL file; candidate sets and batches are not supported.',
         'library-gnina': 'Run GNINA docking with CNN affinity scoring for each ligand against one receptor, ranked by best minimized affinity.',
         'single-gnina': 'Dock exactly one 3D ligand with GNINA and CNN scoring. Use an SDF/MOL file; candidate sets and batches are not supported.',
-        'single-lddm': 'Generate a pocket-bound pose for one 3D ligand; supports full-ligand or partial-atom resampling, not library screening.',
+        'single-lddm': 'Advanced mode for fixing a single 3D ligand scaffold and resampling local flexible groups (also supports full-ligand diffusion sampling); use GNINA / Vina or Template docking for standard docking and screening.',
         'template-dock': 'Constrain docking poses with a template ligand: restrict the MCS core or align by shape. Suited to scaffold hopping from a known binding mode.'
       },
       dockingEngine: 'Docking engine',

@@ -472,7 +472,7 @@ def test_run_gnina_uses_timeout_and_logs_partial_output(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode,successes", [("minimize", 0), ("minimize", 1), ("score_only", 1)])
 def test_main_reports_batch_status_and_accepts_pose_input_without_box(
-    tmp_path, monkeypatch, mode, successes
+    tmp_path, monkeypatch, capsys, mode, successes
 ):
     Chem = pytest.importorskip("rdkit.Chem")
     from app.execution.standard_contracts import StandardExecutionResult
@@ -492,20 +492,29 @@ def test_main_reports_batch_status_and_accepts_pose_input_without_box(
     ])
     monkeypatch.setattr(gnina, "prepare_receptor", lambda *_: (work / "receptor.pdbqt", []))
     molecule = Chem.MolFromSmiles("CCO")
-    monkeypatch.setattr(gnina, "load_ligands", lambda *_: [("one", molecule), ("two", molecule)])
+    ligand_count = 6 if not successes else 2
+    monkeypatch.setattr(
+        gnina, "load_ligands", lambda *_: [(f"ligand_{i}", molecule) for i in range(ligand_count)]
+    )
     calls = []
 
     def mock_run(command, log):
         calls.append(command)
         if len(calls) > successes:
-            raise RuntimeError("simulated GNINA failure")
+            raise RuntimeError("simulated GNINA failure\nerror detail")
         if mode == "minimize":
             shutil.copyfile(_flag_value(command, "--ligand"), _flag_value(command, "--out"))
         return "Affinity: -7.42\n"
 
     monkeypatch.setattr(gnina, "run_gnina", mock_run)
     assert gnina.main() == (0 if successes else 1)
-    assert len(calls) == 2
+    assert len(calls) == ligand_count
+    stderr = capsys.readouterr().err
+    diagnostics = [line for line in stderr.splitlines() if line.startswith("gnina batch failed")]
+    assert diagnostics == ([] if successes else [
+        f"gnina batch failed (0/6 docked): ligand_{i}: simulated GNINA failure error detail"
+        for i in range(5)
+    ])
     assert all("--no_gpu" in command for command in calls)
     assert all("--center_x" not in command and "--autobox_ligand" not in command for command in calls)
     report = json.loads((output / "artifacts" / "report.json").read_text(encoding="utf-8"))

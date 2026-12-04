@@ -1,8 +1,14 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
 import ResultVisualizationPanel from './ResultVisualizationPanel.vue'
 import type { Task } from '@/types/models'
+
+const getResultMock = vi.hoisted(() => vi.fn().mockRejectedValue(new Error('not mocked')))
+
+vi.mock('@/api/results', () => ({
+  getResult: getResultMock,
+}))
 
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
@@ -29,8 +35,8 @@ const stubs = {
     template: '<div data-testid="file-preview" :data-kind="previewKind">{{ file.filename }}</div>',
   },
   MoleculeViewer: {
-    props: ['scene'],
-    template: '<div data-testid="molecule-preview" :data-url="scene.entries[scene.entries.length - 1].url" />',
+    props: ['scene', 'mode'],
+    template: '<div data-testid="molecule-preview" :data-mode="mode" :data-entry-count="scene.entries.length" :data-url="scene.entries[scene.entries.length - 1].url" />',
   },
 }
 
@@ -148,5 +154,34 @@ describe('ResultVisualizationPanel', () => {
     await wrapper.get('[data-result-kind="file"]').trigger('click')
 
     expect(wrapper.get('[data-testid="file-preview"]').attributes('data-kind')).toBe('json')
+  })
+
+  it('overlays standard-input receptor with docked ligand SDF in docking complex mode when input_files is empty', async () => {
+    getResultMock.mockResolvedValueOnce({
+      data: {
+        inputs: [
+          { inputRole: 'LIGAND', fileId: 'f-lig', detail: { filename: 'ligs.csv', slots: ['ligand_smiles'] } },
+          { inputRole: 'RECEPTOR', fileId: 'f-rec', detail: { filename: '4yhj.pdb', slots: ['protein_pdb'] } },
+        ],
+      },
+    })
+
+    const wrapper = mount(ResultVisualizationPanel, {
+      props: {
+        task: {
+          ...makeTask([
+            { id: 'pose-1', filename: 'docked_poses.sdf', url: '/api/v1/files/f-poses/download' },
+          ]),
+          input_files: [],
+        },
+      },
+      global: { stubs },
+    })
+
+    await flushPromises()
+
+    const viewer = wrapper.get('[data-testid="molecule-preview"]')
+    expect(viewer.attributes('data-entry-count')).toBe('2')
+    expect(viewer.attributes('data-mode')).toBe('docking')
   })
 })

@@ -31,7 +31,11 @@ const stubs = {
   TaskContextBar: true, ResultDisclaimer: true, FunnelChart: true,
   'a-space': passthrough,
   'a-button': { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
-  'a-alert': true, 'a-empty': true, 'a-row': passthrough, 'a-col': passthrough, 'a-card': passthrough,
+  'a-alert': {
+    props: ['message', 'description', 'type'],
+    template: '<div class="a-alert" :data-type="type"><span class="a-alert-message">{{ message }}</span><span class="a-alert-description">{{ description }}</span></div>',
+  },
+  'a-empty': true, 'a-row': passthrough, 'a-col': passthrough, 'a-card': passthrough,
   'a-table': resultTableStub,
   'a-statistic': true, 'a-tag': true,
   'a-modal': {
@@ -147,6 +151,67 @@ describe('ScreenResult', () => {
     expect(wrapper.find(byTestId('screen-zero-pass-alert')).exists()).toBe(false)
     expect(wrapper.get(byTestId('screen-save-candidates')).attributes('disabled')).toBeUndefined()
     expect(wrapper.findAll(byTestId('screen-view-pose'))).toHaveLength(1)
+  })
+
+  it('shows the failed task error message instead of the generic empty table hint', async () => {
+    loadMoleculeTable.mockRejectedValue(new Error('screening.result.empty'))
+    getTaskDetail.mockResolvedValue({
+      data: { id: 'task-1', project_id: 'p1', status: 'failure', error_message: 'GNINA exited with code 1' }
+    })
+
+    const wrapper = mountResult()
+    await flushPromises()
+
+    const failure = wrapper.get(byTestId('screen-task-failure'))
+    expect(failure.text()).toContain('design.results.taskFailed')
+    expect(failure.text()).toContain('GNINA exited with code 1')
+    expect(wrapper.find(byTestId('screen-result-empty')).exists()).toBe(false)
+    expect(wrapper.find(byTestId('screen-result-error')).exists()).toBe(false)
+  })
+
+  it('falls back to a failure hint when the failed task has no error_message', async () => {
+    mockRows([])
+    getTaskDetail.mockResolvedValue({
+      data: { id: 'task-1', project_id: 'p1', status: 'failed', error_message: '' }
+    })
+
+    const wrapper = mountResult()
+    await flushPromises()
+
+    const failure = wrapper.get(byTestId('screen-task-failure'))
+    expect(failure.text()).toContain('design.results.taskFailed')
+    expect(failure.text()).toContain('design.results.inlinePreview.failureFallback')
+  })
+
+  it('keeps only the first error line and truncates long failure messages', async () => {
+    mockRows([])
+    const firstLine = `E ${'x'.repeat(300)}`
+    getTaskDetail.mockResolvedValue({
+      data: {
+        id: 'task-1',
+        project_id: 'p1',
+        status: 'failure',
+        error_message: `${firstLine}\n  File "/srv/private/runner.py", line 9`
+      }
+    })
+
+    const wrapper = mountResult()
+    await flushPromises()
+
+    const description = wrapper.get(byTestId('screen-task-failure')).find('.a-alert-description').text()
+    expect(description).toBe(`${firstLine.slice(0, 240)}…`)
+    expect(description).not.toContain('/srv/private/runner.py')
+  })
+
+  it('still shows the normal empty state for a successful task without results', async () => {
+    mockRows([])
+    getTaskDetail.mockResolvedValue({ data: { id: 'task-1', project_id: 'p1', status: 'success' } })
+
+    const wrapper = mountResult()
+    await flushPromises()
+
+    expect(wrapper.find(byTestId('screen-task-failure')).exists()).toBe(false)
+    expect(wrapper.find(byTestId('screen-result-empty')).exists()).toBe(true)
   })
 
   it('shows and exports GNINA columns from result headers and saves minimized affinity', async () => {

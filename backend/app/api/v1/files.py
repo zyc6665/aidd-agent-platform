@@ -5,7 +5,7 @@ import hashlib
 import re
 from pathlib import Path
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, status
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, File, Query, status
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, case, or_
@@ -17,7 +17,7 @@ from app.common.time import utcnow
 from app.database.session import get_db
 from app.models.users import User
 from app.models.files import File as FileModel, FileSourceType
-from app.models.projects import ProjectMember
+from app.models.projects import Project, ProjectMember
 from app.auth.dependencies import get_current_user, get_current_user_optional
 from app.schemas.files import (
     FileResponse as FileSchema,
@@ -108,10 +108,24 @@ async def upload_file(
     file: UploadFile = File(...),
     is_public: bool = False,
     expires_hours: Optional[int] = None,
+    project_id: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """上传文件"""
+    normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
+    if normalized_project_id is not None:
+        project_exists = await db.get(Project, normalized_project_id) is not None
+        if current_user.role == "admin":
+            if not project_exists:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="项目不存在")
+        elif not project_exists or not await _project_member_exists(
+            db, normalized_project_id, current_user.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="无权向该项目上传文件",
+            )
     max_size = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     filename = Path(file.filename or "upload").name
     staged_path, file_size, sha256, header = await stream_upload(
@@ -122,10 +136,14 @@ async def upload_file(
     try:
         validate_upload_content(filename, header)
 
+        if normalized_project_id is not None:
+            scope_filters = (FileModel.project_id == normalized_project_id,)
+        else:
+            scope_filters = (FileModel.project_id.is_(None), FileModel.owner_id == current_user.id)
         result = await db.execute(
             select(FileModel).where(
                 FileModel.sha256 == sha256,
-                FileModel.owner_id == current_user.id,
+                *scope_filters,
                 FileModel.deleted_at.is_(None),
                 or_(FileModel.is_corrupted.is_(False), FileModel.is_corrupted.is_(None)),
                 (FileModel.expires_at.is_(None)) |
@@ -162,6 +180,7 @@ async def upload_file(
             content_type=file.content_type,
             source_type=FileSourceType.UPLOAD,
             owner_id=current_user.id,
+            project_id=normalized_project_id,
             size_bytes=file_size,
             sha256=sha256,
             is_public=is_public,

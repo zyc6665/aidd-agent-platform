@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import AppPageHeader from '@/components/common/AppPageHeader.vue'
-import { uploadFile } from '@/api/files'
+import { getFileDetail, uploadFile } from '@/api/files'
 import { submitToolTask } from '@/api/screening'
 import ModelParameterForm, { type ParameterFieldOverride } from '@/components/design/ModelParameterForm.vue'
 import FragmentSketchModal from '@/components/design/FragmentSketchModal.vue'
@@ -133,6 +133,12 @@ const projectId = computed(() => {
   const paramId = route.params?.projectId
   return typeof paramId === 'string' ? paramId : ''
 })
+
+/** 上传到当前项目：带上 project_id，避免后端按项目归属校验时报 422。 */
+function uploadScreenFile(file: File) {
+  const project = projectId.value
+  return project ? uploadFile(file, { project_id: project }) : uploadFile(file)
+}
 const projects = ref<ResearchProject[]>([])
 const projectOptions = computed(() => projects.value.map(item => ({ label: item.name, value: item.id })))
 const receptorSource = ref<'upload' | 'project'>('upload')
@@ -150,6 +156,18 @@ const inlineText = ref('')
 const inlineParsed = computed(() => parseInlineSmiles(inlineText.value))
 const preuploadedLigandFileId = ref('')
 const preuploadedLigandFilename = ref('')
+const preuploadedReceptorFileId = ref('')
+const receptorHandoffChecking = ref(false)
+const receptorHandoffUnavailable = ref(false)
+const receptorHandoffSequence = useRequestSequence()
+
+/** 任何本地替换或项目切换都要让在途的上游受体校验失效，避免旧响应回写。 */
+function resetReceptorHandoffState(): void {
+  receptorHandoffSequence.invalidate()
+  receptorHandoffChecking.value = false
+  receptorHandoffUnavailable.value = false
+}
+
 const targetOptions = computed(() => targets.value.map(item => ({ label: item.name, value: item.id })))
 const proteinOptions = computed(() => proteins.value.map(item => ({ label: item.name, value: item.id })))
 const structureOptions = computed(() => structures.value.filter(item => Boolean(item.prepared_file_id || item.structure_file_id)).map(item => ({ label: structureOptionLabel(item), value: item.id })))
@@ -171,17 +189,23 @@ function handleProjectChange(value: unknown): void {
   delete query.center_x
   delete query.center_y
   delete query.center_z
+  delete query.receptor_file_id
+  delete query.receptor_filename
   if (next) query.project_id = next
   else delete query.project_id
   if (next !== projectId.value) {
     preuploadedLigandFileId.value = ''
     preuploadedLigandFilename.value = ''
+    preuploadedReceptorFileId.value = ''
+    resetReceptorHandoffState()
+    preuploadedCenter.value = null
     candidateSetId.value = ''
     ligandSource.value = 'upload'
     appliedHandoffKey = `${String(query.candidate_set_id ?? '')}|${String(query.file_id ?? '')}|${String(
       query.filename ?? ''
     )}|${next}`
     appliedTargetHandoffKey = `${next}|||||`
+    appliedReceptorHandoffKey = `${next}||||||||`
     pendingPocketHandoff = null
     targetHandoffSequence.invalidate()
     clearVinaPocket()
@@ -219,9 +243,13 @@ watch(
     if (oldId && id !== oldId) {
       preuploadedLigandFileId.value = ''
       preuploadedLigandFilename.value = ''
+      preuploadedReceptorFileId.value = ''
+      resetReceptorHandoffState()
+      preuploadedCenter.value = null
       candidateSetId.value = ''
       ligandSource.value = 'upload'
       appliedHandoffKey = getHandoffKey()
+      appliedReceptorHandoffKey = ''
       pendingPocketHandoff = null
       targetHandoffSequence.invalidate()
       clearVinaPocket()
@@ -322,6 +350,85 @@ function parseQueryCoord(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+let applyingReceptorHandoff = false
+let appliedReceptorHandoffKey = ''
+
+async function validateReceptorHandoff(fileId: string): Promise<void> {
+  const seq = receptorHandoffSequence.next()
+  receptorHandoffChecking.value = true
+  receptorHandoffUnavailable.value = false
+  try {
+    await getFileDetail(fileId)
+    if (!receptorHandoffSequence.isCurrent(seq) || preuploadedReceptorFileId.value !== fileId) return
+    receptorHandoffChecking.value = false
+  } catch {
+    if (!receptorHandoffSequence.isCurrent(seq) || preuploadedReceptorFileId.value !== fileId) return
+    receptorHandoffChecking.value = false
+    receptorHandoffUnavailable.value = true
+    preuploadedReceptorFileId.value = ''
+    receptorName.value = ''
+  }
+}
+
+/**
+ * 接收分子生成结果页透传的受体与口袋中心：
+ * - 有 receptor_file_id 且没有 structure_id 时，直接复用上游文件，不再重复上传；
+ * - 三轴坐标齐全且没有 pocket_id 覆盖时，回填 Vina/GNINA 对接中心。
+ */
+function applyReceptorQueryHandoff(): void {
+  const key = [
+    projectId.value,
+    String(route.query.receptor_file_id ?? ''),
+    String(route.query.receptor_filename ?? ''),
+    String(route.query.structure_id ?? ''),
+    String(route.query.pocket_id ?? ''),
+    String(route.query.center_x ?? ''),
+    String(route.query.center_y ?? ''),
+    String(route.query.center_z ?? '')
+  ].join('|')
+  if (key === appliedReceptorHandoffKey) return
+  appliedReceptorHandoffKey = key
+
+  const receptorFileId =
+    typeof route.query.receptor_file_id === 'string' ? route.query.receptor_file_id.trim() : ''
+  const receptorFilename =
+    typeof route.query.receptor_filename === 'string' ? route.query.receptor_filename.trim() : ''
+  const structureId = typeof route.query.structure_id === 'string' ? route.query.structure_id.trim() : ''
+  const pocketId = typeof route.query.pocket_id === 'string' ? route.query.pocket_id.trim() : ''
+  const cx = parseQueryCoord(route.query.center_x)
+  const cy = parseQueryCoord(route.query.center_y)
+  const cz = parseQueryCoord(route.query.center_z)
+  const center = cx !== null && cy !== null && cz !== null ? { x: cx, y: cy, z: cz } : null
+
+  applyingReceptorHandoff = true
+  try {
+    if (receptorFileId && !structureId) {
+      resetReceptorHandoffState()
+      preuploadedReceptorFileId.value = receptorFileId
+      receptorFile.value = null
+      parsedReceptorFile = null
+      detectedHetatm.value = null
+      receptorSource.value = 'upload'
+      receptorName.value = receptorFilename
+      void validateReceptorHandoff(receptorFileId)
+    }
+    if (center) {
+      preuploadedCenter.value = center
+      if (!pocketId) {
+        vinaPocketId.value = undefined
+        vinaPocketCoordinates.x = center.x
+        vinaPocketCoordinates.y = center.y
+        vinaPocketCoordinates.z = center.z
+        if (isLddmDock.value) {
+          void nextTick().then(() => dockPocketPanelRef.value?.setCoordinates(center))
+        }
+      }
+    }
+  } finally {
+    applyingReceptorHandoff = false
+  }
+}
+
 async function applyTargetQueryHandoff(): Promise<void> {
   const targetId = typeof route.query.target_id === 'string' ? route.query.target_id.trim() : ''
   const proteinId = typeof route.query.protein_id === 'string' ? route.query.protein_id.trim() : ''
@@ -379,6 +486,7 @@ async function applyTargetQueryHandoff(): Promise<void> {
   }
 
   if (center) {
+    preuploadedCenter.value = center
     vinaPocketId.value = undefined
     vinaPocketCoordinates.x = center.x
     vinaPocketCoordinates.y = center.y
@@ -392,10 +500,12 @@ async function applyTargetQueryHandoff(): Promise<void> {
 
 watch(() => route.query, () => {
   applyQueryHandoff()
+  applyReceptorQueryHandoff()
   void nextTick().then(() => applyTargetQueryHandoff())
 })
 onMounted(() => {
   applyQueryHandoff()
+  applyReceptorQueryHandoff()
   void applyTargetQueryHandoff()
   void loadProjects()
 })
@@ -407,7 +517,15 @@ const dockHetatmCoordsApplied = ref(false)
 const receptorSequence = useRequestSequence()
 let parsedReceptorFile: File | null = null
 
+// 必须同步 flush：applyReceptorQueryHandoff 会在同一个 tick 内同时设置
+// receptorSource='upload' 和 preuploadedReceptorFileId；同步触发才能让
+// applyingReceptorHandoff 守卫在 watcher 清空上游文件之前生效。
 watch(receptorSource, (mode, prevMode) => {
+  if (!applyingReceptorHandoff) {
+    preuploadedReceptorFileId.value = ''
+    resetReceptorHandoffState()
+    if (mode === 'project') preuploadedCenter.value = null
+  }
   if (mode === 'project' && prevMode === 'upload') {
     detectedHetatm.value = null
     if (dockHetatmCoordsApplied.value) {
@@ -430,6 +548,8 @@ const vinaPocketBounds = { min: -999.999, max: 9999.999 }
 const vinaPocketCoordinates = reactive<Record<(typeof vinaPocketAxes)[number], number | null>>({ x: null, y: null, z: null })
 const vinaPocketOptions = ref<PocketSummary[]>([])
 const vinaPocketId = ref<string>()
+/** 上游透传的口袋中心；口袋选择/口袋文件上传优先，且不能被受体 watcher 误清。 */
+const preuploadedCenter = ref<{ x: number; y: number; z: number } | null>(null)
 const canEncodePocketCoordinate = (value: number | null): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= vinaPocketBounds.min && value <= vinaPocketBounds.max
 const vinaPocketValues = computed(() => vinaPocketAxes.map(axis => vinaPocketCoordinates[axis]))
@@ -453,6 +573,7 @@ function clearVinaPocket(): void {
 }
 
 function applyVinaPocket(id: string | undefined): void {
+  preuploadedCenter.value = null
   const center = vinaPocketOptions.value.find(pocket => pocket.id === id)?.center
   clearVinaPocket()
   vinaPocketId.value = id
@@ -460,8 +581,14 @@ function applyVinaPocket(id: string | undefined): void {
 }
 
 watch([receptorSource, selectedStructureId, receptorFile], async ([source, structureId]) => {
+  const handoffCenter = source === 'upload' ? preuploadedCenter.value : null
   clearVinaPocket()
   vinaPocketOptions.value = []
+  if (handoffCenter) {
+    vinaPocketCoordinates.x = handoffCenter.x
+    vinaPocketCoordinates.y = handoffCenter.y
+    vinaPocketCoordinates.z = handoffCenter.z
+  }
   const seq = vinaPocketSequence.next()
   if (source !== 'project' || !structureId) return
   try {
@@ -702,10 +829,13 @@ const canSubmit = computed(() => {
   const usesProjectAssets =
     receptorSource.value === 'project' || (!isLddmDock.value && ligandSource.value === 'candidate')
   if (usesProjectAssets && !projectId.value) return false
+  if (receptorSource.value === 'upload' && (receptorHandoffChecking.value || receptorHandoffUnavailable.value)) {
+    return false
+  }
   const receptorReady =
     receptorSource.value === 'project'
       ? Boolean(selectedStructureFileId.value)
-      : Boolean(receptorFile.value)
+      : Boolean(receptorFile.value || preuploadedReceptorFileId.value)
   if (!receptorReady) return false
   if (isLddmDock.value) {
     if (dockLigandParsing.value || dockPocketState.value.parsing || dockLigandError.value) return false
@@ -733,6 +863,8 @@ function fileStem(name: string): string {
 
 async function handleReceptorUpload(file: File): Promise<boolean> {
   const seq = receptorSequence.next()
+  preuploadedReceptorFileId.value = ''
+  resetReceptorHandoffState()
   receptorFile.value = file
   receptorName.value = file.name
   parsedReceptorFile = file
@@ -756,6 +888,7 @@ async function handleReceptorUpload(file: File): Promise<boolean> {
 }
 
 function handlePocketUpload(file: File): boolean {
+  preuploadedCenter.value = null
   clearVinaPocket()
   const seq = pocketUploadSequence.next()
   pocketFile.value = file
@@ -1031,7 +1164,7 @@ async function handleSubmit(): Promise<void> {
     if (receptorSource.value === 'project') {
       if (!projectId.value) { formError.value = t('screening.config.needProject'); return }
       if (!selectedStructureFileId.value) { formError.value = t('screening.config.needStructure'); return }
-    } else if (!receptorFile.value) {
+    } else if (!receptorFile.value && !preuploadedReceptorFileId.value) {
       formError.value = t('screening.config.needReceptor')
       return
     }
@@ -1068,17 +1201,18 @@ async function handleSubmit(): Promise<void> {
       uploads.protein_pdb =
         receptorSource.value === 'project'
           ? selectedStructureFileId.value
-          : (await uploadFile(receptorFile.value as File)).data.id
+          : preuploadedReceptorFileId.value ||
+            (await uploadScreenFile(receptorFile.value as File)).data.id
       uploads.fragment_sdf = dockLigandUpload.value
-        ? (await uploadFile(dockLigandUpload.value)).data.id
+        ? (await uploadScreenFile(dockLigandUpload.value)).data.id
         : ligandIdFallback
       const refLigandUpload = dockPocketState.value.refLigandUpload
       if (dockPocketState.value.mode === 'ref_ligand' && refLigandUpload && supportsRefLigand) {
-        uploads.ref_ligand = (await uploadFile(refLigandUpload)).data.id
+        uploads.ref_ligand = (await uploadScreenFile(refLigandUpload)).data.id
       }
       const dockPocketFile = dockPocketState.value.pocketFile
       if (dockPocketState.value.mode === 'pocket_file' && dockPocketFile && supportsPocket) {
-        uploads.pocket = (await uploadFile(dockPocketFile)).data.id
+        uploads.pocket = (await uploadScreenFile(dockPocketFile)).data.id
       }
 
       const task = await submitToolTask({
@@ -1135,6 +1269,7 @@ async function handleSubmit(): Promise<void> {
     receptorSource: receptorSource.value,
     receptorFile: receptorFile.value,
     receptorFileId: selectedStructureFileId.value,
+    preuploadedReceptorFileId: receptorSource.value === 'upload' ? preuploadedReceptorFileId.value : '',
     projectId: projectId.value,
     ligandSource: ligandSource.value,
     candidateSetId: candidateSetId.value,
@@ -1152,7 +1287,7 @@ async function handleSubmit(): Promise<void> {
   if (snapshot.receptorSource === 'project') {
     if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
     if (!snapshot.receptorFileId) { formError.value = t('screening.config.needStructure'); return }
-  } else if (!snapshot.receptorFile) { formError.value = t('screening.config.needReceptor'); return }
+  } else if (!snapshot.receptorFile && !snapshot.preuploadedReceptorFileId) { formError.value = t('screening.config.needReceptor'); return }
   if (snapshot.ligandSource === 'candidate') {
     if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
     if (!snapshot.candidateSetId) { formError.value = t('screening.config.needCandidateSet'); return }
@@ -1166,17 +1301,17 @@ async function handleSubmit(): Promise<void> {
   try {
     const uploads: Record<string, string> = {}
     if (snapshot.receptorSource === 'project') uploads.protein_pdb = snapshot.receptorFileId
-    else uploads.protein_pdb = (await uploadFile(snapshot.receptorFile as File)).data.id
+    else uploads.protein_pdb = snapshot.preuploadedReceptorFileId || (await uploadScreenFile(snapshot.receptorFile as File)).data.id
     if (snapshot.ligandSource === 'candidate') {
       const exported = await exportCandidateSet(snapshot.candidateSetId)
       if (!exported.data.file_id) throw new Error(t('screening.config.candidateSetExportFailed'))
       uploads.ligand_smiles = exported.data.file_id
     } else if (snapshot.preuploadedFileId) uploads.ligand_smiles = snapshot.preuploadedFileId
-    else if (snapshot.ligandSource === 'inline') uploads.ligand_smiles = (await uploadFile(buildInlineSmilesFile(snapshot.inlineRows, 'inline_smiles.csv'))).data.id
-    else if (snapshot.format === 'csv') uploads.ligand_smiles = (await uploadFile(await buildCsvPayload(snapshot.files))).data.id
-    else uploads.ligand_sdf = (await uploadFile(await buildSdfPayload(snapshot.files))).data.id
-    if (snapshot.pocketFile) uploads.binding_pocket = (await uploadFile(snapshot.pocketFile)).data.id
-    if (snapshot.templateFile) uploads.template_ligand = (await uploadFile(snapshot.templateFile)).data.id
+    else if (snapshot.ligandSource === 'inline') uploads.ligand_smiles = (await uploadScreenFile(buildInlineSmilesFile(snapshot.inlineRows, 'inline_smiles.csv'))).data.id
+    else if (snapshot.format === 'csv') uploads.ligand_smiles = (await uploadScreenFile(await buildCsvPayload(snapshot.files))).data.id
+    else uploads.ligand_sdf = (await uploadScreenFile(await buildSdfPayload(snapshot.files))).data.id
+    if (snapshot.pocketFile) uploads.binding_pocket = (await uploadScreenFile(snapshot.pocketFile)).data.id
+    if (snapshot.templateFile) uploads.template_ligand = (await uploadScreenFile(snapshot.templateFile)).data.id
     const task = await submitToolTask({ toolSlug: snapshot.slug, projectId: snapshot.projectId || undefined, name: `${t('screening.config.screeningTaskName')} ${new Date().toISOString().slice(0, 10)}`, params: snapshot.params, standardInputUploads: uploads })
     vinaMemory.persist({ ...snapshot.params })
     message.success(t('screening.config.success'))
@@ -1315,6 +1450,21 @@ const visibleParamFields = computed(() =>
               <a-button>{{ t('screening.config.chooseFile') }}</a-button>
             </a-upload>
             <span v-if="receptorName" class="screen-config__file">{{ receptorName }}</span>
+            <p
+              v-if="preuploadedReceptorFileId"
+              class="screen-config__hint"
+              data-testid="screen-config-preuploaded-receptor"
+            >
+              {{ t('screening.config.preuploadedReceptorHint') }}
+            </p>
+            <a-alert
+              v-if="receptorHandoffUnavailable"
+              type="warning"
+              show-icon
+              class="screen-config__handoff-warning"
+              data-testid="screen-config-receptor-unavailable"
+              :message="t('screening.config.receptorHandoffUnavailable')"
+            />
             <div v-if="isLddmDock && detectedHetatm" class="screen-config__hetatm" data-testid="screen-dock-hetatm-banner">
               <span>{{ t('design.molecule.hetatmDetected', { count: detectedHetatm.pointCount }) }}</span>
               <a-button
