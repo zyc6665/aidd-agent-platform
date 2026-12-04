@@ -37,7 +37,7 @@ const stubs = {
   },
   'a-empty': true, 'a-row': passthrough, 'a-col': passthrough, 'a-card': passthrough,
   'a-table': resultTableStub,
-  'a-statistic': true, 'a-tag': true,
+  'a-statistic': true, 'a-tag': { template: '<span class="a-tag"><slot /></span>' },
   'a-modal': {
     props: ['open'], emits: ['ok'],
     template: '<div v-if="open"><slot /><button @click="$emit(\'ok\')" data-testid="confirm-save">OK</button></div>',
@@ -128,6 +128,32 @@ describe('ScreenResult', () => {
     await wrapper.get(byTestId('screen-send-admet')).trigger('click')
     await flushPromises()
     expect(uploadMoleculeHandoff).toHaveBeenCalledExactlyOnceWith([{ smiles: 'CCO', moleculeId: 'm1' }], 'screening-task-1-admet.csv')
+  })
+
+  it('deduplicates one molecule with three passing poses when saving candidates and sending to ADMET', async () => {
+    mockRows([
+      { ...passed, __rowKey: '0', rank: '1', ligand_uid: '1', pose_id: '1#pose1', pose_index: '1', stage_docked: 'true' },
+      { ...passed, __rowKey: '1', rank: '2', ligand_uid: '1', pose_id: '1#pose2', pose_index: '2', stage_docked: 'true' },
+      { ...passed, __rowKey: '2', rank: '3', ligand_uid: '1', pose_id: '1#pose3', pose_index: '3', stage_docked: 'true' },
+    ])
+    vi.mocked(createCandidate).mockResolvedValue({ data: { id: 'pose-c1' } } as never)
+    vi.mocked(createCandidateSet).mockResolvedValue({ data: { id: 'pose-set' } } as never)
+    vi.mocked(uploadMoleculeHandoff).mockResolvedValue({ file_id: 'f-pose', filename: 'screening-task-1-admet.csv' })
+    const wrapper = mountResult()
+    await flushPromises()
+
+    await wrapper.get(byTestId('screen-save-candidates')).trigger('click')
+    await wrapper.get(byTestId('confirm-save')).trigger('click')
+    await flushPromises()
+    expect(createCandidate).toHaveBeenCalledTimes(1)
+    expect(addCandidateSetItems).toHaveBeenCalledWith('pose-set', { candidate_ids: ['pose-c1'] })
+
+    await wrapper.get(byTestId('screen-send-admet')).trigger('click')
+    await flushPromises()
+    expect(uploadMoleculeHandoff).toHaveBeenCalledTimes(1)
+    const handoff = vi.mocked(uploadMoleculeHandoff).mock.calls[0]![0]
+    expect(handoff).toHaveLength(1)
+    expect(handoff[0]!.smiles).toBe('CCO')
   })
 
   it('offers a pose button only for passing rows with a positive integer rank', async () => {
@@ -228,5 +254,19 @@ describe('ScreenResult', () => {
     await wrapper.get(byTestId('confirm-save')).trigger('click')
     await flushPromises()
     expect(createCandidate).toHaveBeenCalledWith('p1', expect.objectContaining({ design_score: -8.4 }))
+  })
+
+  it('renders "-" instead of eliminated tag when an optional stage column is empty', async () => {
+    mockRows([
+      { ...passed, minimized_affinity: '-7.3', stage_docked: 'true', stage_core_rmsd: '' },
+      { ...failed, minimized_affinity: '-5.0', stage_docked: 'true', stage_core_rmsd: 'false' },
+    ])
+    const wrapper = mountResult()
+    await flushPromises()
+    expect(wrapper.findAll(byTestId('screen-stage-na'))).toHaveLength(1)
+    expect(wrapper.get(byTestId('screen-stage-na')).text()).toBe('-')
+    const tags = wrapper.findAll('.a-tag').map(node => node.text())
+    expect(tags).toContain('screening.result.yes')
+    expect(tags).toContain('screening.result.no')
   })
 })

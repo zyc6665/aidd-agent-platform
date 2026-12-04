@@ -132,6 +132,7 @@ def test_gnina_template_loads_and_declares_required_inputs():
         "cnn_scoring",
         "exhaustiveness",
         "n_poses",
+        "output_poses",
         "box_size",
         "autobox_add",
         "template_mode",
@@ -143,6 +144,9 @@ def test_gnina_template_loads_and_declares_required_inputs():
     ):
         assert key in properties
     assert properties["mode"]["enum"] == ["dock", "template_dock", "minimize", "score_only"]
+    assert properties["output_poses"]["type"] == "string"
+    assert properties["output_poses"]["enum"] == ["best", "all"]
+    assert properties["output_poses"]["default"] == "best"
 
     # P1-3：box_size 是标量（不再是与 Vina 1.0 一样的 [x,y,z] 数组），
     # 并与 tool-package/frontend 的 10~40 Å 口径一致。

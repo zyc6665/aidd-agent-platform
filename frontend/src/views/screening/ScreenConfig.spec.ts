@@ -34,6 +34,7 @@ const GNINA_SCHEMA_KEYS = [
   'template_num_confs',
   'seed',
   'device',
+  'output_poses',
   'center_x',
   'center_y',
   'center_z'
@@ -51,6 +52,7 @@ const GNINA_ONLY_PARAM_KEYS = [
   'template_num_confs',
   'cnn_scoring',
   'device',
+  'output_poses',
   'autobox_add'
 ]
 
@@ -1065,6 +1067,7 @@ describe('ScreenConfig input sources', () => {
       'exhaustiveness',
       'mode',
       'n_poses',
+      'output_poses',
       'seed'
     ])
     expect(payload.params.mode).toBe('dock')
@@ -1078,6 +1081,45 @@ describe('ScreenConfig input sources', () => {
     for (const key of Object.keys(payload.params)) {
       expect(GNINA_SCHEMA_KEYS).toContain(key)
     }
+  })
+
+  it('defaults GNINA output_poses by workflow and preserves manual selection', async () => {
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { outputPoses: string }
+    const workflowGroup = () => wrapper.findAllComponents(ARadioGroupStub)[0]!
+    const outputSelect = () => wrapper.find('[data-testid="screening-gnina-output-poses"]')
+    const warning = () => wrapper.find('[data-testid="screening-output-poses-all-warning"]')
+
+    expect(vm.outputPoses).toBe('best')
+    expect(warning().exists()).toBe(false)
+
+    workflowGroup().vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+    expect(vm.outputPoses).toBe('all')
+
+    workflowGroup().vm.$emit('update:value', 'library-vina')
+    await flushPromises()
+    expect(vm.outputPoses).toBe('best')
+
+    await outputSelect().setValue('all')
+    await flushPromises()
+    expect(warning().exists()).toBe(true)
+    expect(warning().text()).toContain('screening.config.outputPosesAllLibraryHint')
+
+    workflowGroup().vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+    expect(vm.outputPoses).toBe('all')
+    workflowGroup().vm.$emit('update:value', 'library-vina')
+    await flushPromises()
+    expect(vm.outputPoses).toBe('all')
   })
 
   it('GNINA dock 缺少对接中心时禁用提交并提示，handleSubmit 也会兜底', async () => {
@@ -1228,6 +1270,7 @@ describe('ScreenConfig input sources', () => {
       'max_core_rmsd',
       'mode',
       'n_poses',
+      'output_poses',
       'seed',
       'template_mode',
       'template_num_confs'

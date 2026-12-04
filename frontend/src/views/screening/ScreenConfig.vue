@@ -27,6 +27,7 @@ import {
   type DockingEngine,
   type GninaCnnScoring,
   type GninaDevice,
+  type GninaOutputPoses,
   type TemplateDockMode
 } from '@/types/screening'
 import { LDDM_GENERATION_TOOL_SLUG } from '@/types/design'
@@ -97,6 +98,8 @@ const maxCoreRmsd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.max_core_rmsd)
 const templateNumConfs = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.template_num_confs)
 const cnnScoring = ref<GninaCnnScoring>(TEMPLATE_DOCK_DEFAULTS.cnn_scoring)
 const gninaDevice = ref<GninaDevice>(TEMPLATE_DOCK_DEFAULTS.device)
+const outputPoses = ref<GninaOutputPoses>(TEMPLATE_DOCK_DEFAULTS.output_poses)
+const outputPosesTouched = ref(false)
 const autoboxAdd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.autobox_add)
 const templateModeOptions = computed(() => [
   { label: t('screening.config.templateModeMcs'), value: 'mcs' },
@@ -113,6 +116,15 @@ const deviceOptions = computed(() => [
   { label: t('screening.config.deviceGpu'), value: 'gpu' },
   { label: t('screening.config.deviceCpu'), value: 'cpu' }
 ])
+const outputPosesOptions = computed(() => [
+  { label: t('screening.config.outputPosesBest'), value: 'best' },
+  { label: t('screening.config.outputPosesAll'), value: 'all' }
+])
+
+watch(workflowMode, nextMode => {
+  if (outputPosesTouched.value) return
+  outputPoses.value = nextMode === 'single-vina' ? 'all' : 'best'
+}, { immediate: true })
 const templateParamsValid = computed(() =>
   typeof maxCoreRmsd.value === 'number' &&
   Number.isFinite(maxCoreRmsd.value) &&
@@ -1128,7 +1140,7 @@ const GNINA_SHARED_PARAM_KEYS = ['box_size', 'exhaustiveness', 'n_poses', 'seed'
 
 /**
  * 只提交 gnina-docking `parameters_schema` 允许的键（该 schema 为 additionalProperties: false）：
- * mode / cnn_scoring / box_size / exhaustiveness / n_poses / seed / device，
+ * mode / cnn_scoring / output_poses / box_size / exhaustiveness / n_poses / seed / device，
  * template_dock 另加 template_mode / core_smarts / max_core_rmsd / template_num_confs / autobox_add，
  * 填写了口袋中心时再加 center_x / center_y / center_z。
  */
@@ -1138,6 +1150,7 @@ function buildGninaParams(): ParameterValues {
   submission.mode = isTemplateDock.value ? 'template_dock' : 'dock'
   submission.cnn_scoring = cnnScoring.value
   submission.device = gninaDevice.value
+  submission.output_poses = outputPoses.value
   if (isTemplateDock.value) {
     submission.template_mode = templateMode.value
     if (coreSmarts.value.trim()) submission.core_smarts = coreSmarts.value.trim()
@@ -1841,6 +1854,25 @@ const visibleParamFields = computed(() =>
                     <p class="screen-config__hint">{{ t('screening.config.deviceHint') }}</p>
                   </a-form-item>
                 </a-col>
+                <a-col :xs="24" :sm="12">
+                  <a-form-item :label="t('screening.config.outputPoses')">
+                    <a-select
+                      v-model:value="outputPoses"
+                      :options="outputPosesOptions"
+                      :disabled="submitting"
+                      data-testid="screening-gnina-output-poses"
+                      @change="outputPosesTouched = true"
+                    />
+                    <p class="screen-config__hint">{{ t('screening.config.outputPosesHint') }}</p>
+                    <p
+                      v-if="workflowMode === 'library-vina' && outputPoses === 'all'"
+                      class="screen-config__hint screen-config__hint--warning"
+                      data-testid="screening-output-poses-all-warning"
+                    >
+                      {{ t('screening.config.outputPosesAllLibraryHint') }}
+                    </p>
+                  </a-form-item>
+                </a-col>
                 <a-col v-if="isTemplateDock" :xs="24" :sm="12">
                   <a-form-item :label="t('screening.config.autoboxAdd')">
                     <a-input-number
@@ -2048,6 +2080,10 @@ const visibleParamFields = computed(() =>
 .screen-config__hint {
   margin: 8px 0 0;
   color: var(--ant-color-text-secondary, var(--theme-text-secondary));
+}
+
+.screen-config__hint--warning {
+  color: var(--ant-color-warning-text, var(--theme-warning-text, #ad6800));
 }
 
 .screen-config__rules {

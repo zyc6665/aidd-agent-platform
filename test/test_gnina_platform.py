@@ -878,3 +878,123 @@ def test_main_template_dock_shape_leaves_stage_core_rmsd_blank(tmp_path, monkeyp
     assert rows[0]["stage_docked"] == "true"
     assert rows[0]["stage_core_rmsd"] == ""
     assert rows[0]["passes"] == "true"
+
+
+@pytest.fixture
+def run_all_poses(tmp_path, monkeypatch):
+    from app.execution.standard_contracts import StandardExecutionResult
+
+    Chem = pytest.importorskip("rdkit.Chem")
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    _receptor_pdb(inputs / "protein.pdb")
+    (inputs / "manifest.json").write_text(json.dumps([
+        {"name": "protein_pdb", "path": "input/protein.pdb"},
+        {"name": "ligand_smiles", "path": "input/ligand_smiles.csv"},
+    ]), encoding="utf-8")
+    output = tmp_path / "output"
+    work = tmp_path / "work"
+    params = tmp_path / "params.json"
+    monkeypatch.setattr(sys, "argv", [
+        "gnina_platform.py", "--input-dir", str(inputs), "--work-dir", str(work),
+        "--output-dir", str(output), "--params-json", str(params),
+    ])
+    monkeypatch.setattr(gnina, "prepare_receptor", lambda *_: (work / "receptor.pdbqt", []))
+
+    def run(ligand_records, *, n_poses=3, affinities=(-6.2, -7.4), exit_code=0):
+        (inputs / "ligand_smiles.csv").write_text(
+            "molecule_id,smiles\n" + ligand_records, encoding="utf-8"
+        )
+        params.write_text(json.dumps({"params": {
+            "mode": "minimize", "n_poses": n_poses, "output_poses": "all", "device": "cpu",
+        }}), encoding="utf-8")
+        requested_pose_counts = []
+
+        def mock_run(command, log):
+            requested_pose_counts.append(int(_flag_value(command, "--num_modes")))
+            ligand = Chem.SDMolSupplier(_flag_value(command, "--ligand"))[0]
+            candidates = []
+            for affinity in affinities:
+                pose = Chem.Mol(ligand)
+                pose.SetProp("minimizedAffinity", str(affinity))
+                candidates.append(pose)
+            gnina.write_sdf(candidates, Path(_flag_value(command, "--out")))
+            return ""
+
+        monkeypatch.setattr(gnina, "run_gnina", mock_run)
+        assert gnina.main() == exit_code
+        assert requested_pose_counts == [max(1, n_poses)] * len(ligand_records.splitlines())
+        artifacts = output / "artifacts"
+        poses_path = artifacts / "docked_poses.sdf"
+        poses = list(Chem.SDMolSupplier(str(poses_path))) if poses_path.stat().st_size else []
+        with (artifacts / "docking_results.csv").open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            assert reader.fieldnames[:4] == ["molecule_id", "ligand_uid", "pose_id", "pose_index"]
+            rows = list(reader)
+        report = json.loads((artifacts / "report.json").read_text(encoding="utf-8"))
+        result = StandardExecutionResult.model_validate_json((output / "result.json").read_bytes())
+        return poses, rows, report, result.metrics
+
+    return run
+
+
+def test_main_output_poses_all_keeps_multiple_poses_per_ligand(run_all_poses):
+    poses, rows, report, metrics = run_all_poses("molA,CCO\n")
+    assert len(poses) == 2
+    assert [p.GetProp("_Name") for p in poses] == ["molA#pose1", "molA#pose2"]
+    assert [p.GetProp("pose_index") for p in poses] == ["1", "2"]
+    assert [p.GetProp("molecule_id") for p in poses] == ["molA", "molA"]
+    assert [p.GetProp("ligand_uid") for p in poses] == ["1", "1"]
+    assert [r["ligand_uid"] for r in rows] == ["1", "1"]
+    assert [(r["molecule_id"], r["pose_id"], r["pose_index"], r["rank"], r["minimized_affinity"]) for r in rows] == [
+        ("molA", "molA#pose1", "1", "1", "-7.400"),
+        ("molA", "molA#pose2", "2", "2", "-6.200"),
+    ]
+    expected = {"num_ligands": 1, "input_count": 1, "docked_count": 1, "kept_count": 1, "pose_count": 2}
+    assert report["summary"] == expected
+    assert {key: metrics[key] for key in expected} == expected
+
+
+def test_main_output_poses_all_distinguishes_duplicate_molecule_ids(run_all_poses):
+    from rdkit import Chem
+
+    poses, rows, report, metrics = run_all_poses("dup,CCO\ndup,CC\n")
+    assert [Chem.MolToSmiles(pose) for pose in poses] == ["CCO", "CCO", "CC", "CC"]
+    keys = ("molecule_id", "ligand_uid", "pose_index")
+    expected = [("dup", "1", "1"), ("dup", "1", "2"), ("dup", "2", "1"), ("dup", "2", "2")]
+    assert [tuple(row[key] for key in keys) for row in rows] == expected
+    assert [tuple(pose.GetProp(key) for key in keys) for pose in poses] == expected
+    pose_ids = [row["pose_id"] for row in rows]
+    assert len(set(pose_ids)) == 4
+    assert [pose.GetProp("pose_id") for pose in poses] == pose_ids
+    assert metrics["num_ligands"] == report["summary"]["num_ligands"] == 2
+    assert metrics["pose_count"] == report["summary"]["pose_count"] == 4
+
+
+@pytest.mark.parametrize("n_poses, expected_scores", [(2, [-7.4, -6.2]), (0, [-7.4])])
+def test_main_output_poses_all_caps_ranked_poses(run_all_poses, n_poses, expected_scores):
+    poses, rows, report, metrics = run_all_poses("molA,CCO\n", n_poses=n_poses, affinities=(-5.0, -6.2, -7.4))
+    assert [float(pose.GetProp("minimizedAffinity")) for pose in poses] == expected_scores
+    assert [float(row["minimized_affinity"]) for row in rows] == expected_scores
+    assert all(row["num_poses"] == "3" for row in rows)
+    assert metrics["pose_count"] == report["summary"]["pose_count"] == len(expected_scores)
+
+
+def test_main_output_poses_all_discards_partial_pose_rows(run_all_poses, monkeypatch):
+    original_ranked_records = gnina._ranked_records
+
+    def ranked_records(*args, **kwargs):
+        records = original_ranked_records(*args, **kwargs)
+        records[1]["mol"] = object()  # Fail while annotating the second pose.
+        return records
+
+    monkeypatch.setattr(gnina, "_ranked_records", ranked_records)
+    poses, rows, report, metrics = run_all_poses("molA,CCO\n", exit_code=1)
+    assert poses == []
+    assert len(rows) == 1
+    assert rows[0]["ligand_uid"] == "1"
+    assert rows[0]["passes"] == "false"
+    assert "SetProp" in rows[0]["error"]
+    expected = {"num_ligands": 1, "input_count": 1, "docked_count": 1, "kept_count": 0, "pose_count": 0}
+    assert report["summary"] == expected
+    assert {key: metrics[key] for key in expected} == expected

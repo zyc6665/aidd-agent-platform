@@ -6,6 +6,8 @@
  * 配置页不再做「预估掉队数字」，只展示真实执行规则。
  */
 
+import { rowMoleculeKey } from './molecule-key'
+
 export type FunnelStageKey = 'input' | 'pharmacophore' | 'docking' | 'cutoff' | 'coreRmsd' | 'kept' | 'docked'
 
 export interface FunnelStage {
@@ -26,13 +28,15 @@ export function funnelFromRankedRows(rows: Array<Record<string, string>>): Funne
   const total = rows.length
   const gnina = rows.some(row => 'stage_docked' in row || 'minimized_affinity' in row) && !rows.some(row => 'stage_pharmacophore' in row)
   if (gnina) {
+    // GNINA `output_poses="all"` 每个构象一行：漏斗按分子去重，避免 1 个分子 × 9 个构象被算成 9 个分子。
+    const input = countUniqueMolecules(rows)
     const hasCoreRmsd = rows.some(row => Boolean(row.stage_core_rmsd?.trim()))
-    const docked = rows.filter(row => isTruthyFlag(row.stage_docked)).length
-    const core = rows.filter(row => isTruthyFlag(row.stage_core_rmsd)).length
-    const kept = rows.filter(row => isTruthyFlag(row.passes)).length
+    const docked = countUniqueMolecules(rows, row => isTruthyFlag(row.stage_docked))
+    const core = countUniqueMolecules(rows, row => isTruthyFlag(row.stage_core_rmsd))
+    const kept = countUniqueMolecules(rows, row => isTruthyFlag(row.passes))
     return hasCoreRmsd
-      ? [{ key: 'input', remaining: total }, { key: 'docked', remaining: docked }, { key: 'coreRmsd', remaining: core }, { key: 'kept', remaining: kept }]
-      : [{ key: 'input', remaining: total }, { key: 'docked', remaining: docked }, { key: 'kept', remaining: kept }]
+      ? [{ key: 'input', remaining: input }, { key: 'docked', remaining: docked }, { key: 'coreRmsd', remaining: core }, { key: 'kept', remaining: kept }]
+      : [{ key: 'input', remaining: input }, { key: 'docked', remaining: docked }, { key: 'kept', remaining: kept }]
   }
   const afterPharmacophore = rows.filter(row => isTruthyFlag(row.stage_pharmacophore)).length
   const afterDocking = rows.filter(row => isTruthyFlag(row.stage_docking)).length
@@ -51,4 +55,20 @@ export function funnelFromRankedRows(rows: Array<Record<string, string>>): Funne
 /** 统计 passes 为真的行数（最终保留数量）。 */
 export function countPasses(rows: Array<Record<string, string>>): number {
   return rows.filter(row => isTruthyFlag(row.passes)).length
+}
+
+/** 统计通过过滤的**唯一分子**数（GNINA 多构象模式下同一分子只算一次）。 */
+export function countUniquePassingMolecules(rows: Array<Record<string, string>>): number {
+  return countUniqueMolecules(rows, row => isTruthyFlag(row.passes))
+}
+
+function countUniqueMolecules(
+  rows: Array<Record<string, string>>,
+  predicate: (row: Record<string, string>, index: number) => boolean = () => true
+): number {
+  const keys = new Set<string>()
+  rows.forEach((row, index) => {
+    if (predicate(row, index)) keys.add(rowMoleculeKey(row, index))
+  })
+  return keys.size
 }

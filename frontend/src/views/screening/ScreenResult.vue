@@ -6,7 +6,8 @@ import { message } from 'ant-design-vue'
 import AppPageHeader from '@/components/common/AppPageHeader.vue'
 import TaskContextBar from '@/components/tasks/TaskContextBar.vue'
 import FunnelChart from './FunnelChart.vue'
-import { countPasses, funnelFromRankedRows, isTruthyFlag } from './funnel'
+import { countPasses, countUniquePassingMolecules, funnelFromRankedRows, isTruthyFlag } from './funnel'
+import { rowMoleculeKey } from './molecule-key'
 import type { FunnelStageKey } from './funnel'
 import { loadMoleculeTable } from '@/views/predict/molecule-table'
 import { downloadCsv } from '@/views/predict/csv-export'
@@ -55,7 +56,16 @@ const handoffRows = computed(() => {
   const eligible = selectedRowKeys.value.length
     ? passedRows.value.filter(row => selectedRowKeys.value.includes(rowStableKey(row)))
     : passedRows.value
-  return eligible.slice(0, MAX_SAVE_CANDIDATES)
+  // output_poses="all" 时一个分子可能有多个通过构象：保存候选 / 送 ADMET 只保留首个通过构象。
+  const seenMolecules = new Set<string>()
+  return eligible
+    .filter((row, index) => {
+      const key = rowMoleculeKey(row, index)
+      if (seenMolecules.has(key)) return false
+      seenMolecules.add(key)
+      return true
+    })
+    .slice(0, MAX_SAVE_CANDIDATES)
 })
 const saveScopeText = computed(() => selectedRowKeys.value.length
   ? t('screening.result.saveSelectedScope', { count: handoffRows.value.length, total: selectedRowKeys.value.length })
@@ -139,7 +149,7 @@ async function sendToMd(): Promise<void> {
     await router.push({ path: '/md', query })
   } finally { mdBusy.value = false }
 }
-const NUMERIC_KEYS = ['pharmacophore_features', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank']
+const NUMERIC_KEYS = ['pharmacophore_features', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank', 'pose_index']
 const isGnina = ref(false)
 const rankedColumns = computed(() => isGnina.value ? GNINA_RANKED_COLUMNS : SCREENING_RANKED_COLUMNS)
 function columnTitle(key: string): string {
@@ -162,7 +172,7 @@ const tableColumns = computed(() => [
 ])
 const exportColumns = computed(() => rankedColumns.value.map(key => ({ key, title: columnTitle(key) })))
 const funnelStages = computed(() => funnelFromRankedRows(rows.value))
-const keptCount = computed(() => countPasses(rows.value))
+const keptCount = computed(() => isGnina.value ? countUniquePassingMolecules(rows.value) : countPasses(rows.value))
 const stageLabels = computed<Record<FunnelStageKey, string>>(() => ({
   input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'), coreRmsd: t('screening.result.stageCoreRmsd'), docked: t('screening.result.stageDocked'),
   docking: t('screening.result.stageDocking'), cutoff: t('screening.result.stageCutoff'), kept: t('screening.result.stageKept')
@@ -251,7 +261,8 @@ watch(taskId, () => { void load() }, { immediate: true })
               <span v-else>{{ t('screening.result.poseNotExported') }}</span>
             </template>
             <template v-else-if="column.key === 'passes' || isStageColumn(column.key)">
-              <a-tag :color="isTruthyFlag(record[column.key]) ? 'green' : 'default'">{{ isTruthyFlag(record[column.key]) ? t('screening.result.yes') : t('screening.result.no') }}</a-tag>
+              <span v-if="isStageColumn(column.key) && !(record[column.key] ?? '').trim()" data-testid="screen-stage-na">-</span>
+              <a-tag v-else :color="isTruthyFlag(record[column.key]) ? 'green' : 'default'">{{ isTruthyFlag(record[column.key]) ? t('screening.result.yes') : t('screening.result.no') }}</a-tag>
             </template>
           </template>
         </a-table>

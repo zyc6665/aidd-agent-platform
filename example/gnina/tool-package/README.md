@@ -3,7 +3,7 @@
 把 GNINA 1.3（CNN 打分的 AutoDock Vina 分支）封装为平台标准 `ToolPackage v2` 交付包。
 
 - 标准输入：`protein_pdb`（`protein_structure@1`，必填）、`ligand_sdf` / `ligand_smiles`（二选一）、`binding_pocket`（可选）、`template_ligand`（可选）
-- 标准输出：`docking_results`（`molecule_table@1`）、`docked_poses`（`ligand_structure@1`，每个配体一条最优构象）、`report`（`run_report@1`）
+- 标准输出：`docking_results`（`molecule_table@1`）、`docked_poses`（`ligand_structure@1`，默认每个配体一条最优构象）、`report`（`run_report@1`）
 - 运行形态：`k8s_job`，`gnina` 可执行文件与依赖全部随镜像打包，运行期不联网、不下载权重。
 
 ## 运行模式
@@ -34,7 +34,8 @@
 |---|---|---|
 | `cnn_scoring` | `rescore` | `rescore` / `refinement` / `all` / `none` |
 | `exhaustiveness` | `8` | 越大越充分，耗时近似线性 |
-| `n_poses` | `9` | 每配体输出构象数 |
+| `n_poses` | `9` | 每个配体的候选构象数上限 |
+| `output_poses` | `best` | `best` 仅导出每个配体的最优构象，`all` 导出通过过滤的候选构象，每个配体最多 `n_poses` 条 |
 | `box_size` | `22` | 显式中心/口袋中心开盒边长（Å） |
 | `autobox_add` | `4.0` | 模板配体自动开盒外扩（Å） |
 | `max_core_rmsd` | `2.0` | `template_dock` 母核 RMSD 上限（Å） |
@@ -66,7 +67,9 @@ GNINA 把打分写在输出 SDF 的属性里，适配器同时兼容大小写与
 
 若两者都拿不到分数，该配体记为 `no_pose_after_filtering` 并写入 `docking_results.csv` 的 `error` 列，批次继续——单个配体失败不会拖垮整批筛选。
 
-`docking_results.csv` 列：`molecule_id, smiles, mode, minimized_affinity, cnn_score, cnn_affinity, core_rmsd, num_poses, stage_docked, stage_core_rmsd, rank, passes, error`。
+`docking_results.csv` 包含 `molecule_id, ligand_uid, pose_id, pose_index, smiles, mode, minimized_affinity, cnn_score, cnn_affinity, core_rmsd, num_poses, stage_docked, stage_core_rmsd, rank, passes, error`。
+
+`ligand_uid` 按输入配体顺序从 1 编号，同一配体的所有构象共用该编号。`pose_index` 在每个配体内从 1 编号，`pose_id` 在整个批次内唯一。这三个字段也写入 SDF。报告中的 `input_count`、`docked_count` 和 `kept_count` 按配体统计，`pose_count` 统计导出的构象数。
 
 ## 离线合规与镜像替换
 

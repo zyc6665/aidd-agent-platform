@@ -3,6 +3,7 @@ import {
   dockingPosesFromCsv,
   findUniquePoseByTitle,
   pickReceptorFromResultInputs,
+  poseMoleculeGroupKey,
   resolveDockingPose,
   sortDockingPoseCatalog,
 } from './docking-poses'
@@ -30,12 +31,12 @@ describe('docking pose catalog helpers', () => {
   })
   it('resolves duplicate molecule_ids via disambiguated pose_id and falls back by ordinal for legacy SDFs', () => {
     const withPoseId = dockingPosesFromCsv(
-      'molecule_id,pose_id,smiles,rank,passes,minimized_affinity\ndup,dup#1,CCO,2,true,-5.0\ndup,,CC,,false,\ndup,dup#3,CCC,1,true,-7.0',
+      'molecule_id,pose_id,pose_index,smiles,rank,passes,minimized_affinity\ndup,dup#1,1,CCO,2,true,-5.0\ndup,,,CC,,false,\ndup,dup#3,2,CCC,1,true,-7.0',
       ['dup#1', 'dup#3']
     )
     expect(withPoseId).toMatchObject([
-      { pose_id: 'dup#1', rank: 2, __recordIndex: 0 },
-      { pose_id: 'dup#3', rank: 1, __recordIndex: 1 },
+      { pose_id: 'dup#1', molecule_id: 'dup', pose_index: 1, rank: 2, __recordIndex: 0 },
+      { pose_id: 'dup#3', molecule_id: 'dup', pose_index: 2, rank: 1, __recordIndex: 1 },
     ])
     const catalog = sortDockingPoseCatalog(withPoseId)
     expect(resolveDockingPose(catalog, 'pose-1')?.pose.pose_id).toBe('dup#3')
@@ -49,6 +50,35 @@ describe('docking pose catalog helpers', () => {
       { pose_id: 'dup', rank: 2, __recordIndex: 0 },
       { pose_id: 'dup', rank: 1, __recordIndex: 1 },
     ])
+  })
+  it('keeps best-mode rows with duplicate molecule_id in separate molecule groups', () => {
+    const poses = dockingPosesFromCsv(
+      'molecule_id,pose_id,pose_index,ligand_uid,smiles,rank,passes,minimized_affinity\n' +
+        'duplicate,duplicate,1,1,CCO,2,true,-5.0\n' +
+        'duplicate,duplicate#2,1,2,CCC,1,true,-7.0',
+      ['duplicate', 'duplicate#2']
+    )
+    expect(poses).toMatchObject([
+      { molecule_id: 'duplicate', pose_id: 'duplicate', ligand_uid: '1' },
+      { molecule_id: 'duplicate', pose_id: 'duplicate#2', ligand_uid: '2' },
+    ])
+    const [first, second] = poses
+    expect(poseMoleculeGroupKey(first!)).toBe('1')
+    expect(poseMoleculeGroupKey(second!)).toBe('2')
+    expect(poseMoleculeGroupKey(first!)).not.toBe(poseMoleculeGroupKey(second!))
+    const siblings = poses.filter(pose => poseMoleculeGroupKey(pose) === poseMoleculeGroupKey(first!))
+    expect(siblings).toHaveLength(1)
+    expect(new Set(poses.map(poseMoleculeGroupKey)).size).toBe(2)
+
+    const withoutUid = dockingPosesFromCsv(
+      'molecule_id,pose_id,pose_index,smiles,rank,passes,minimized_affinity\n' +
+        'duplicate,duplicate,1,CCO,2,true,-5.0\n' +
+        'duplicate,duplicate#2,1,CCC,1,true,-7.0',
+      ['duplicate', 'duplicate#2']
+    )
+    expect(poseMoleculeGroupKey(withoutUid[0]!)).toBe('duplicate')
+    expect(poseMoleculeGroupKey(withoutUid[1]!)).toBe('duplicate#2')
+    expect(new Set(withoutUid.map(poseMoleculeGroupKey)).size).toBe(2)
   })
   it('resolves receptor download URL and filename from standard result inputs', () => {
     expect(pickReceptorFromResultInputs([

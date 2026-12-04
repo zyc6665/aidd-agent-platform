@@ -1134,13 +1134,16 @@ def run_gnina(command: List[str], log_path: Path) -> str:
     return log_text
 
 
-def _best_record(
+OUTPUT_POSE_MODES = ("best", "all")
+
+
+def _ranked_records(
     records: List[Dict[str, Any]],
     *,
     template_mol=None,
     core_smarts: Optional[str] = None,
     max_core_rmsd: float = 2.0,
-) -> Optional[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:
     passing: List[Dict[str, Any]] = []
     for record in records:
         rmsd = None
@@ -1150,16 +1153,14 @@ def _best_record(
             if rmsd is None or rmsd > max_core_rmsd:
                 continue
         passing.append(record)
-    if not passing:
-        return None
-    return min(
-        passing,
+    passing.sort(
         key=lambda item: (
             item.get("minimized_affinity")
             if item.get("minimized_affinity") is not None
             else math.inf
         ),
     )
+    return passing
 
 
 def _format_score(value: Optional[float]) -> str:
@@ -1215,6 +1216,12 @@ def main() -> int:
             f"unsupported cnn_scoring: {cnn_scoring} "
             f"(expected one of {', '.join(CNN_SCORING_MODES)})"
         )
+    output_poses = str(param("output_poses", "best")).strip().lower()
+    if output_poses not in OUTPUT_POSE_MODES:
+        raise SystemExit(
+            f"unsupported output_poses: {output_poses} "
+            f"(expected one of {', '.join(OUTPUT_POSE_MODES)})"
+        )
     template_mode = str(param("template_mode", "mcs")).strip().lower()
     if template_mode not in TEMPLATE_MODES:
         raise SystemExit(
@@ -1223,7 +1230,7 @@ def main() -> int:
     box_size = float(param("box_size", 22.0))
     autobox_add = float(param("autobox_add", 4.0))
     exhaustiveness = int(param("exhaustiveness", 8))
-    n_poses = int(param("n_poses", 9))
+    n_poses = max(1, int(param("n_poses", 9)))
     seed = int(param("seed", 42))
     template_num_confs = max(1, int(param("template_num_confs", 10)))
     max_core_rmsd = float(param("max_core_rmsd", 2.0))
@@ -1272,12 +1279,18 @@ def main() -> int:
     cpu_count = max(1, os.cpu_count() or 1) if no_gpu else None
 
     rows: List[Dict[str, Any]] = []
-    kept_poses: Dict[int, Any] = {}
+    kept_poses: List[Tuple[int, Any, int, int]] = []  # (row_idx_in_rows, pose_mol, ligand_index, pose_index)
+    ligand_id_counts: Dict[str, int] = {}
+    for _mol_id, _mol in ligands:
+        ligand_id_counts[str(_mol_id)] = ligand_id_counts.get(str(_mol_id), 0) + 1
 
     for index, (molecule_id, molecule) in enumerate(ligands, start=1):
+        ligand_uid = str(index)
         row: Dict[str, Any] = {
             "molecule_id": molecule_id,
+            "ligand_uid": ligand_uid,
             "pose_id": "",
+            "pose_index": "",
             "smiles": smiles_of(molecule),
             "mode": mode,
             "minimized_affinity": "",
@@ -1341,57 +1354,77 @@ def main() -> int:
                 records = [{"mol": prepared}]
             _apply_stdout_fallback(records, stdout_scores)
 
-            best = _best_record(
+            ranked = _ranked_records(
                 records,
                 template_mol=template_mol if mode == "template_dock" else None,
                 core_smarts=filter_core if mode == "template_dock" else None,
                 max_core_rmsd=max_core_rmsd,
             )
             row["num_poses"] = len(records)
-            row["stage_docked"] = _flag(best is not None)
+            row["stage_docked"] = _flag(bool(ranked))
             if mode == "template_dock" and filter_core is not None:
-                row["stage_core_rmsd"] = _flag(best is not None)
-            if best is None:
+                row["stage_core_rmsd"] = _flag(bool(ranked))
+            if not ranked:
                 row["error"] = "no_pose_after_filtering"
                 rows.append(row)
                 continue
 
-            row["minimized_affinity"] = _format_score(best.get("minimized_affinity"))
-            row["cnn_score"] = _format_score(best.get("cnn_score"))
-            row["cnn_affinity"] = _format_score(best.get("cnn_affinity"))
-            if best.get("core_rmsd") is not None:
-                row["core_rmsd"] = f"{best['core_rmsd']:.3f}"
-            pose_mol = best["mol"]
-            pose_mol.SetProp("_Name", molecule_id)
-            pose_mol.SetProp("molecule_id", molecule_id)
-            pose_mol.SetProp("mode", mode)
-            if best.get("minimized_affinity") is not None:
-                pose_mol.SetProp("minimizedAffinity", f"{best['minimized_affinity']:.3f}")
-            if best.get("cnn_score") is not None:
-                pose_mol.SetProp("CNNscore", f"{best['cnn_score']:.3f}")
-            if best.get("cnn_affinity") is not None:
-                pose_mol.SetProp("CNNaffinity", f"{best['cnn_affinity']:.3f}")
-            if best.get("core_rmsd") is not None:
-                pose_mol.SetProp("core_rmsd", f"{best['core_rmsd']:.3f}")
-            kept_poses[index] = pose_mol
-            row["passes"] = "true"
+            selected = ranked[:n_poses] if output_poses == "all" else ranked[:1]
+            ligand_pose_rows: List[Dict[str, Any]] = []
+            ligand_kept_poses: List[Tuple[int, Any, int, int]] = []
+            for pose_idx, candidate in enumerate(selected, start=1):
+                pose_row = dict(row)
+                pose_row["pose_index"] = pose_idx
+                pose_row["minimized_affinity"] = _format_score(candidate.get("minimized_affinity"))
+                pose_row["cnn_score"] = _format_score(candidate.get("cnn_score"))
+                pose_row["cnn_affinity"] = _format_score(candidate.get("cnn_affinity"))
+                if candidate.get("core_rmsd") is not None:
+                    pose_row["core_rmsd"] = f"{candidate['core_rmsd']:.3f}"
+                pose_mol = candidate["mol"]
+                pose_mol.SetProp("_Name", molecule_id)
+                pose_mol.SetProp("molecule_id", molecule_id)
+                pose_mol.SetProp("ligand_uid", ligand_uid)
+                pose_mol.SetProp("pose_index", str(pose_idx))
+                pose_mol.SetProp("mode", mode)
+                if candidate.get("minimized_affinity") is not None:
+                    pose_mol.SetProp("minimizedAffinity", f"{candidate['minimized_affinity']:.3f}")
+                if candidate.get("cnn_score") is not None:
+                    pose_mol.SetProp("CNNscore", f"{candidate['cnn_score']:.3f}")
+                if candidate.get("cnn_affinity") is not None:
+                    pose_mol.SetProp("CNNaffinity", f"{candidate['cnn_affinity']:.3f}")
+                if candidate.get("core_rmsd") is not None:
+                    pose_mol.SetProp("core_rmsd", f"{candidate['core_rmsd']:.3f}")
+                pose_row["passes"] = "true"
+                row_pos = len(rows) + len(ligand_pose_rows)
+                ligand_pose_rows.append(pose_row)
+                ligand_kept_poses.append((row_pos, pose_mol, index, pose_idx))
         except Exception as exc:  # keep the batch alive; expose the failure per ligand
             row["error"] = str(exc)[:500]
-        rows.append(row)
+            rows.append(row)
+        else:
+            rows.extend(ligand_pose_rows)
+            kept_poses.extend(ligand_kept_poses)
 
-    # Assign a unique pose_id per kept pose so 3D viewers can resolve duplicate molecule_ids.
+    # Assign a unique pose_id per kept pose so 3D viewers can resolve duplicate molecule_ids and multi-pose runs.
     kept_id_counts: Dict[str, int] = {}
-    for index in kept_poses:
-        mol_id = str(rows[index - 1]["molecule_id"])
+    for row_pos, _pose_mol, _lig_idx, _pose_idx in kept_poses:
+        mol_id = str(rows[row_pos]["molecule_id"])
         kept_id_counts[mol_id] = kept_id_counts.get(mol_id, 0) + 1
     used_pose_ids: set[str] = set()
-    for index, pose_mol in kept_poses.items():
-        row = rows[index - 1]
+    for row_pos, pose_mol, lig_idx, pose_idx in kept_poses:
+        row = rows[row_pos]
         mol_id = str(row["molecule_id"])
-        pose_id = mol_id if kept_id_counts.get(mol_id, 0) == 1 else f"{mol_id}#{index}"
+        if kept_id_counts.get(mol_id, 0) == 1:
+            pose_id = mol_id
+        elif output_poses == "all" and ligand_id_counts.get(mol_id, 0) == 1:
+            pose_id = f"{mol_id}#pose{pose_idx}"
+        elif output_poses == "all":
+            pose_id = f"{mol_id}#{lig_idx}_pose{pose_idx}"
+        else:
+            pose_id = f"{mol_id}#{lig_idx}"
         suffix = 2
         while pose_id in used_pose_ids:
-            pose_id = f"{mol_id}#{index}_{suffix}"
+            pose_id = f"{mol_id}#{lig_idx}_{suffix}"
             suffix += 1
         used_pose_ids.add(pose_id)
         row["pose_id"] = pose_id
@@ -1403,12 +1436,12 @@ def main() -> int:
 
     pose_writer = Chem.SDWriter(str(poses_path))
     try:
-        # Preserve input order even when multiple rows share a molecule ID.
-        for index, pose_mol in kept_poses.items():
+        # Preserve input order even when multiple rows share a molecule ID or emit multiple poses.
+        for row_pos, pose_mol, _lig_idx, _pose_idx in kept_poses:
             try:
                 pose_writer.write(pose_mol)
             except Exception as exc:  # 单条构象写失败不应丢掉整批结果
-                row = rows[index - 1]
+                row = rows[row_pos]
                 row["error"] = f"pose_write_failed: {exc}"[:500]
                 row["passes"] = "false"
                 row["pose_id"] = ""
@@ -1417,22 +1450,31 @@ def main() -> int:
     if not poses_path.is_file():
         poses_path.write_text("", encoding="utf-8")
 
-    docked_rows = [row for row in rows if row["passes"] == "true"]
-    docked_rows.sort(
+    kept_rows = [row for row in rows if row["passes"] == "true"]
+    kept_rows.sort(
         key=lambda row: float(row["minimized_affinity"])
         if row["minimized_affinity"] != ""
         else math.inf
     )
-    for rank, row in enumerate(docked_rows, start=1):
+    for rank, row in enumerate(kept_rows, start=1):
         row["rank"] = rank
-    docked_count = len(docked_rows)
-    status = "succeeded" if docked_count else "failed"
+    kept_poses = [pose for pose in kept_poses if rows[pose[0]]["passes"] == "true"]
+    counts = {
+        "num_ligands": len(ligands),
+        "input_count": len(ligands),
+        "docked_count": len({row["ligand_uid"] for row in rows if row["stage_docked"] == "true"}),
+        "kept_count": len({row["ligand_uid"] for row in kept_rows}),
+        "pose_count": len(kept_poses),
+    }
+    status = "succeeded" if counts["kept_count"] else "failed"
     box_source = box.source if box else None
 
     table_path = output_dir / "artifacts" / "docking_results.csv"
     fieldnames = [
         "molecule_id",
+        "ligand_uid",
         "pose_id",
+        "pose_index",
         "smiles",
         "mode",
         "minimized_affinity",
@@ -1453,11 +1495,11 @@ def main() -> int:
 
     affinities = [
         float(row["minimized_affinity"])
-        for row in docked_rows
+        for row in kept_rows
         if row["minimized_affinity"] != ""
     ]
     cnn_scores = [
-        float(row["cnn_score"]) for row in docked_rows if row["cnn_score"] != ""
+        float(row["cnn_score"]) for row in kept_rows if row["cnn_score"] != ""
     ]
     metadata_path = output_dir / "artifacts" / "metadata.json"
     write_json(
@@ -1479,6 +1521,7 @@ def main() -> int:
             "cnn_scoring": cnn_scoring,
             "exhaustiveness": exhaustiveness,
             "n_poses": n_poses,
+            "output_poses": output_poses,
             "seed": seed,
             "device": device,
             "no_gpu": no_gpu,
@@ -1495,9 +1538,8 @@ def main() -> int:
             "source_task_id": args.task_id,
             "tool": "gnina",
             "status": status,
-            "num_ligands": len(rows),
-            "docked_count": docked_count,
-            "kept_count": docked_count,
+            **counts,
+            "summary": counts,
             "box_source": box_source,
             "best_minimized_affinity": min(affinities) if affinities else None,
             "best_cnn_score": max(cnn_scores) if cnn_scores else None,
@@ -1505,6 +1547,7 @@ def main() -> int:
             "cnn_scoring": cnn_scoring,
             "exhaustiveness": exhaustiveness,
             "n_poses": n_poses,
+            "output_poses": output_poses,
             "seed": seed,
             "device": device,
             "no_gpu": no_gpu,
@@ -1536,22 +1579,19 @@ def main() -> int:
             },
         },
         "metrics": {
-            "num_ligands": len(rows),
-            "input_count": len(rows),
-            "docked_count": docked_count,
-            "kept_count": docked_count,
+            **counts,
             "best_minimized_affinity": min(affinities) if affinities else None,
             "best_cnn_score": max(cnn_scores) if cnn_scores else None,
             "box_source": box_source,
         },
     }
     write_json(output_dir / "result.json", result)
-    if docked_count:
+    if counts["kept_count"]:
         return 0
     for row in rows[:5]:
         molecule_id = " ".join(str(row["molecule_id"]).split())
         error = " ".join(str(row["error"]).split()) or "unknown failure"
-        print(f"gnina batch failed (0/{len(rows)} docked): {molecule_id}: {error}", file=sys.stderr)
+        print(f"gnina batch failed (0/{len(ligands)} docked): {molecule_id}: {error}", file=sys.stderr)
     return 1
 
 

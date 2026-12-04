@@ -8,7 +8,7 @@ export const VINA_TOOL_SLUG = 'autodock-vina-docking'
 export const GNINA_TOOL_SLUG = 'gnina-docking'
 
 export const GNINA_RANKED_COLUMNS = [
-  'molecule_id', 'smiles', 'mode', 'minimized_affinity', 'cnn_score', 'cnn_affinity',
+  'molecule_id', 'pose_id', 'pose_index', 'smiles', 'mode', 'minimized_affinity', 'cnn_score', 'cnn_affinity',
   'core_rmsd', 'num_poses', 'stage_docked', 'stage_core_rmsd', 'rank', 'passes', 'error'
 ] as const
 
@@ -24,6 +24,9 @@ export type GninaCnnScoring = 'rescore' | 'refinement' | 'all' | 'none'
 /** GNINA 设备模式；非 CUDA 环境会自动或按 `cpu` 走 `--no_gpu`。 */
 export type GninaDevice = 'auto' | 'gpu' | 'cpu'
 
+/** GNINA 输出构象策略：best 仅保留最优 Top-1；all 保留全部通过过滤的候选构象（最多 n_poses 个）。 */
+export type GninaOutputPoses = 'best' | 'all'
+
 /** 模板对接与 GNINA 参数（与后端契约完全一致的默认值）。 */
 export interface TemplateDockParams {
   template_mode: TemplateDockMode
@@ -33,6 +36,7 @@ export interface TemplateDockParams {
   cnn_scoring: GninaCnnScoring
   autobox_add: number
   device: GninaDevice
+  output_poses: GninaOutputPoses
 }
 
 export const TEMPLATE_DOCK_DEFAULTS: TemplateDockParams = {
@@ -42,7 +46,8 @@ export const TEMPLATE_DOCK_DEFAULTS: TemplateDockParams = {
   template_num_confs: 10,
   cnn_scoring: 'rescore',
   autobox_add: 4.0,
-  device: 'auto'
+  device: 'auto',
+  output_poses: 'best'
 }
 
 /** 模板对接 / GNINA 参数的取值范围（用于表单控件与校验）。 */
@@ -112,6 +117,8 @@ export const SCREENING_RANKED_COLUMNS = [
 /** ranked 列 → i18n 文案键（位于 screening.result.* / screening.detail.*）。 */
 export const SCREENING_RANKED_COLUMN_I18N: Record<string, string> = {
   molecule_id: 'colMoleculeId',
+  pose_id: 'colPoseId',
+  pose_index: 'colPoseIndex',
   smiles: 'colSmiles',
   pharmacophore_features: 'colChemicalFeatures',
   stage_pharmacophore: 'stageChemicalFeatures',
@@ -142,6 +149,9 @@ export interface PoseInteraction {
 
 export interface PoseMetadata {
   pose_id: string
+  molecule_id?: string
+  ligand_uid?: string
+  pose_index?: number
   ligand_smiles?: string
   rank: number
   docking_score: number

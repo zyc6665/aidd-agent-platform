@@ -1,6 +1,28 @@
 import type { PoseMetadata, PosesMetadata } from '@/types/screening'
 import { parseCsvPreview } from '@/domain/tasks/csv-result'
 
+export interface DockingPoseMeta {
+  pose_id: string
+  molecule_id?: string
+  ligand_uid?: string
+  pose_index?: number
+}
+
+const POSE_SUFFIX = /^(.+)#pose\d+$/i
+
+/**
+ * Molecule identity for sibling-pose grouping. Falls back to `pose_id`, never
+ * `molecule_id`: best-mode rows can legitimately share `molecule_id` while
+ * `pose_id` stays unique, and grouping by `molecule_id` would falsely pair them.
+ */
+export function poseMoleculeGroupKey(pose: DockingPoseMeta): string {
+  const ligandUid = pose.ligand_uid?.trim()
+  if (ligandUid) return ligandUid
+  const poseId = pose.pose_id.trim()
+  const prefixed = POSE_SUFFIX.exec(poseId)
+  return prefixed?.[1] || poseId
+}
+
 export function dockingPosesFromCsv(csvText: string, sdfTitles: readonly string[]): PoseMetadata[] {
   const { rows } = parseCsvPreview(csvText)
   const passing = rows.flatMap(row => {
@@ -11,9 +33,15 @@ export function dockingPosesFromCsv(csvText: string, sdfTitles: readonly string[
   const canFallbackByOrder = passing.length > 0 && passing.length === sdfTitles.length
   return passing.map(({ row, rank }, ordinal) => {
     const poseId = (row.pose_id || row.molecule_id || `pose-${rank}`).trim()
+    const moleculeId = (row.molecule_id || row.pose_id || `pose-${rank}`).trim()
+    const parsedPoseIndex = Number(row.pose_index)
+    const poseIndex = Number.isInteger(parsedPoseIndex) && parsedPoseIndex > 0 ? parsedPoseIndex : undefined
     const matchedIndex = findUniquePoseByTitle(sdfTitles, poseId)
     return {
       pose_id: poseId,
+      molecule_id: moleculeId,
+      ...(row.ligand_uid?.trim() ? { ligand_uid: row.ligand_uid.trim() } : {}),
+      ...(poseIndex !== undefined ? { pose_index: poseIndex } : {}),
       rank,
       docking_score: metric(row.docking_score),
       rmsd_lb: metric(row.rmsd_lb),

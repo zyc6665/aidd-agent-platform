@@ -19,7 +19,7 @@ import { dockingPosesFromCsv } from './docking-poses'
 import type { VisualizationScene, VisualizationSceneEntry } from '@/domain/tasks'
 import { resolveMdProvenance } from './md-provenance'
 import ResultDisclaimer from '@/components/common/ResultDisclaimer.vue'
-import { findUniquePoseByTitle, getCachedDockingTask, parseResidueFocus, pickReceptorFromResultInputs, resolveDockingPose, setCachedDockingTask, sortDockingPoseCatalog } from './docking-poses'
+import { findUniquePoseByTitle, getCachedDockingTask, parseResidueFocus, pickReceptorFromResultInputs, poseMoleculeGroupKey, resolveDockingPose, setCachedDockingTask, sortDockingPoseCatalog, type DockingPoseCatalogEntry } from './docking-poses'
 
 interface ResidueFocusTarget {
   chain?: string
@@ -368,14 +368,50 @@ async function load(): Promise<void> {
   }
 }
 
-function stepPose(delta: -1 | 1): void {
-  const target = catalog.value[catalogIndex.value + delta]
-  if (!target || !taskId.value) return
+function selectPose(target: DockingPoseCatalogEntry): void {
+  if (!taskId.value) return
   void router.push({
     name: 'DockingResultDetail',
     params: { id: target.pose.pose_id },
     query: { ...route.query, task_id: taskId.value },
   })
+}
+
+function stepPose(delta: -1 | 1): void {
+  const target = catalog.value[catalogIndex.value + delta]
+  if (!target) return
+  selectPose(target)
+}
+
+const currentMoleculeKey = computed(() =>
+  poseMeta.value ? poseMoleculeGroupKey(poseMeta.value) : ''
+)
+
+const siblingPoses = computed(() => {
+  const key = currentMoleculeKey.value
+  if (!key) return []
+  return catalog.value
+    .filter(entry => poseMoleculeGroupKey(entry.pose) === key)
+    .sort((a, b) => (a.pose.pose_index ?? a.pose.rank) - (b.pose.pose_index ?? b.pose.rank))
+})
+
+const uniqueMoleculeCount = computed(() =>
+  new Set(catalog.value.map(entry => poseMoleculeGroupKey(entry.pose))).size
+)
+
+const poseCardTitle = computed(() => {
+  const molId = poseMeta.value?.molecule_id?.trim() || currentMoleculeKey.value
+  if (!molId) return ''
+  if (siblingPoses.value.length <= 1) return poseMeta.value?.pose_id || molId
+  const poseNum = poseMeta.value?.pose_index
+    ?? (siblingPoses.value.findIndex(entry => entry.pose.pose_id === poseMeta.value?.pose_id) + 1)
+  return `${molId} · ${t('screening.detail.poseIndexLabel', { index: poseNum })}`
+})
+
+function posePillScore(pose: PoseMetadata): string {
+  if (Number.isFinite(pose.minimized_affinity)) return `${pose.minimized_affinity}`
+  if (Number.isFinite(pose.docking_score)) return `${pose.docking_score}`
+  return ''
 }
 
 onMounted(() => { void load() })
@@ -446,15 +482,41 @@ const poseSections = computed<DescriptionSection[]>(() => {
     <div v-if="loading" data-testid="docking-detail-loading"><a-spin /> {{ t('screening.detail.loading') }}</div>
 
     <template v-else-if="!errorMessage && poseMeta">
-      <a-card :title="poseMeta.pose_id" data-testid="docking-detail-score">
+      <a-card :title="poseCardTitle" data-testid="docking-detail-score">
         <AppDescriptionList :sections="poseSections" :columns="4" />
+        <div
+          v-if="siblingPoses.length > 1"
+          class="docking-detail__sibling-poses"
+          data-testid="docking-detail-sibling-poses"
+        >
+          <span class="docking-detail__sibling-label">{{ t('screening.detail.siblingPoses', { count: siblingPoses.length }) }}</span>
+          <a-space wrap size="small">
+            <a-button
+              v-for="(entry, idx) in siblingPoses"
+              :key="entry.pose.pose_id"
+              size="small"
+              :type="entry.pose.pose_id === poseMeta.pose_id ? 'primary' : 'default'"
+              data-testid="docking-detail-sibling-pose-btn"
+              @click="selectPose(entry)"
+            >
+              {{ t('screening.detail.poseIndexLabel', { index: entry.pose.pose_index ?? idx + 1 }) }}
+              <template v-if="posePillScore(entry.pose)"> · {{ posePillScore(entry.pose) }}</template>
+            </a-button>
+          </a-space>
+        </div>
       </a-card>
 
       <a-space v-if="catalog.length > 1" class="docking-detail__stepper">
         <a-button data-testid="docking-detail-previous" :disabled="catalogIndex <= 0" @click="stepPose(-1)">
           {{ t('screening.detail.previousPose') }}
         </a-button>
-        <span>{{ catalogIndex + 1 }} / {{ catalog.length }}</span>
+        <span>
+          {{
+            uniqueMoleculeCount > 1 && siblingPoses.length > 1
+              ? t('screening.detail.globalPoseCounter', { current: catalogIndex + 1, total: catalog.length, molecules: uniqueMoleculeCount })
+              : `${catalogIndex + 1} / ${catalog.length}`
+          }}
+        </span>
         <a-button data-testid="docking-detail-next" :disabled="catalogIndex < 0 || catalogIndex >= catalog.length - 1" @click="stepPose(1)">
           {{ t('screening.detail.nextPose') }}
         </a-button>
@@ -551,5 +613,21 @@ const poseSections = computed<DescriptionSection[]>(() => {
   font: inherit;
   cursor: pointer;
   text-decoration: underline;
+}
+
+.docking-detail__sibling-poses {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--theme-border-color, rgba(148, 163, 184, 0.2));
+}
+
+.docking-detail__sibling-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--theme-text-secondary, #64748b);
 }
 </style>

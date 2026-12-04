@@ -143,6 +143,14 @@ parameters_schema:
       default: auto
       title: 计算设备
       description: 默认 auto：检测到 NVIDIA GPU 时用 GPU，否则自动加 --no_gpu 走 CPU（海光 K100 DCU 无 CUDA 后端，按 CPU 运行）。
+    output_poses:
+      type: string
+      enum:
+        - best
+        - all
+      default: best
+      title: 输出构象策略
+      description: best：每个配体仅导出择优后的 Top-1 构象；all：保留通过过滤的全部候选构象（最多 n_poses 个）。
     center_x:
       type: number
       title: 盒子中心 X

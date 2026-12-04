@@ -26,4 +26,10 @@ describe('DockingResultDetail source contract', () => {
     expect(source).toContain(':deep(.app-description-hint)')
     expect(source).toContain('var(--theme-text-secondary')
   })
+
+  it('groups sibling poses by molecule key and hides the switcher for single poses', () => {
+    expect(source).toContain('poseMoleculeGroupKey(entry.pose)')
+    expect(source).toContain('new Set(catalog.value.map(entry => poseMoleculeGroupKey(entry.pose)))')
+    expect(source).toContain('v-if="siblingPoses.length > 1"')
+  })
 })
