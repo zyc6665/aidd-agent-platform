@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import AppPageHeader from '@/components/common/AppPageHeader.vue'
 import { getFileDetail, uploadFile } from '@/api/files'
+import { getAllProjectArtifacts } from '@/api/artifacts'
 import { submitToolTask } from '@/api/screening'
 import ModelParameterForm, { type ParameterFieldOverride } from '@/components/design/ModelParameterForm.vue'
 import FragmentSketchModal from '@/components/design/FragmentSketchModal.vue'
@@ -17,6 +18,7 @@ import PocketCoordinatePanel, {
 import { useModelOptions } from '@/composables/useModelOptions'
 import { useParameterMemory } from '@/composables/useParameterMemory'
 import type { ToolSchema } from '@/types/models'
+import type { TypedArtifact } from '@/types/artifacts'
 import {
   GNINA_TOOL_SLUG,
   SCREENING_PARAM_DEFAULTS,
@@ -88,10 +90,16 @@ const dockingEngineOptions = computed(() => [
 ])
 /** 后端是否已注册并发布 gnina-docking；未注册时禁止用 GNINA 提交，避免 404。 */
 const gninaRegistered = computed(() => modelOptions.value.some(option => option.slug === GNINA_TOOL_SLUG))
+/** Vina 的 binding_pocket 槽要求 protein_structure@1：项目口袋产物只允许绑定给 GNINA。 */
+const supportsProjectPocket = computed(() => dockingEngine.value === 'gnina')
+/** Vina 的 template_ligand 槽尚未接入后端（#284）：参考配体与药效团过滤仅 GNINA 可用。 */
+const vinaTemplateLigandUnsupported = computed(() => dockingEngine.value === 'vina')
 
 // 模板对接与 GNINA 参数（与后端契约一致）。
 const templateLigandFile = ref<File | null>(null)
 const templateLigandName = ref('')
+const templateLigandSource = ref<'upload' | 'project'>('upload')
+const selectedTemplateArtifactId = ref('')
 const templateMode = ref<TemplateDockMode>(TEMPLATE_DOCK_DEFAULTS.template_mode)
 const coreSmarts = ref(TEMPLATE_DOCK_DEFAULTS.core_smarts)
 const maxCoreRmsd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.max_core_rmsd)
@@ -109,7 +117,12 @@ const pharmacophoreMinMatchRatio = ref(0.5)
 const PHARMACOPHORE_TOLERANCE_RANGE = { min: 0.5, max: 4.0 } as const
 const PHARMACOPHORE_MIN_MATCH_RATIO_RANGE = { min: 0, max: 1 } as const
 /** 3D 药效团过滤依赖与目标同口袋的参考配体（与模板对接共用同一个上传槽）。 */
-const referenceLigandReady = computed(() => Boolean(templateLigandFile.value))
+const hasReferenceLigand = computed(
+  () =>
+    Boolean(templateLigandFile.value) ||
+    (templateLigandSource.value === 'project' && Boolean(selectedTemplateArtifactId.value))
+)
+const referenceLigandReady = hasReferenceLigand
 const pharmacophoreParamsInvalid = computed(() =>
   pharmacophoreFilter.value && (
     !Number.isFinite(pharmacophoreTolerance.value) ||
@@ -172,9 +185,17 @@ function uploadScreenFile(file: File) {
 }
 const projects = ref<ResearchProject[]>([])
 const projectOptions = computed(() => projects.value.map(item => ({ label: item.name, value: item.id })))
-const receptorSource = ref<'upload' | 'project'>('upload')
+const receptorSource = ref<'upload' | 'artifact' | 'project'>('upload')
+const selectedReceptorArtifactId = ref('')
 const ligandSource = ref<'upload' | 'candidate' | 'inline'>('upload')
+const pocketSource = ref<'upload' | 'project'>('upload')
+const singleLigandSource = ref<'upload' | 'project'>('upload')
+const selectedPocketArtifactId = ref('')
+const selectedSingleLigandArtifactId = ref('')
 const requestTrackers = { targets: useRequestSequence(), proteins: useRequestSequence(), structures: useRequestSequence(), candidateSets: useRequestSequence(), ligandCount: useRequestSequence(), handoff: useRequestSequence() }
+const projectArtifactsSequence = useRequestSequence()
+const projectArtifacts = ref<TypedArtifact[]>([])
+const projectArtifactsLoading = ref(false)
 const targets = ref<TargetSummary[]>([])
 const proteins = ref<ProteinDetail[]>([])
 const structures = ref<ProteinStructureDetail[]>([])
@@ -207,6 +228,101 @@ const selectedStructureFileId = computed(() => selectedStructure.value?.prepared
 const candidateSetOptions = computed(() => candidateSets.value.map(item => ({ label: `${item.name}（${item.item_count} 个候选物）`, value: item.id })))
 const selectedCandidateSet = computed(() => candidateSets.value.find(item => item.id === candidateSetId.value) ?? null)
 
+function coerceId(value: unknown): string {
+  if (typeof value === 'string') return value
+  return value == null ? '' : String(value)
+}
+
+function artifactFilename(artifact: TypedArtifact): string {
+  return artifact.latest_version?.filename || artifact.name || ''
+}
+
+function artifactExplicitTypes(artifact: TypedArtifact): string[] {
+  return [artifact.artifact_type, artifact.semantic_type, artifact.standard_type]
+    .filter((value): value is string => typeof value === 'string' && Boolean(value))
+}
+
+function artifactHasType(artifact: TypedArtifact, expected: string): boolean {
+  return artifactExplicitTypes(artifact)
+    .some(value => value === expected || value.startsWith(`${expected}@`))
+}
+
+function isLigandArtifact(artifact: TypedArtifact): boolean {
+  // 有显式类型时只认类型；扩展名回退仅用于没有类型字段的历史产物。
+  if (artifactExplicitTypes(artifact).length > 0) return artifactHasType(artifact, 'ligand_structure')
+  return /\.(sdf|sd|mol|mol2|pdbqt)$/i.test(artifactFilename(artifact))
+}
+
+function isProteinArtifact(artifact: TypedArtifact): boolean {
+  if (artifactExplicitTypes(artifact).length > 0) return artifactHasType(artifact, 'protein_structure')
+  return /\.(pdb|cif|ent)$/i.test(artifactFilename(artifact))
+}
+
+function isPocketArtifact(artifact: TypedArtifact): boolean {
+  if (artifactExplicitTypes(artifact).length > 0) return artifactHasType(artifact, 'binding_pocket')
+  return /\.pdb$/i.test(artifactFilename(artifact))
+}
+
+const projectProteinArtifacts = computed(() => projectArtifacts.value.filter(isProteinArtifact))
+const projectLigandArtifacts = computed(() => projectArtifacts.value.filter(isLigandArtifact))
+const projectPocketArtifacts = computed(() => projectArtifacts.value.filter(isPocketArtifact))
+
+function artifactValue(artifact: TypedArtifact): string {
+  return artifact.latest_version?.id || artifact.id
+}
+
+function artifactLabel(artifact: TypedArtifact): string {
+  const filename = artifactFilename(artifact)
+  const name = artifact.name || filename || artifact.id
+  const version = artifact.latest_version?.version
+  const detail = [filename, typeof version === 'number' ? `v${version}` : ''].filter(Boolean).join(' · ')
+  return detail ? `${name} (${detail})` : name
+}
+
+const projectProteinArtifactOptions = computed(() =>
+  projectProteinArtifacts.value.map(artifact => ({
+    label: artifactLabel(artifact),
+    value: artifactValue(artifact)
+  }))
+)
+const projectLigandArtifactOptions = computed(() =>
+  projectLigandArtifacts.value.map(artifact => ({
+    label: artifactLabel(artifact),
+    value: artifactValue(artifact)
+  }))
+)
+const projectPocketArtifactOptions = computed(() =>
+  projectPocketArtifacts.value.map(artifact => ({
+    label: artifactLabel(artifact),
+    value: artifactValue(artifact)
+  }))
+)
+
+async function loadProjectArtifacts(): Promise<void> {
+  const parent = projectId.value
+  const seq = projectArtifactsSequence.next()
+  if (!parent) {
+    projectArtifacts.value = []
+    projectArtifactsLoading.value = false
+    return
+  }
+  projectArtifactsLoading.value = true
+  try {
+    const response = await getAllProjectArtifacts(parent)
+    if (projectArtifactsSequence.isCurrent(seq) && projectId.value === parent) {
+      projectArtifacts.value = response.data.items ?? []
+    }
+  } catch {
+    if (projectArtifactsSequence.isCurrent(seq) && projectId.value === parent) {
+      projectArtifacts.value = []
+    }
+  } finally {
+    if (projectArtifactsSequence.isCurrent(seq) && projectId.value === parent) {
+      projectArtifactsLoading.value = false
+    }
+  }
+}
+
 function handleProjectChange(value: unknown): void {
   const next = typeof value === 'string' ? value : ''
   const query = { ...route.query }
@@ -231,6 +347,10 @@ function handleProjectChange(value: unknown): void {
     resetReceptorHandoffState()
     preuploadedCenter.value = null
     candidateSetId.value = ''
+    selectedReceptorArtifactId.value = ''
+    selectedTemplateArtifactId.value = ''
+    selectedPocketArtifactId.value = ''
+    selectedSingleLigandArtifactId.value = ''
     ligandSource.value = 'upload'
     appliedHandoffKey = `${String(query.candidate_set_id ?? '')}|${String(query.file_id ?? '')}|${String(
       query.filename ?? ''
@@ -291,10 +411,15 @@ watch(
     selectedProteinId.value = ''
     selectedStructureId.value = ''
     candidateSetId.value = ''
+    selectedReceptorArtifactId.value = ''
+    selectedTemplateArtifactId.value = ''
+    selectedPocketArtifactId.value = ''
+    selectedSingleLigandArtifactId.value = ''
     proteins.value = []
     structures.value = []
     void loadTargets()
     void loadCandidateSets()
+    void loadProjectArtifacts()
   },
   { immediate: true }
 )
@@ -328,6 +453,28 @@ watch(selectedProteinId, async id => {
 
 
 watch(candidateSetId, () => { if (ligandSource.value === 'candidate') countedLigands.value = selectedCandidateSet.value?.item_count ?? 0 })
+
+watch(templateLigandSource, source => {
+  if (source === 'upload') {
+    selectedTemplateArtifactId.value = ''
+  } else {
+    templateLigandFile.value = null
+    templateLigandName.value = ''
+  }
+})
+
+watch(hasReferenceLigand, ready => {
+  if (!ready) pharmacophoreFilter.value = false
+})
+
+watch(pocketSource, source => {
+  if (source === 'upload') {
+    selectedPocketArtifactId.value = ''
+  } else {
+    pocketFile.value = null
+    pocketName.value = ''
+  }
+})
 
 let applyingHandoff = false
 watch(ligandSource, source => {
@@ -555,7 +702,7 @@ watch(receptorSource, (mode, prevMode) => {
   if (!applyingReceptorHandoff) {
     preuploadedReceptorFileId.value = ''
     resetReceptorHandoffState()
-    if (mode === 'project') preuploadedCenter.value = null
+    if (mode !== 'upload') preuploadedCenter.value = null
   }
   if (mode === 'project' && prevMode === 'upload') {
     detectedHetatm.value = null
@@ -587,7 +734,12 @@ const vinaPocketValues = computed(() => vinaPocketAxes.map(axis => vinaPocketCoo
 const vinaPocketInvalid = computed(() => (dockingEngine.value === 'gnina' || !pocketFile.value) &&
   vinaPocketValues.value.some(value => value != null) &&
   !vinaPocketValues.value.every(canEncodePocketCoordinate))
-const vinaPocketReady = computed(() => Boolean(pocketFile.value) || vinaPocketValues.value.every(canEncodePocketCoordinate))
+const vinaPocketReady = computed(
+  () =>
+    Boolean(pocketFile.value) ||
+    (supportsProjectPocket.value && pocketSource.value === 'project' && Boolean(selectedPocketArtifactId.value)) ||
+    vinaPocketValues.value.every(canEncodePocketCoordinate)
+)
 /** GNINA 的坐标只能通过 params 提交，口袋 PDB 不会进入 binding_pocket 槽。 */
 const gninaCenterReady = computed(() => vinaPocketValues.value.every(canEncodePocketCoordinate))
 /** GNINA 常规对接（非模板对接）必须显式给出对接盒中心。 */
@@ -688,6 +840,24 @@ const dockAtomsToDock = ref('')
 const dockSketchOpen = ref(false)
 const dockLigandSequence = useRequestSequence()
 let parsedDockLigandFile: File | null = null
+
+watch(singleLigandSource, source => {
+  if (source === 'upload') {
+    selectedSingleLigandArtifactId.value = ''
+    return
+  }
+  clearLigands()
+  dockLigandSequence.next()
+  dockLigandFile.value = null
+  dockLigandUpload.value = null
+  dockLigandMolecule.value = null
+  dockLigandAtomCount.value = null
+  dockLigandCentroid.value = null
+  dockLigandError.value = ''
+  dockLigandParsing.value = false
+  dockAtomsToDock.value = ''
+  parsedDockLigandFile = null
+})
 
 const dockPocketPanelRef = ref<InstanceType<typeof PocketCoordinatePanel> | null>(null)
 const dockPocketMode = ref<PocketDefineMode>('ref_ligand')
@@ -856,10 +1026,15 @@ const submitLabel = computed(() => {
 const canSubmit = computed(() => {
   if (submitting.value) return false
   if (!isLddmDock.value && dockingEngine.value === 'gnina' && !gninaRegistered.value) return false
-  if (isTemplateDock.value && (!templateLigandFile.value || !templateParamsValid.value)) return false
+  if (isTemplateDock.value && (!hasReferenceLigand.value || !templateParamsValid.value)) return false
   if (pharmacophoreFilter.value && (!referenceLigandReady.value || pharmacophoreParamsInvalid.value)) return false
   const usesProjectAssets =
-    receptorSource.value === 'project' || (!isLddmDock.value && ligandSource.value === 'candidate')
+    receptorSource.value === 'project' ||
+    receptorSource.value === 'artifact' ||
+    (!isLddmDock.value && ligandSource.value === 'candidate') ||
+    (supportsProjectPocket.value && pocketSource.value === 'project') ||
+    (!vinaTemplateLigandUnsupported.value && templateLigandSource.value === 'project') ||
+    singleLigandSource.value === 'project'
   if (usesProjectAssets && !projectId.value) return false
   if (receptorSource.value === 'upload' && (receptorHandoffChecking.value || receptorHandoffUnavailable.value)) {
     return false
@@ -867,11 +1042,17 @@ const canSubmit = computed(() => {
   const receptorReady =
     receptorSource.value === 'project'
       ? Boolean(selectedStructureFileId.value)
-      : Boolean(receptorFile.value || preuploadedReceptorFileId.value)
+      : receptorSource.value === 'artifact'
+        ? Boolean(selectedReceptorArtifactId.value)
+        : Boolean(receptorFile.value || preuploadedReceptorFileId.value)
   if (!receptorReady) return false
   if (isLddmDock.value) {
     if (dockLigandParsing.value || dockPocketState.value.parsing || dockLigandError.value) return false
-    const hasDockLigand = Boolean(dockLigandUpload.value || (preuploadedLigandFileId.value && !unsupportedDockHandoff.value))
+    const hasDockLigand = Boolean(
+      dockLigandUpload.value ||
+      (preuploadedLigandFileId.value && !unsupportedDockHandoff.value) ||
+      (singleLigandSource.value === 'project' && selectedSingleLigandArtifactId.value)
+    )
     return (
       hasDockLigand &&
       !dockAtomsInvalid.value &&
@@ -884,6 +1065,9 @@ const canSubmit = computed(() => {
   if (isGninaDock.value && !gninaCenterReady.value) return false
   if (ligandSource.value === 'inline') return Boolean(inlineParsed.value.validRows.length)
   if (ligandSource.value === 'candidate') return Boolean(candidateSetId.value && selectedCandidateSet.value)
+  if (isSingleVina.value && singleLigandSource.value === 'project') {
+    return Boolean(selectedSingleLigandArtifactId.value)
+  }
   if (preuploadedLigandFileId.value) return !ligandError.value && !isSingleVina.value
   const inputReady = !countingLigands.value && ligandFiles.value.length > 0 && !ligandError.value && ligandCount.value > 0
   return inputReady && (!isSingleVina.value || (ligandCount.value === 1 && ligandFiles.value.length === 1 && ligandFormat.value === 'sdf'))
@@ -1091,6 +1275,20 @@ watch(
   { immediate: true }
 )
 
+/**
+ * 引擎或工具切换后项目产物绑定必须失效：Vina 不接受 binding_pocket@1 产物，
+ * 且 template_ligand 槽尚未接入后端（#284）。
+ */
+watch([dockingEngine, selectedSlug], () => {
+  selectedPocketArtifactId.value = ''
+  if (dockingEngine.value === 'vina') {
+    pocketSource.value = 'upload'
+    selectedTemplateArtifactId.value = ''
+    templateLigandSource.value = 'upload'
+    pharmacophoreFilter.value = false
+  }
+})
+
 function handleTemplateLigandUpload(file: File): boolean {
   templateLigandFile.value = file
   templateLigandName.value = file.name
@@ -1197,15 +1395,22 @@ function buildGninaParams(): ParameterValues {
   return submission
 }
 
-/** Vina 只在启用 3D 药效团过滤时追加参数，保持未启用时的既有提交键集不变。 */
+/** Vina 提交保持既有键集；药效团过滤依赖的 template_ligand 槽尚未接入（#284）。 */
 function buildVinaParams(): ParameterValues {
-  const submission: ParameterValues = { ...params }
-  if (pharmacophoreFilter.value) {
-    submission.pharmacophore_filter = true
-    submission.pharmacophore_tolerance = pharmacophoreTolerance.value
-    submission.pharmacophore_min_match_ratio = pharmacophoreMinMatchRatio.value
+  return { ...params }
+}
+
+function singleLigandBindingSlot(): string {
+  const slots = selectedOption?.value?.inputSlots ?? []
+  if (isLddmDock.value) {
+    if (slots.includes('fragment_sdf')) return 'fragment_sdf'
+    if (slots.includes('ligand_sdf')) return 'ligand_sdf'
+    if (slots.includes('ligand')) return 'ligand'
+    return 'fragment_sdf'
   }
-  return submission
+  if (slots.includes('ligand_sdf')) return 'ligand_sdf'
+  if (slots.includes('ligand')) return 'ligand'
+  return 'ligand_sdf'
 }
 
 async function handleSubmit(): Promise<void> {
@@ -1214,6 +1419,9 @@ async function handleSubmit(): Promise<void> {
     if (receptorSource.value === 'project') {
       if (!projectId.value) { formError.value = t('screening.config.needProject'); return }
       if (!selectedStructureFileId.value) { formError.value = t('screening.config.needStructure'); return }
+    } else if (receptorSource.value === 'artifact') {
+      if (!projectId.value) { formError.value = t('screening.config.needProject'); return }
+      if (!selectedReceptorArtifactId.value) { formError.value = t('screening.config.needStructure'); return }
     } else if (!receptorFile.value && !preuploadedReceptorFileId.value) {
       formError.value = t('screening.config.needReceptor')
       return
@@ -1223,7 +1431,9 @@ async function handleSubmit(): Promise<void> {
       return
     }
     const ligandIdFallback = preuploadedLigandFileId.value
-    if (!dockLigandUpload.value && !ligandIdFallback) {
+    const ligandArtifactId =
+      singleLigandSource.value === 'project' ? selectedSingleLigandArtifactId.value : ''
+    if (!dockLigandUpload.value && !ligandIdFallback && !ligandArtifactId) {
       formError.value = t('screening.config.dockNeedLigand')
       return
     }
@@ -1248,14 +1458,23 @@ async function handleSubmit(): Promise<void> {
     submitting.value = true
     try {
       const uploads: Record<string, string> = {}
-      uploads.protein_pdb =
-        receptorSource.value === 'project'
-          ? selectedStructureFileId.value
-          : preuploadedReceptorFileId.value ||
-            (await uploadScreenFile(receptorFile.value as File)).data.id
-      uploads.fragment_sdf = dockLigandUpload.value
-        ? (await uploadScreenFile(dockLigandUpload.value)).data.id
-        : ligandIdFallback
+      const inputBindings: Record<string, string> = {}
+      if (receptorSource.value === 'artifact') {
+        inputBindings.protein_pdb = selectedReceptorArtifactId.value
+      } else {
+        uploads.protein_pdb =
+          receptorSource.value === 'project'
+            ? selectedStructureFileId.value
+            : preuploadedReceptorFileId.value ||
+              (await uploadScreenFile(receptorFile.value as File)).data.id
+      }
+      if (ligandArtifactId) {
+        inputBindings[singleLigandBindingSlot()] = ligandArtifactId
+      } else {
+        uploads.fragment_sdf = dockLigandUpload.value
+          ? (await uploadScreenFile(dockLigandUpload.value)).data.id
+          : ligandIdFallback
+      }
       const refLigandUpload = dockPocketState.value.refLigandUpload
       if (dockPocketState.value.mode === 'ref_ligand' && refLigandUpload && supportsRefLigand) {
         uploads.ref_ligand = (await uploadScreenFile(refLigandUpload)).data.id
@@ -1277,6 +1496,7 @@ async function handleSubmit(): Promise<void> {
           center_y: center.y,
           center_z: center.z
         },
+        inputBindings,
         standardInputUploads: uploads
       })
       lddmMemory.persist(lddmParams.value)
@@ -1299,8 +1519,12 @@ async function handleSubmit(): Promise<void> {
     formError.value = t('screening.config.gninaDockCenterRequired')
     return
   }
+  if (vinaTemplateLigandUnsupported.value && pharmacophoreFilter.value) {
+    formError.value = t('screening.config.vinaTemplateLigandPending')
+    return
+  }
   if (isTemplateDock.value) {
-    if (!templateLigandFile.value) { formError.value = t('screening.config.needTemplateLigand'); return }
+    if (!hasReferenceLigand.value) { formError.value = t('screening.config.needTemplateLigand'); return }
     if (!templateParamsValid.value) { formError.value = t('screening.config.templateParamsInvalid'); return }
   }
   if (pharmacophoreFilter.value && !referenceLigandReady.value) {
@@ -1314,7 +1538,10 @@ async function handleSubmit(): Promise<void> {
   // canSubmit 已经拦过一遍；这里再守一次，避免回车/程序化调用绕过按钮禁用。
   if (isSingleVina.value) {
     if (!vinaPocketReady.value) { formError.value = t('screening.config.singleVinaPocketRequired'); return }
-    if (ligandFiles.value.length !== 1 || ligandFormat.value !== 'sdf' || ligandCount.value !== 1) {
+    if (
+      !(singleLigandSource.value === 'project' && selectedSingleLigandArtifactId.value) &&
+      (ligandFiles.value.length !== 1 || ligandFormat.value !== 'sdf' || ligandCount.value !== 1)
+    ) {
       formError.value = t('screening.config.singleVinaOnlySdf')
       return
     }
@@ -1327,6 +1554,7 @@ async function handleSubmit(): Promise<void> {
     receptorSource: receptorSource.value,
     receptorFile: receptorFile.value,
     receptorFileId: selectedStructureFileId.value,
+    receptorArtifactId: receptorSource.value === 'artifact' ? selectedReceptorArtifactId.value : '',
     preuploadedReceptorFileId: receptorSource.value === 'upload' ? preuploadedReceptorFileId.value : '',
     projectId: projectId.value,
     ligandSource: ligandSource.value,
@@ -1338,19 +1566,34 @@ async function handleSubmit(): Promise<void> {
     // GNINA 的 parameters_schema 只要坐标；binding_pocket@1 还要求 atom_pocket_pdb，
     // 合成单原子 PDB 会直接 400，因此 GNINA 绝不提交口袋文件。
     pocketFile: dockingEngine.value === 'gnina' ? null : vinaPocketInput(),
-    templateFile: templateLigandFile.value,
+    templateFile: dockingEngine.value === 'gnina' ? templateLigandFile.value : null,
+    templateArtifactId:
+      dockingEngine.value === 'gnina' && templateLigandSource.value === 'project'
+        ? selectedTemplateArtifactId.value
+        : '',
+    pocketArtifactId:
+      supportsProjectPocket.value && pocketSource.value === 'project' ? selectedPocketArtifactId.value : '',
+    singleLigandArtifactId:
+      isSingleVina.value && singleLigandSource.value === 'project'
+        ? selectedSingleLigandArtifactId.value
+        : '',
     slug: effectiveToolSlug.value,
     params: submissionParams
   }
   if (snapshot.receptorSource === 'project') {
     if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
     if (!snapshot.receptorFileId) { formError.value = t('screening.config.needStructure'); return }
+  } else if (snapshot.receptorSource === 'artifact') {
+    if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
+    if (!snapshot.receptorArtifactId) { formError.value = t('screening.config.needStructure'); return }
   } else if (!snapshot.receptorFile && !snapshot.preuploadedReceptorFileId) { formError.value = t('screening.config.needReceptor'); return }
   if (snapshot.ligandSource === 'candidate') {
     if (!snapshot.projectId) { formError.value = t('screening.config.needProject'); return }
     if (!snapshot.candidateSetId) { formError.value = t('screening.config.needCandidateSet'); return }
   } else if (snapshot.ligandSource === 'inline') {
     if (!snapshot.inlineRows.length) { formError.value = t('screening.config.inlineSmilesEmpty'); return }
+  } else if (snapshot.singleLigandArtifactId) {
+    // The single ligand comes from a project artifact; no local upload is required.
   } else {
     if (!snapshot.files.length && !snapshot.preuploadedFileId) { formError.value = t('screening.config.needLigands'); return }
     if (countingLigands.value || ligandError.value || (!snapshot.preuploadedFileId && ligandCount.value <= 0)) { formError.value = ligandError.value || t('screening.config.needLigands'); return }
@@ -1358,9 +1601,13 @@ async function handleSubmit(): Promise<void> {
   submitting.value = true
   try {
     const uploads: Record<string, string> = {}
-    if (snapshot.receptorSource === 'project') uploads.protein_pdb = snapshot.receptorFileId
+    const inputBindings: Record<string, string> = {}
+    if (snapshot.receptorSource === 'artifact') inputBindings.protein_pdb = snapshot.receptorArtifactId
+    else if (snapshot.receptorSource === 'project') uploads.protein_pdb = snapshot.receptorFileId
     else uploads.protein_pdb = snapshot.preuploadedReceptorFileId || (await uploadScreenFile(snapshot.receptorFile as File)).data.id
-    if (snapshot.ligandSource === 'candidate') {
+    if (snapshot.singleLigandArtifactId) {
+      inputBindings[singleLigandBindingSlot()] = snapshot.singleLigandArtifactId
+    } else if (snapshot.ligandSource === 'candidate') {
       const exported = await exportCandidateSet(snapshot.candidateSetId)
       if (!exported.data.file_id) throw new Error(t('screening.config.candidateSetExportFailed'))
       uploads.ligand_smiles = exported.data.file_id
@@ -1368,9 +1615,11 @@ async function handleSubmit(): Promise<void> {
     else if (snapshot.ligandSource === 'inline') uploads.ligand_smiles = (await uploadScreenFile(buildInlineSmilesFile(snapshot.inlineRows, 'inline_smiles.csv'))).data.id
     else if (snapshot.format === 'csv') uploads.ligand_smiles = (await uploadScreenFile(await buildCsvPayload(snapshot.files))).data.id
     else uploads.ligand_sdf = (await uploadScreenFile(await buildSdfPayload(snapshot.files))).data.id
-    if (snapshot.pocketFile) uploads.binding_pocket = (await uploadScreenFile(snapshot.pocketFile)).data.id
-    if (snapshot.templateFile) uploads.template_ligand = (await uploadScreenFile(snapshot.templateFile)).data.id
-    const task = await submitToolTask({ toolSlug: snapshot.slug, projectId: snapshot.projectId || undefined, name: `${t('screening.config.screeningTaskName')} ${new Date().toISOString().slice(0, 10)}`, params: snapshot.params, standardInputUploads: uploads })
+    if (snapshot.pocketArtifactId) inputBindings.binding_pocket = snapshot.pocketArtifactId
+    else if (snapshot.pocketFile) uploads.binding_pocket = (await uploadScreenFile(snapshot.pocketFile)).data.id
+    if (snapshot.templateArtifactId) inputBindings.template_ligand = snapshot.templateArtifactId
+    else if (snapshot.templateFile) uploads.template_ligand = (await uploadScreenFile(snapshot.templateFile)).data.id
+    const task = await submitToolTask({ toolSlug: snapshot.slug, projectId: snapshot.projectId || undefined, name: `${t('screening.config.screeningTaskName')} ${new Date().toISOString().slice(0, 10)}`, params: snapshot.params, inputBindings, standardInputUploads: uploads })
     vinaMemory.persist({ ...snapshot.params })
     message.success(t('screening.config.success'))
     await router.push(`/tasks/${task.id}/screening`)
@@ -1415,7 +1664,7 @@ const visibleParamFields = computed(() =>
       data-testid="screen-config-project"
     >
       <a-select
-        :value="projectId"
+        :value="projectId || undefined"
         :options="projectOptions"
         show-search
         option-filter-prop="label"
@@ -1492,6 +1741,9 @@ const visibleParamFields = computed(() =>
             <a-radio-button value="upload">
               {{ t('screening.config.sourceUpload') }}
             </a-radio-button>
+            <a-radio-button value="artifact">
+              {{ t('screening.config.sourceProjectArtifact') }}
+            </a-radio-button>
             <a-radio-button value="project">
               {{ t('screening.config.sourceProject') }}
             </a-radio-button>
@@ -1536,37 +1788,80 @@ const visibleParamFields = computed(() =>
             </div>
           </template>
 
+          <template v-else-if="receptorSource === 'artifact'">
+            <a-select
+              :value="selectedReceptorArtifactId || undefined"
+              :options="projectProteinArtifactOptions"
+              :placeholder="t('screening.config.projectReceptorPlaceholder')"
+              :disabled="!projectId || submitting"
+              :loading="projectArtifactsLoading"
+              show-search
+              allow-clear
+              option-filter-prop="label"
+              style="width: 100%; max-width: 480px"
+              data-testid="screen-config-receptor-artifact"
+              @update:value="selectedReceptorArtifactId = coerceId($event)"
+            />
+            <p v-if="!projectId" class="screen-config__hint">
+              {{ t('screening.config.needProject') }}
+            </p>
+            <p v-else-if="!projectArtifactsLoading && !projectProteinArtifactOptions.length" class="screen-config__hint">
+              {{ t('screening.config.noProjectReceptors') }}
+            </p>
+            <p v-else class="screen-config__hint">
+              {{ t('screening.config.projectReceptorHint') }}
+            </p>
+          </template>
+
           <template v-else>
             <div class="screen-config__project-picker">
-              <a-select
-                v-model:value="selectedTargetId"
-                :options="targetOptions"
-                :placeholder="t('screening.config.target')"
-                show-search
-                option-filter-prop="label"
-                style="min-width: 200px"
-                data-testid="screen-config-target"
-              />
-              <a-select
-                v-model:value="selectedProteinId"
-                :options="proteinOptions"
-                :placeholder="t('screening.config.protein')"
-                :disabled="!selectedTargetId"
-                show-search
-                option-filter-prop="label"
-                style="min-width: 200px"
-                data-testid="screen-config-protein"
-              />
-              <a-select
-                v-model:value="selectedStructureId"
-                :options="structureOptions"
-                :placeholder="t('screening.config.structure')"
-                :disabled="!selectedProteinId"
-                show-search
-                option-filter-prop="label"
-                style="min-width: 280px"
-                data-testid="screen-config-structure"
-              />
+              <div class="screen-config__project-step">
+                <label class="screen-config__step-label" data-testid="screen-config-target-step">
+                  {{ t('screening.config.targetStep') }}
+                </label>
+                <a-select
+                  :value="selectedTargetId || undefined"
+                  :options="targetOptions"
+                  :placeholder="t('screening.config.targetPlaceholder')"
+                  show-search
+                  option-filter-prop="label"
+                  style="min-width: 200px"
+                  data-testid="screen-config-target"
+                  @update:value="selectedTargetId = coerceId($event)"
+                />
+              </div>
+              <div class="screen-config__project-step">
+                <label class="screen-config__step-label" data-testid="screen-config-protein-step">
+                  {{ t('screening.config.proteinStep') }}
+                </label>
+                <a-select
+                  :value="selectedProteinId || undefined"
+                  :options="proteinOptions"
+                  :placeholder="t('screening.config.proteinPlaceholder')"
+                  :disabled="!selectedTargetId"
+                  show-search
+                  option-filter-prop="label"
+                  style="min-width: 200px"
+                  data-testid="screen-config-protein"
+                  @update:value="selectedProteinId = coerceId($event)"
+                />
+              </div>
+              <div class="screen-config__project-step">
+                <label class="screen-config__step-label" data-testid="screen-config-structure-step">
+                  {{ t('screening.config.structureStep') }}
+                </label>
+                <a-select
+                  :value="selectedStructureId || undefined"
+                  :options="structureOptions"
+                  :placeholder="t('screening.config.structurePlaceholder')"
+                  :disabled="!selectedProteinId"
+                  show-search
+                  option-filter-prop="label"
+                  style="min-width: 280px"
+                  data-testid="screen-config-structure"
+                  @update:value="selectedStructureId = coerceId($event)"
+                />
+              </div>
             </div>
             <p v-if="!targets.length" class="screen-config__hint">
               {{ t('screening.config.noTargets') }}
@@ -1598,16 +1893,31 @@ const visibleParamFields = computed(() =>
             </a-radio-button>
           </a-radio-group>
 
+          <a-radio-group
+            v-if="isSingleVina"
+            v-model:value="singleLigandSource"
+            button-style="solid"
+            data-testid="screen-single-ligand-source"
+          >
+            <a-radio-button value="upload">
+              {{ t('screening.config.sourceUpload') }}
+            </a-radio-button>
+            <a-radio-button value="project">
+              {{ t('screening.config.sourceProject') }}
+            </a-radio-button>
+          </a-radio-group>
+
           <template v-if="!isSingleVina && ligandSource === 'candidate'">
             <a-select
-              v-model:value="candidateSetId"
+              :value="candidateSetId || undefined"
               :options="candidateSetOptions"
-              :placeholder="t('screening.config.candidateSet')"
+              :placeholder="t('screening.config.candidateSetPlaceholder')"
               :disabled="!projectId"
               show-search
               option-filter-prop="label"
               style="width: 100%; margin-top: 12px"
               data-testid="screen-config-candidate-set"
+              @update:value="candidateSetId = coerceId($event)"
             />
             <p class="screen-config__hint">
               {{ t('screening.config.candidateSetHint') }}
@@ -1627,6 +1937,28 @@ const visibleParamFields = computed(() =>
               </div>
             </div>
             <a-alert v-if="inlineText && !inlineParsed.validRows.length" type="warning" show-icon :message="t('screening.config.inlineSmilesEmpty')" />
+          </template>
+          <template v-else-if="isSingleVina && singleLigandSource === 'project'">
+            <a-select
+              :value="selectedSingleLigandArtifactId || undefined"
+              :options="projectLigandArtifactOptions"
+              :placeholder="t('screening.config.projectLigandPlaceholder')"
+              :disabled="!projectId || submitting"
+              :loading="projectArtifactsLoading"
+              show-search
+              allow-clear
+              option-filter-prop="label"
+              style="width: 100%; margin-top: 12px"
+              data-testid="screen-single-ligand-artifact"
+              @update:value="selectedSingleLigandArtifactId = coerceId($event)"
+            />
+            <p class="screen-config__hint">{{ t('screening.config.projectLigandHint') }}</p>
+            <p v-if="!projectId" class="screen-config__hint">
+              {{ t('screening.config.needProject') }}
+            </p>
+            <p v-else-if="!projectLigandArtifacts.length" class="screen-config__hint">
+              {{ t('screening.config.noProjectLigands') }}
+            </p>
           </template>
           <template v-else>
             <a-upload
@@ -1667,46 +1999,116 @@ const visibleParamFields = computed(() =>
           required
           data-testid="screen-template-ligand-section"
         >
-          <a-upload
-            :before-upload="handleTemplateLigandUpload"
-            :max-count="1"
-            accept=".sdf,.mol"
-            :file-list="[]"
-            :disabled="submitting"
-            data-testid="screen-template-ligand-upload"
+          <a-radio-group
+            v-model:value="templateLigandSource"
+            button-style="solid"
+            data-testid="screen-template-ligand-source"
           >
-            <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
-          </a-upload>
-          <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-template-ligand-name">
-            {{ templateLigandName }}
-          </span>
-          <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
-            {{ t('common.clear') }}
-          </a-button>
+            <a-radio-button value="upload">
+              {{ t('screening.config.sourceUpload') }}
+            </a-radio-button>
+            <a-radio-button v-if="dockingEngine === 'gnina'" value="project">
+              {{ t('screening.config.sourceProject') }}
+            </a-radio-button>
+          </a-radio-group>
+          <template v-if="templateLigandSource === 'upload'">
+            <a-upload
+              :before-upload="handleTemplateLigandUpload"
+              :max-count="1"
+              accept=".sdf,.mol"
+              :file-list="[]"
+              :disabled="submitting"
+              data-testid="screen-template-ligand-upload"
+            >
+              <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
+            </a-upload>
+            <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-template-ligand-name">
+              {{ templateLigandName }}
+            </span>
+            <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
+              {{ t('common.clear') }}
+            </a-button>
+          </template>
+          <template v-else>
+            <a-select
+              :value="selectedTemplateArtifactId || undefined"
+              :options="projectLigandArtifactOptions"
+              :placeholder="t('screening.config.projectLigandPlaceholder')"
+              :disabled="!projectId || submitting"
+              :loading="projectArtifactsLoading"
+              show-search
+              allow-clear
+              option-filter-prop="label"
+              style="width: 100%; margin-top: 12px"
+              data-testid="screen-template-ligand-artifact"
+              @update:value="selectedTemplateArtifactId = coerceId($event)"
+            />
+            <p v-if="!projectId" class="screen-config__hint">
+              {{ t('screening.config.needProject') }}
+            </p>
+            <p v-else-if="!projectLigandArtifacts.length" class="screen-config__hint">
+              {{ t('screening.config.noProjectLigands') }}
+            </p>
+          </template>
           <p class="screen-config__hint">{{ t('screening.config.templateLigandHint') }}</p>
         </a-form-item>
 
         <a-form-item
-          v-if="!isLddmDock && !isTemplateDock"
+          v-if="!isLddmDock && !isTemplateDock && dockingEngine === 'gnina'"
           :label="t('screening.config.referenceLigand')"
           data-testid="screen-reference-ligand-section"
         >
-          <a-upload
-            :before-upload="handleTemplateLigandUpload"
-            :max-count="1"
-            accept=".sdf,.mol"
-            :file-list="[]"
-            :disabled="submitting"
-            data-testid="screen-reference-ligand-upload"
+          <a-radio-group
+            v-model:value="templateLigandSource"
+            button-style="solid"
+            data-testid="screen-reference-ligand-source"
           >
-            <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
-          </a-upload>
-          <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-reference-ligand-name">
-            {{ templateLigandName }}
-          </span>
-          <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
-            {{ t('common.clear') }}
-          </a-button>
+            <a-radio-button value="upload">
+              {{ t('screening.config.sourceUpload') }}
+            </a-radio-button>
+            <a-radio-button v-if="dockingEngine === 'gnina'" value="project">
+              {{ t('screening.config.sourceProject') }}
+            </a-radio-button>
+          </a-radio-group>
+          <template v-if="templateLigandSource === 'upload'">
+            <a-upload
+              :before-upload="handleTemplateLigandUpload"
+              :max-count="1"
+              accept=".sdf,.mol"
+              :file-list="[]"
+              :disabled="submitting"
+              data-testid="screen-reference-ligand-upload"
+            >
+              <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
+            </a-upload>
+            <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-reference-ligand-name">
+              {{ templateLigandName }}
+            </span>
+            <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
+              {{ t('common.clear') }}
+            </a-button>
+          </template>
+          <template v-else>
+            <a-select
+              :value="selectedTemplateArtifactId || undefined"
+              :options="projectLigandArtifactOptions"
+              :placeholder="t('screening.config.projectLigandPlaceholder')"
+              :disabled="!projectId || submitting"
+              :loading="projectArtifactsLoading"
+              show-search
+              allow-clear
+              option-filter-prop="label"
+              style="width: 100%; margin-top: 12px"
+              data-testid="screen-reference-ligand-artifact"
+              @update:value="selectedTemplateArtifactId = coerceId($event)"
+            />
+            <p v-if="!projectId" class="screen-config__hint">
+              {{ t('screening.config.needProject') }}
+            </p>
+            <p v-else-if="!projectLigandArtifacts.length" class="screen-config__hint">
+              {{ t('screening.config.noProjectLigands') }}
+            </p>
+          </template>
           <a-alert
             type="warning"
             show-icon
@@ -1767,7 +2169,19 @@ const visibleParamFields = computed(() =>
 
         <template v-if="isLddmDock">
           <a-form-item :label="t('screening.config.dockLigandTitle')" required data-testid="screen-dock-ligand-section">
-            <div class="screen-config__files">
+            <a-radio-group
+              v-model:value="singleLigandSource"
+              button-style="solid"
+              data-testid="screen-dock-ligand-source"
+            >
+              <a-radio-button value="upload">
+                {{ t('screening.config.sourceUpload') }}
+              </a-radio-button>
+              <a-radio-button value="project">
+                {{ t('screening.config.sourceProject') }}
+              </a-radio-button>
+            </a-radio-group>
+            <div v-if="singleLigandSource === 'upload'" class="screen-config__files">
               <a-upload
                 :before-upload="handleDockLigandUpload"
                 :max-count="1"
@@ -1790,6 +2204,28 @@ const visibleParamFields = computed(() =>
                 {{ t('screening.config.dockUseLigandCenter') }}
               </a-button>
             </div>
+            <template v-else>
+              <a-select
+                :value="selectedSingleLigandArtifactId || undefined"
+                :options="projectLigandArtifactOptions"
+                :placeholder="t('screening.config.projectLigandPlaceholder')"
+                :disabled="!projectId || submitting"
+                :loading="projectArtifactsLoading"
+                show-search
+                allow-clear
+                option-filter-prop="label"
+                style="width: 100%; margin-top: 12px"
+                data-testid="screen-dock-ligand-artifact"
+                @update:value="selectedSingleLigandArtifactId = coerceId($event)"
+              />
+              <p class="screen-config__hint">{{ t('screening.config.projectLigandHint') }}</p>
+              <p v-if="!projectId" class="screen-config__hint">
+                {{ t('screening.config.needProject') }}
+              </p>
+              <p v-else-if="!projectLigandArtifacts.length" class="screen-config__hint">
+                {{ t('screening.config.noProjectLigands') }}
+              </p>
+            </template>
             <p class="screen-config__hint">{{ t('screening.config.dockLigandHint') }}</p>
             <div v-if="dockLigandFile && !dockLigandParsing && dockLigandAtomCount !== null" class="screen-config__hint">
               {{ t('design.molecule.fragmentAtomCount', { count: dockLigandAtomCount, lastIndex: dockLigandAtomCount - 1 }) }}
@@ -1834,6 +2270,19 @@ const visibleParamFields = computed(() =>
         </template>
 
         <a-form-item v-if="!isLddmDock" :label="pocketLabel">
+          <a-radio-group
+            v-if="supportsProjectPocket"
+            v-model:value="pocketSource"
+            button-style="solid"
+            data-testid="screen-pocket-source"
+          >
+            <a-radio-button value="upload">
+              {{ t('screening.config.sourceUpload') }}
+            </a-radio-button>
+            <a-radio-button value="project">
+              {{ t('screening.config.sourceProject') }}
+            </a-radio-button>
+          </a-radio-group>
           <a-select
             v-if="vinaPocketOptions.length"
             :value="vinaPocketId"
@@ -1858,13 +2307,35 @@ const visibleParamFields = computed(() =>
               />
             </a-col>
           </a-row>
-          <a-space wrap>
+          <a-space v-if="pocketSource === 'upload'" wrap>
             <a-upload :before-upload="handlePocketUpload" :max-count="1" accept=".pdb" :file-list="[]" :disabled="submitting">
               <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
             </a-upload>
             <span v-if="pocketName" class="screen-config__file">{{ pocketName }}</span>
             <a-button v-if="pocketName" type="link" :disabled="submitting" @click="clearVinaPocket">{{ t('common.clear') }}</a-button>
           </a-space>
+          <template v-else>
+            <a-select
+              :value="selectedPocketArtifactId || undefined"
+              :options="projectPocketArtifactOptions"
+              :placeholder="t('screening.config.projectPocketPlaceholder')"
+              :disabled="!projectId || submitting"
+              :loading="projectArtifactsLoading"
+              show-search
+              allow-clear
+              option-filter-prop="label"
+              style="width: 100%; margin-top: 12px"
+              data-testid="screen-pocket-artifact"
+              @update:value="selectedPocketArtifactId = coerceId($event)"
+            />
+            <p class="screen-config__hint">{{ t('screening.config.projectPocketHint') }}</p>
+            <p v-if="!projectId" class="screen-config__hint">
+              {{ t('screening.config.needProject') }}
+            </p>
+            <p v-else-if="!projectPocketArtifacts.length" class="screen-config__hint">
+              {{ t('screening.config.noProjectPockets') }}
+            </p>
+          </template>
           <p class="screen-config__hint">{{ pocketCenterHint }}</p>
           <a-alert
             v-if="dockingEngine === 'gnina' && pocketFile"
@@ -1896,14 +2367,16 @@ const visibleParamFields = computed(() =>
             >
               <a-switch
                 v-model:checked="pharmacophoreFilter"
-                :disabled="submitting || !referenceLigandReady"
+                :disabled="submitting || !referenceLigandReady || vinaTemplateLigandUnsupported"
                 data-testid="screening-pharmacophore-filter"
               />
               <p class="screen-config__hint" data-testid="screening-pharmacophore-reference-hint">
                 {{
-                  referenceLigandReady
-                    ? t('screening.config.pharmacophoreFilterHint')
-                    : t('screening.config.pharmacophoreNeedsReference')
+                  vinaTemplateLigandUnsupported
+                    ? t('screening.config.vinaTemplateLigandPending')
+                    : referenceLigandReady
+                      ? t('screening.config.pharmacophoreFilterHint')
+                      : t('screening.config.pharmacophoreNeedsReference')
                 }}
               </p>
             </a-form-item>
@@ -2190,6 +2663,18 @@ const visibleParamFields = computed(() =>
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 12px;
+}
+
+.screen-config__project-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.screen-config__step-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ant-color-text-secondary, var(--theme-text-secondary));
 }
 
 .screen-config__files {

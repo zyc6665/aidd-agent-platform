@@ -9,6 +9,7 @@ const pushMock = vi.fn()
 const listProjectsMock = vi.fn()
 const listCandidateSetsMock = vi.fn()
 const exportCandidateSetMock = vi.fn()
+const getAllProjectArtifactsMock = vi.fn()
 const listTargetsMock = vi.fn()
 const getTargetMock = vi.fn()
 const listStructuresMock = vi.fn()
@@ -79,6 +80,10 @@ vi.mock('@/api/projects', () => ({
 vi.mock('@/api/compounds', () => ({
   listCandidateSets: (...args: unknown[]) => listCandidateSetsMock(...args),
   exportCandidateSet: (...args: unknown[]) => exportCandidateSetMock(...args)
+}))
+
+vi.mock('@/api/artifacts', () => ({
+  getAllProjectArtifacts: (...args: unknown[]) => getAllProjectArtifactsMock(...args)
 }))
 
 vi.mock('@/api/targets', () => ({
@@ -179,6 +184,32 @@ const ASwitchStub = defineComponent({
 
 const mountedWrappers: Array<ReturnType<typeof mount>> = []
 
+function artifactFixture(kind: 'ligand' | 'pocket' | 'protein', suffix = '1') {
+  const isLigand = kind === 'ligand'
+  const isProtein = kind === 'protein'
+  const explicitType = isLigand ? 'ligand_structure' : isProtein ? 'protein_structure' : 'binding_pocket'
+  return {
+    id: `artifact-${suffix}`,
+    project_id: 'p1',
+    artifact_type: explicitType,
+    semantic_type: `${explicitType}@1`,
+    standard_type: explicitType,
+    name: isLigand ? `Project ligand ${suffix}` : isProtein ? `Project protein ${suffix}` : `Project pocket ${suffix}`,
+    latest_version: {
+      id: `version-${suffix}`,
+      version: 1,
+      filename: isLigand ? `project-${suffix}.sdf` : `project-${suffix}.pdb`,
+      status: 'ready',
+      content_type: isLigand ? 'chemical/x-mdl-sdfile' : 'chemical/x-pdb',
+      size_bytes: 1,
+      sha256: 'sha',
+      created_at: '2026-01-01T00:00:00Z'
+    },
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z'
+  }
+}
+
 function mountPage(props: Record<string, unknown> = {}, stubOverrides: Record<string, unknown> = {}) {
   const wrapper = mount(ScreenConfig, {
     props,
@@ -241,6 +272,8 @@ describe('ScreenConfig input sources', () => {
     submitToolTaskMock.mockReset()
     listCandidateSetsMock.mockReset()
     exportCandidateSetMock.mockReset()
+    getAllProjectArtifactsMock.mockReset()
+    getAllProjectArtifactsMock.mockResolvedValue({ data: { items: [], total: 0 } })
     listTargetsMock.mockReset()
     getTargetMock.mockReset()
     listStructuresMock.mockReset()
@@ -380,6 +413,7 @@ describe('ScreenConfig input sources', () => {
     await flushPromises()
 
     const groups = wrapper.findAllComponents(ARadioGroupStub)
+    // Vina 下参考配体与项目口袋产物入口都不渲染，只剩工作流、受体、配体三组来源。
     expect(groups).toHaveLength(3)
     groups[1]!.vm.$emit('update:value', 'project')
     groups[2]!.vm.$emit('update:value', 'candidate')
@@ -1527,7 +1561,7 @@ describe('ScreenConfig input sources', () => {
     ])
   })
 
-  it('Vina：启用参考配体 3D 药效团后提交 3 个参数并上传 template_ligand', async () => {
+  it('Vina：template_ligand 槽未接入（#284），隐藏参考配体并禁用 3D 药效团过滤', async () => {
     const makeTextFile = (name: string, text: string) => {
       const file = new File([text], name)
       Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
@@ -1545,16 +1579,13 @@ describe('ScreenConfig input sources', () => {
     const vm = wrapper.vm as unknown as { ligandSource: string; inlineText: string }
     vm.ligandSource = 'inline'
     vm.inlineText = 'CCO\tethanol'
-    const referenceUpload = wrapper
-      .findAllComponents(AUploadStub)
-      .find(item => item.attributes('data-testid') === 'screen-reference-ligand-upload')!
-    ;(referenceUpload.props('beforeUpload') as (f: File) => boolean)(makeTextFile('reference.sdf', 'reference'))
     await flushPromises()
 
-    await wrapper.find('[data-testid="screening-pharmacophore-filter"]').trigger('click')
-    await wrapper.find('[data-testid="screening-pharmacophore-tolerance"]').setValue('1.4')
-    await wrapper.find('[data-testid="screening-pharmacophore-min-match-ratio"]').setValue('0.4')
-    await flushPromises()
+    // Vina 不提供参考配体入口，药效团开关禁用并明确提示槽位尚未接入。
+    expect(wrapper.find('[data-testid="screen-reference-ligand-section"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="screening-pharmacophore-reference-hint"]').text())
+      .toContain('screening.config.vinaTemplateLigandPending')
 
     await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
     await flushPromises()
@@ -1564,16 +1595,13 @@ describe('ScreenConfig input sources', () => {
       params: Record<string, unknown>
       standardInputUploads: Record<string, string>
     }
-    expect(payload.params).toMatchObject({
-      pharmacophore_filter: true,
-      pharmacophore_tolerance: 1.4,
-      pharmacophore_min_match_ratio: 0.4
-    })
-    expect(payload.params).toMatchObject({ pharmacophore_min_features: 3 })
-    expect(payload.standardInputUploads.template_ligand).toBe('file-uploaded')
+    expect(payload.params).not.toHaveProperty('pharmacophore_filter')
+    expect(payload.params).not.toHaveProperty('pharmacophore_tolerance')
+    expect(payload.params).not.toHaveProperty('pharmacophore_min_match_ratio')
+    expect(payload.standardInputUploads).not.toHaveProperty('template_ligand')
   })
 
-  it('启用 3D 药效团但未上传参考配体时，handleSubmit 拦截并提示', async () => {
+  it('Vina 下若程序化启用 3D 药效团，handleSubmit 仍拦截并提示槽位未接入', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const vm = wrapper.vm as unknown as {
@@ -1588,6 +1616,444 @@ describe('ScreenConfig input sources', () => {
 
     expect(submitToolTaskMock).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="screen-config-error"]').text())
-      .toContain('screening.config.pharmacophoreNeedsReference')
+      .toContain('screening.config.vinaTemplateLigandPending')
+  })
+
+  it('shows numbered receptor cascade labels and binds empty values as undefined', async () => {
+    route.query = { project_id: 'p1' }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const receptorGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+    receptorGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="screen-config-target-step"]').text()).toContain(
+      'screening.config.targetStep'
+    )
+    expect(wrapper.get('[data-testid="screen-config-protein-step"]').text()).toContain(
+      'screening.config.proteinStep'
+    )
+    expect(wrapper.get('[data-testid="screen-config-structure-step"]').text()).toContain(
+      'screening.config.structureStep'
+    )
+
+    const selectValue = (testId: string) =>
+      wrapper
+        .findAllComponents(ASelectStub)
+        .find(select => select.attributes('data-testid') === testId)!
+        .props('value')
+
+    expect(selectValue('screen-config-target')).toBeUndefined()
+
+    await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
+    await flushPromises()
+    expect(selectValue('screen-config-protein')).toBeUndefined()
+
+    await wrapper.find('[data-testid="screen-config-protein"]').setValue('pr1')
+    await flushPromises()
+    expect(selectValue('screen-config-structure')).toBeUndefined()
+
+    const ligandSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-ligand-source')!
+    ligandSourceGroup.vm.$emit('update:value', 'candidate')
+    await flushPromises()
+
+    expect(selectValue('screen-config-candidate-set')).toBeUndefined()
+  })
+
+  it('binds a project ligand artifact as the 3D reference ligand without uploading it', async () => {
+    route.query = { project_id: 'p1' }
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    const referenceArtifact = artifactFixture('ligand', 'reference')
+    getAllProjectArtifactsMock.mockResolvedValue({ data: { items: [referenceArtifact], total: 1 } })
+
+    const wrapper = mountPage()
+    await flushPromises()
+
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'template-dock')
+    await flushPromises()
+
+    const groups = wrapper.findAllComponents(ARadioGroupStub)
+    const receptorGroup = groups.find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+    receptorGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-protein"]').setValue('pr1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-structure"]').setValue('s1')
+    await flushPromises()
+
+    const ligandSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-ligand-source')!
+    ligandSourceGroup.vm.$emit('update:value', 'candidate')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-candidate-set"]').setValue('set-1')
+    await flushPromises()
+
+    const templateSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-template-ligand-source')!
+    templateSourceGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-template-ligand-artifact"]').setValue('version-reference')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="screening-pharmacophore-filter"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(uploadFileMock).not.toHaveBeenCalled()
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      inputBindings: Record<string, string>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.inputBindings.template_ligand).toBe('version-reference')
+    expect(payload.standardInputUploads).not.toHaveProperty('template_ligand')
+    expect(pushMock).toHaveBeenCalledWith('/tasks/task-1/screening')
+  })
+
+  it('GNINA binds a project binding_pocket artifact without uploading a pocket file', async () => {
+    route.query = { project_id: 'p1' }
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    const pocketArtifact = artifactFixture('pocket', 'pocket')
+    getAllProjectArtifactsMock.mockResolvedValue({ data: { items: [pocketArtifact], total: 1 } })
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const receptorGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+    receptorGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-protein"]').setValue('pr1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-structure"]').setValue('s1')
+    await flushPromises()
+
+    const ligandSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-ligand-source')!
+    ligandSourceGroup.vm.$emit('update:value', 'candidate')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-candidate-set"]').setValue('set-1')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+    }
+    vm.vinaPocketCoordinates.x = 10
+    vm.vinaPocketCoordinates.y = 20
+    vm.vinaPocketCoordinates.z = 30
+    await flushPromises()
+
+    const pocketSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-pocket-source')!
+    pocketSourceGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-pocket-artifact"]').setValue('version-pocket')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(uploadFileMock).not.toHaveBeenCalled()
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      inputBindings: Record<string, string>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.inputBindings.binding_pocket).toBe('version-pocket')
+    expect(payload.standardInputUploads).not.toHaveProperty('binding_pocket')
+  })
+
+  it('binds a project ligand artifact for single-molecule docking without uploading it', async () => {
+    route.query = { project_id: 'p1' }
+    const singleArtifact = artifactFixture('ligand', 'single')
+    getAllProjectArtifactsMock.mockResolvedValue({ data: { items: [singleArtifact], total: 1 } })
+
+    const wrapper = mountPage()
+    await flushPromises()
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-vina')
+    await flushPromises()
+
+    const receptorGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+    receptorGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-protein"]').setValue('pr1')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-structure"]').setValue('s1')
+    await flushPromises()
+
+    const singleSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-single-ligand-source')!
+    // 单分子 Vina 的项目配体入口必须保留（Vina 只是不接受项目口袋/模板产物）。
+    expect(singleSourceGroup.findAll('.radio-button').map(button => button.text())).toContain(
+      'screening.config.sourceProject'
+    )
+    singleSourceGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-single-ligand-artifact"]').setValue('version-single')
+    await flushPromises()
+
+    // Vina 不提供项目口袋产物入口：用中心坐标满足单分子对接的口袋要求。
+    expect(wrapper.find('[data-testid="screen-pocket-source"]').exists()).toBe(false)
+    const vm = wrapper.vm as unknown as {
+      vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+    }
+    vm.vinaPocketCoordinates.x = 10
+    vm.vinaPocketCoordinates.y = 20
+    vm.vinaPocketCoordinates.z = 30
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      inputBindings: Record<string, string>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.inputBindings.ligand_sdf).toBe('version-single')
+    expect(payload.inputBindings).not.toHaveProperty('binding_pocket')
+    expect(payload.standardInputUploads).not.toHaveProperty('ligand_sdf')
+  })
+
+  const bindingMatrix = [
+    { engine: 'vina', allowsPocketArtifact: false, allowsTemplateArtifact: false },
+    { engine: 'gnina', allowsPocketArtifact: true, allowsTemplateArtifact: true }
+  ] as const
+
+  it.each(bindingMatrix)(
+    '$engine：只绑定契约允许的项目产物槽位（pocket / template_ligand / ligand_sdf / protein_pdb）',
+    async ({ engine, allowsPocketArtifact, allowsTemplateArtifact }) => {
+      route.query = { project_id: 'p1' }
+      mockModelState.optionsRef!.value = [
+        { slug: 'autodock-vina-docking' },
+        { slug: 'gnina-docking' }
+      ]
+      getAllProjectArtifactsMock.mockResolvedValue({
+        data: {
+          items: [
+            artifactFixture('protein', 'protein'),
+            artifactFixture('ligand', 'single'),
+            artifactFixture('ligand', 'reference'),
+            artifactFixture('pocket', 'pocket')
+          ],
+          total: 4
+        }
+      })
+
+      const wrapper = mountPage()
+      await flushPromises()
+      if (engine === 'gnina') {
+        await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+        await flushPromises()
+      }
+      wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'single-vina')
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        receptorSource: string
+        selectedReceptorArtifactId: string
+        singleLigandSource: string
+        selectedSingleLigandArtifactId: string
+        pocketSource: string
+        selectedPocketArtifactId: string
+        templateLigandSource: string
+        selectedTemplateArtifactId: string
+        vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+      }
+      vm.receptorSource = 'artifact'
+      vm.selectedReceptorArtifactId = 'version-protein'
+      vm.singleLigandSource = 'project'
+      vm.selectedSingleLigandArtifactId = 'version-single'
+      await flushPromises()
+
+      // 受体来源切换会清空坐标，必须在它稳定后再填中心。
+      vm.vinaPocketCoordinates.x = 10
+      vm.vinaPocketCoordinates.y = 20
+      vm.vinaPocketCoordinates.z = 30
+      vm.pocketSource = 'project'
+      vm.selectedPocketArtifactId = 'version-pocket'
+      vm.templateLigandSource = 'project'
+      vm.selectedTemplateArtifactId = 'version-reference'
+      await flushPromises()
+
+      await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+      await flushPromises()
+
+      expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+      const payload = submitToolTaskMock.mock.calls[0]![0] as {
+        inputBindings: Record<string, string>
+        standardInputUploads: Record<string, string>
+      }
+      const expectedBindings: Record<string, string> = {
+        protein_pdb: 'version-protein',
+        ligand_sdf: 'version-single'
+      }
+      if (allowsPocketArtifact) expectedBindings.binding_pocket = 'version-pocket'
+      if (allowsTemplateArtifact) expectedBindings.template_ligand = 'version-reference'
+      expect(payload.inputBindings).toEqual(expectedBindings)
+      expect(payload.standardInputUploads).not.toHaveProperty('template_ligand')
+    }
+  )
+
+  it('切换引擎会清空项目口袋/模板产物绑定，切回 Vina 时来源回到本地上传', async () => {
+    route.query = { project_id: 'p1' }
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    getAllProjectArtifactsMock.mockResolvedValue({
+      data: {
+        items: [artifactFixture('pocket', 'pocket'), artifactFixture('ligand', 'reference')],
+        total: 2
+      }
+    })
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      pocketSource: string
+      selectedPocketArtifactId: string
+      templateLigandSource: string
+      selectedTemplateArtifactId: string
+    }
+    vm.pocketSource = 'project'
+    vm.selectedPocketArtifactId = 'version-pocket'
+    vm.templateLigandSource = 'project'
+    vm.selectedTemplateArtifactId = 'version-reference'
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('vina')
+    await flushPromises()
+
+    expect(vm.selectedPocketArtifactId).toBe('')
+    expect(vm.pocketSource).toBe('upload')
+    expect(vm.selectedTemplateArtifactId).toBe('')
+    expect(vm.templateLigandSource).toBe('upload')
+  })
+
+  it('口袋产物只认显式 binding_pocket 类型，蛋白质 PDB 不会因扩展名泄漏进可选列表', async () => {
+    route.query = { project_id: 'p1' }
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    const proteinArtifact = artifactFixture('protein', 'protein')
+    const pocketArtifact = artifactFixture('pocket', 'pocket')
+    const legacyUntypedPocket = {
+      id: 'artifact-legacy-pocket',
+      project_id: 'p1',
+      name: 'Legacy pocket PDB',
+      latest_version: { id: 'version-legacy-pocket', version: 1, filename: 'legacy-pocket.pdb' }
+    }
+    getAllProjectArtifactsMock.mockResolvedValue({
+      data: { items: [proteinArtifact, pocketArtifact, legacyUntypedPocket], total: 3 }
+    })
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const pocketSourceGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-pocket-source')!
+    pocketSourceGroup.vm.$emit('update:value', 'project')
+    await flushPromises()
+
+    const pocketOptions = wrapper
+      .findAllComponents(ASelectStub)
+      .find(select => select.attributes('data-testid') === 'screen-pocket-artifact')!
+      .props('options') as Array<{ value: string }>
+    expect(pocketOptions.map(option => option.value).sort()).toEqual([
+      'version-legacy-pocket',
+      'version-pocket'
+    ])
+    expect(pocketOptions.map(option => option.value)).not.toContain('version-protein')
+  })
+
+  it('从项目产物选择受体蛋白（protein_structure）时直接通过 input_bindings.protein_pdb 绑定且不重复上传', async () => {
+    route.query = { project_id: 'p1' }
+    getAllProjectArtifactsMock.mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'art-rec-1',
+            name: '4yhj_receptor',
+            artifact_type: 'protein_structure',
+            latest_version: { id: 'ver-rec-1', version: 1, filename: '4yhj.pdb' },
+          },
+        ],
+      },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const receptorGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+    receptorGroup.vm.$emit('update:value', 'artifact')
+    await flushPromises()
+
+    const receptorArtifactSelect = wrapper.find('[data-testid="screen-config-receptor-artifact"]')
+    expect(receptorArtifactSelect.exists()).toBe(true)
+    await receptorArtifactSelect.setValue('ver-rec-1')
+    await flushPromises()
+
+    const ligandGroup = wrapper
+      .findAllComponents(ARadioGroupStub)
+      .find(group => group.attributes('data-testid') === 'screen-config-ligand-source')!
+    ligandGroup.vm.$emit('update:value', 'candidate')
+    await flushPromises()
+    await wrapper.find('[data-testid="screen-config-candidate-set"]').setValue('set-1')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="screen-config-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(uploadFileMock).not.toHaveBeenCalled()
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      inputBindings: Record<string, string>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.inputBindings.protein_pdb).toBe('ver-rec-1')
+    expect(payload.standardInputUploads).not.toHaveProperty('protein_pdb')
   })
 })

@@ -26,6 +26,7 @@ export interface SubmitToolTaskInput {
   projectId?: string
   name?: string
   params: Record<string, unknown>
+  inputBindings?: Record<string, string>
   standardInputUploads: Record<string, string>
 }
 
@@ -41,6 +42,9 @@ export async function submitToolTask(input: SubmitToolTaskInput): Promise<Task> 
     tool_id: tool.toolId,
     tool_version_id: tool.toolVersionId,
     params: input.params,
+    ...(input.inputBindings && Object.keys(input.inputBindings).length
+      ? { input_bindings: input.inputBindings }
+      : {}),
     standard_input_uploads: input.standardInputUploads
   })
   return response.data
