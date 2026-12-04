@@ -351,11 +351,11 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   grid-template-columns: minmax(240px, 1.1fr) minmax(480px, 2fr);
   gap: 18px;
   padding: 20px 22px;
-  border: 1px solid var(--ant-color-border-secondary, #e5e7eb);
+  border: 1px solid var(--theme-border-strong, rgba(255, 255, 255, 0.14));
   border-radius: 12px;
   background:
-    radial-gradient(circle at 10% 20%, rgba(59, 130, 246, 0.12), transparent 36%),
-    var(--ant-color-bg-container, #fff);
+    radial-gradient(circle at 10% 20%, rgba(59, 130, 246, 0.14), transparent 36%),
+    var(--theme-bg-surface, #131318);
 }
 
 .affinity-hero__identity {
@@ -370,7 +370,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--ant-color-text-tertiary, #8c8c8c);
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-hero__title {
@@ -378,7 +378,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   font-size: 28px;
   line-height: 1.1;
   font-weight: 700;
-  color: var(--ant-color-text, #111827);
+  color: var(--theme-text-primary, #f1f5f9);
 }
 
 .affinity-hero__meta {
@@ -386,7 +386,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   flex-wrap: wrap;
   gap: 8px 16px;
   font-size: 13px;
-  color: var(--ant-color-text-secondary, #595959);
+  color: var(--theme-text-secondary, #94a3b8);
 }
 
 .affinity-hero__report {
@@ -395,7 +395,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   gap: 8px 16px;
   margin-top: 4px;
   font-size: 11px;
-  color: var(--ant-color-text-tertiary, #8c8c8c);
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-mono {
@@ -415,9 +415,9 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   gap: 6px;
   min-height: 112px;
   padding: 14px 16px;
-  border: 1px solid var(--ant-color-border-secondary, #e5e7eb);
+  border: 1px solid var(--theme-border-strong, rgba(255, 255, 255, 0.14));
   border-radius: 10px;
-  background: var(--ant-color-bg-container, #fff);
+  background: var(--theme-bg-elevated, #1a1a21);
 }
 
 .affinity-kpi--score {
@@ -436,7 +436,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   line-height: 1.05;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: var(--ant-color-text, #111827);
+  color: var(--theme-text-primary, #f1f5f9);
 }
 
 .affinity-kpi__value--score {
@@ -454,7 +454,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 .affinity-kpi__muted,
 .affinity-kpi__hint {
   font-size: 12px;
-  color: var(--ant-color-text-tertiary, #8c8c8c);
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-quality {
@@ -476,9 +476,9 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 .affinity-panel {
   min-width: 0;
   padding: 16px 18px;
-  border: 1px solid var(--ant-color-border-secondary, #e5e7eb);
+  border: 1px solid var(--theme-border-strong, rgba(255, 255, 255, 0.14));
   border-radius: 12px;
-  background: var(--ant-color-bg-container, #fff);
+  background: var(--theme-bg-surface, #131318);
 }
 
 .affinity-panel__head {
@@ -492,14 +492,14 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   margin: 0;
   font-size: 14px;
   font-weight: 700;
-  color: var(--ant-color-text, #111827);
+  color: var(--theme-text-primary, #f1f5f9);
 }
 
 .affinity-panel__head p {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--ant-color-text-tertiary, #8c8c8c);
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-candidate-name {
@@ -522,7 +522,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   min-width: 32px;
   overflow: hidden;
   border-radius: 999px;
-  background: var(--ant-color-fill-secondary, #f0f0f0);
+  background: var(--theme-bg-hover, rgba(255, 255, 255, 0.08));
 }
 
 .affinity-score-bar i {
@@ -533,7 +533,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 }
 
 .affinity-candidate-table :deep(.affinity-candidate-row--current) > td {
-  background: rgba(59, 130, 246, 0.09);
+  background: rgba(59, 130, 246, 0.12);
 }
 
 .affinity-direction {
@@ -554,20 +554,20 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   align-items: baseline;
   justify-content: space-between;
   font-size: 12px;
-  color: var(--ant-color-text-secondary, #595959);
+  color: var(--theme-text-secondary, #94a3b8);
 }
 
 .affinity-direction__label strong {
   font-size: 18px;
   font-variant-numeric: tabular-nums;
-  color: var(--ant-color-text, #111827);
+  color: var(--theme-text-primary, #f1f5f9);
 }
 
 .affinity-bar {
   height: 10px;
   overflow: hidden;
   border-radius: 999px;
-  background: var(--ant-color-fill-secondary, #f0f0f0);
+  background: var(--theme-bg-hover, rgba(255, 255, 255, 0.08));
 }
 
 .affinity-bar__fill {
@@ -591,8 +591,8 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--ant-color-text-secondary, #595959);
-  background: var(--ant-color-fill-quaternary, #fafafa);
+  color: var(--theme-text-secondary, #94a3b8);
+  background: var(--theme-surface-sunken, #0d0d11);
 }
 
 .affinity-technical {
@@ -613,15 +613,16 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   gap: 8px;
   padding: 8px 10px;
   border-radius: 8px;
-  background: var(--ant-color-fill-quaternary, #fafafa);
+  background: var(--theme-surface-sunken, #0d0d11);
   font-size: 12px;
 }
 
 .affinity-tech-item span {
-  color: var(--ant-color-text-secondary, #595959);
+  color: var(--theme-text-secondary, #94a3b8);
 }
 
 .affinity-tech-item strong {
+  color: var(--theme-text-primary, #f1f5f9);
   font-variant-numeric: tabular-nums;
 }
 
@@ -636,15 +637,15 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 .affinity-report dd {
   margin: 0;
   padding: 6px 0;
-  border-top: 1px solid var(--ant-color-border-secondary, #f0f0f0);
+  border-top: 1px solid var(--theme-border, rgba(255, 255, 255, 0.06));
 }
 
 .affinity-report dt {
-  color: var(--ant-color-text-tertiary, #8c8c8c);
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-report dd {
-  color: var(--ant-color-text, #111827);
+  color: var(--theme-text-primary, #f1f5f9);
   word-break: break-all;
 }
 

@@ -17,7 +17,13 @@ import { isNumericColumn } from './histogram'
 import { downloadCsv } from './csv-export'
 import { PREDICT_COLUMN_I18N } from '@/types/predict'
 import { resolveModelFamily } from '@/domain/design/modelFamilies'
-import { resolvePredictDetailProfile } from './predictDetailProfiles'
+import { resolvePredictDetailProfile, type PredictDetailMetricDef } from './predictDetailProfiles'
+import {
+  buildColumnIndex,
+  formatPredictNumber,
+  summarizeAdmetRowRisk,
+  type AdmetRowRiskSummary
+} from './admet-risk'
 import { buildPredictDistributionGroups } from './predict-distribution'
 import { isValidHandoffSmiles, uploadMoleculeHandoff } from '@/domain/molecules/result-handoff'
 import type { CsvPreviewColumn, CsvPreviewRow } from '@/domain/tasks/csv-result'
@@ -112,7 +118,32 @@ watch([distributionColumns, affinityColumnKey], ([available, affinityKey]) => {
   if (distributionKey.value && available.some(column => column.key === distributionKey.value)) return
   distributionKey.value = affinityKey || available[0]?.key || ''
 }, { immediate: true })
-function formatStat(value: number): string { return Number(value.toFixed(3)).toString() }
+function formatStat(value: number): string { return formatPredictNumber(value) }
+
+const detailProfile = computed(() => resolvePredictDetailProfile(modelFamily.value))
+const showRiskSummary = computed(() => detailProfile.value.showRadar)
+const columnLookup = computed(() => buildColumnIndex(columns.value))
+function riskMetricLabel(def: PredictDetailMetricDef): string {
+  return def.labelKey ? t(def.labelKey) : (def.label ?? '')
+}
+const riskByRowKey = computed(() => {
+  const map = new Map<string, AdmetRowRiskSummary>()
+  if (!showRiskSummary.value) return map
+  for (const row of rows.value) {
+    const key = row.__rowKey ?? ''
+    if (key) map.set(key, summarizeAdmetRowRisk(row, columnLookup.value, detailProfile.value, riskMetricLabel))
+  }
+  return map
+})
+function riskForRow(record: CsvPreviewRow): AdmetRowRiskSummary | null {
+  return riskByRowKey.value.get(record.__rowKey ?? '') ?? null
+}
+function riskTooltipText(risk: AdmetRowRiskSummary): string {
+  const parts: string[] = []
+  if (risk.badLabels.length) parts.push(`${t('predict.result.riskHighLabel')}: ${risk.badLabels.join('、')}`)
+  if (risk.warnLabels.length) parts.push(`${t('predict.result.riskWarnLabel')}: ${risk.warnLabels.join('、')}`)
+  return parts.length ? parts.join('；') : t('predict.result.riskLowHint')
+}
 
 const matrixColumns = computed(() => {
   const mapped = columns.value.map((column, index) => {
@@ -133,7 +164,20 @@ const matrixColumns = computed(() => {
       } : undefined
     }
   })
-  return [...mapped, { title: t('predict.result.detail'), dataIndex: '__detail', key: '__detail', width: 96, fixed: 'right' as const, align: 'center' as const }]
+  const riskColumn = showRiskSummary.value
+    ? [{
+        title: t('predict.result.riskSummary'),
+        dataIndex: '__risk',
+        key: '__risk',
+        width: 148,
+        align: 'center' as const,
+        sorter: (left: CsvPreviewRow, right: CsvPreviewRow): number =>
+          (riskForRow(left)?.score ?? -1) - (riskForRow(right)?.score ?? -1)
+      }]
+    : []
+  const head = mapped.slice(0, 1)
+  const tail = mapped.slice(1)
+  return [...head, ...riskColumn, ...tail, { title: t('predict.result.detail'), dataIndex: '__detail', key: '__detail', width: 96, fixed: 'right' as const, align: 'center' as const }]
 })
 const exportColumns = computed(() => columns.value.map(column => ({ key: column.key, title: columnTitle(column.key, column.title) })))
 const selectedRows = computed(() => rows.value.filter(row => selectedKeys.value.includes(row.__rowKey ?? '')))
@@ -247,7 +291,7 @@ watch(taskId, () => { void load() }, { immediate: true })
         <a-button data-testid="predict-result-reset" @click="resetFilter">{{ t('predict.result.resetFilter') }}</a-button><span class="predict-result__count">{{ t('predict.result.filterCount', { shown: filteredRows.length, total: rows.length }) }}</span><span v-if="filterRangeInvalid" class="predict-result__filter-warning">{{ t('predict.result.filterRangeInvalid') }}</span>
       </a-space></a-card>
       <a-card :title="t('predict.result.matrix')"><p class="predict-result__hint">{{ t('predict.result.detailHint') }}</p>
-        <a-table :columns="matrixColumns" :data-source="filteredRows" :row-selection="rowSelection" :pagination="{ pageSize: 20, showSizeChanger: true }" :scroll="{ x: 'max-content' }" :row-key="(record: CsvPreviewRow) => record.__rowKey" :custom-row="(record: CsvPreviewRow) => ({ onClick: () => openDetail(record), style: 'cursor: pointer;' })" size="small" data-testid="predict-result-matrix"><template #bodyCell="{ column, record }"><template v-if="column.key === '__detail'"><a-button type="link" size="small" @click.stop="openDetail(record as CsvPreviewRow)">{{ t('predict.result.detail') }}</a-button></template></template></a-table>
+        <a-table :columns="matrixColumns" :data-source="filteredRows" :row-selection="rowSelection" :pagination="{ pageSize: 20, showSizeChanger: true }" :scroll="{ x: 'max-content' }" :row-key="(record: CsvPreviewRow) => record.__rowKey" :custom-row="(record: CsvPreviewRow) => ({ onClick: () => openDetail(record), style: 'cursor: pointer;' })" size="small" data-testid="predict-result-matrix"><template #bodyCell="{ column, record }"><template v-if="column.key === '__risk'"><a-tooltip v-if="riskForRow(record as CsvPreviewRow)" :title="riskTooltipText(riskForRow(record as CsvPreviewRow)!)"><a-tag :color="riskForRow(record as CsvPreviewRow)!.level === 'bad' ? 'red' : riskForRow(record as CsvPreviewRow)!.level === 'warn' ? 'gold' : riskForRow(record as CsvPreviewRow)!.level === 'good' ? 'green' : 'default'" data-testid="predict-risk-tag">{{ riskForRow(record as CsvPreviewRow)!.level === 'bad' ? t('predict.result.riskHighCount', { count: riskForRow(record as CsvPreviewRow)!.badCount }) : riskForRow(record as CsvPreviewRow)!.level === 'warn' ? t('predict.result.riskWarnCount', { count: riskForRow(record as CsvPreviewRow)!.warnCount }) : riskForRow(record as CsvPreviewRow)!.level === 'good' ? t('predict.result.riskLow') : '-' }}</a-tag></a-tooltip></template><template v-else-if="column.key === '__detail'"><a-button type="link" size="small" @click.stop="openDetail(record as CsvPreviewRow)">{{ t('predict.result.detail') }}</a-button></template></template></a-table>
       </a-card>
       <a-card class="predict-result__distribution"><template #title><div class="predict-result__distribution-title"><span>{{ t('predict.result.histograms') }}</span><span class="predict-result__distribution-hint">{{ t('predict.result.distributionHint') }}</span></div></template><template #extra><a-button type="link" size="small" data-testid="predict-distribution-toggle" @click="distributionOpen = !distributionOpen">{{ distributionOpen ? t('predict.result.distributionCollapse') : t('predict.result.distributionExpand') }}<UpOutlined v-if="distributionOpen" /><DownOutlined v-else /></a-button></template>
         <div v-if="distributionOpen"><a-empty v-if="!distributionColumns.length" :description="t('predict.result.noHistogram')" /><template v-else><div class="predict-result__distribution-toolbar"><span class="predict-result__distribution-label">{{ t('predict.result.distributionMetric') }}</span><a-cascader :value="distributionCascadeValue" :options="distributionOptions" :placeholder="t('predict.result.distributionMetric')" expand-trigger="hover" :show-search="true" style="width: 320px" data-testid="predict-distribution-metric" @change="handleDistributionCascadeChange" /></div><div v-if="distributionStats" class="predict-result__distribution-stats"><div><span>{{ t('predict.result.distributionCount') }}</span><strong>{{ distributionStats.count }}</strong></div><div><span>{{ t('predict.result.distributionMin') }}</span><strong>{{ formatStat(distributionStats.min) }}</strong></div><div><span>{{ t('predict.result.distributionMedian') }}</span><strong>{{ formatStat(distributionStats.median) }}</strong></div><div><span>{{ t('predict.result.distributionMax') }}</span><strong>{{ formatStat(distributionStats.max) }}</strong></div></div><MetricDistributionChart v-if="distributionColumn" :points="distributionPoints" :height="320" :bins="12" :median-label="t('predict.result.distributionMedian')" /></template></div>

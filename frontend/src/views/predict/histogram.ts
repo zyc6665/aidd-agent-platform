@@ -2,10 +2,29 @@
 export interface HistogramBin {
   label: string
   count: number
+  start: number
+  end: number
 }
 
-function formatNumber(value: number): string {
-  return Number(value.toFixed(2)).toString()
+function decimalsForStep(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) {
+    return 2
+  }
+  if (step >= 1) {
+    return 2
+  }
+  return Math.min(6, Math.max(2, Math.ceil(-Math.log10(step)) + 1))
+}
+
+function formatBinBound(value: number, step: number): string {
+  if (value === 0) {
+    return '0'
+  }
+  const abs = Math.abs(value)
+  if (abs < 1e-4) {
+    return value.toExponential(1)
+  }
+  return Number(value.toFixed(decimalsForStep(step))).toString()
 }
 
 export function buildHistogram(values: number[], binCount = 10): HistogramBin[] {
@@ -19,7 +38,7 @@ export function buildHistogram(values: number[], binCount = 10): HistogramBin[] 
   const max = Math.max(...finite)
 
   if (min === max) {
-    return [{ label: formatNumber(min), count: finite.length }]
+    return [{ label: formatBinBound(min, 1), count: finite.length, start: min, end: max }]
   }
 
   const width = (max - min) / count
@@ -44,9 +63,29 @@ export function buildHistogram(values: number[], binCount = 10): HistogramBin[] 
   }
 
   return buckets.map(bucket => ({
-    label: `${formatNumber(bucket.start)}–${formatNumber(bucket.end)}`,
-    count: bucket.count
+    label: `${formatBinBound(bucket.start, width)}–${formatBinBound(bucket.end, width)}`,
+    count: bucket.count,
+    start: bucket.start,
+    end: bucket.end
   }))
+}
+
+/** 找到某个数值（如中位数）在直方图类别轴上对应的分箱索引。 */
+export function findHistogramBinIndex(bins: HistogramBin[], value: number): number {
+  if (!bins.length || !Number.isFinite(value)) {
+    return -1
+  }
+  if (value <= bins[0]!.start) {
+    return 0
+  }
+  for (let i = 0; i < bins.length; i += 1) {
+    const bin = bins[i]!
+    const isLast = i === bins.length - 1
+    if (value >= bin.start && (isLast ? value <= bin.end : value < bin.end)) {
+      return i
+    }
+  }
+  return bins.length - 1
 }
 
 /** 判断某列是否为数值列（至少一个非空值，且所有非空值都可解析为有限数字）。 */

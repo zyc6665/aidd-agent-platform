@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { buildHistogram } from './histogram'
+import { buildHistogram, findHistogramBinIndex } from './histogram'
+import { formatPredictNumber } from './admet-risk'
 import { chartColors } from '@/utils/chartTheme'
 
 export interface DistributionPoint {
@@ -15,7 +16,16 @@ const props = withDefaults(
 )
 
 const chartRef = ref<HTMLDivElement | null>(null)
+const isDark = ref(false)
 let chart: echarts.ECharts | null = null
+let themeObserver: MutationObserver | null = null
+
+function readTheme(): boolean {
+  if (typeof document === 'undefined') {
+    return false
+  }
+  return document.documentElement.getAttribute('data-theme') === 'dark'
+}
 
 const sorted = computed(() => [...props.points].sort((left, right) => left.value - right.value))
 
@@ -29,10 +39,10 @@ const median = computed(() => {
 })
 
 function formatNumber(value: number): string {
-  return Number(value.toFixed(3)).toString()
+  return formatPredictNumber(value)
 }
 
-function medianMarkLine() {
+function medianMarkLine(xAxisValue: number | string) {
   if (median.value === null) {
     return undefined
   }
@@ -42,10 +52,10 @@ function medianMarkLine() {
     label: {
       formatter: `${props.medianLabel} ${formatNumber(median.value)}`,
       position: 'insideEndTop' as const,
-      color: '#f0a020',
+      color: '#f5b841',
       fontSize: 11
     },
-    data: [{ xAxis: median.value }]
+    data: [{ xAxis: xAxisValue }]
   }
 }
 
@@ -61,6 +71,12 @@ function render(): void {
     chart.clear()
     return
   }
+
+  const dark = isDark.value
+  const axisTextColor = dark ? '#d9e2ec' : '#4a5568'
+  const axisLineColor = dark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.18)'
+  const splitLineColor = dark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)'
+  const dotLabelColor = dark ? '#cbd5e1' : '#595959'
 
   const dotPlot = sorted.value.length <= 30
   const values = sorted.value.map(point => point.value)
@@ -78,13 +94,16 @@ function render(): void {
           type: 'value',
           min: Number((valueMin - padding).toFixed(2)),
           max: Number((valueMax + padding).toFixed(2)),
-          axisLabel: { fontSize: 10, formatter: (value: number) => formatNumber(value) }
+          axisLabel: { fontSize: 10, color: axisTextColor, formatter: (value: number) => formatNumber(value) },
+          axisLine: { lineStyle: { color: axisLineColor } },
+          splitLine: { lineStyle: { color: splitLineColor } }
         },
         yAxis: {
           type: 'category',
           inverse: true,
           data: sorted.value.map(point => point.label),
-          axisLabel: { fontSize: 11, width: 92, overflow: 'truncate' }
+          axisLabel: { fontSize: 11, color: axisTextColor, width: 92, overflow: 'truncate' },
+          axisLine: { lineStyle: { color: axisLineColor } }
         },
         series: [
           {
@@ -96,31 +115,39 @@ function render(): void {
               show: true,
               position: 'right',
               fontSize: 11,
-              color: '#8c8c8c',
+              color: dotLabelColor,
               formatter: (params: unknown) => formatNumber(Number((params as { value?: number }).value ?? 0))
             },
-            markLine: medianMarkLine()
+            markLine: median.value !== null ? medianMarkLine(median.value) : undefined
           }
         ]
       }
     : (() => {
-        const bins = buildHistogram(sorted.value.map(point => point.value), props.bins)
+        const bins = buildHistogram(values, props.bins)
+        const medianBinIndex = median.value !== null ? findHistogramBinIndex(bins, median.value) : -1
         return {
-          grid: { left: 46, right: 24, top: 24, bottom: 42 },
+          grid: { left: 46, right: 24, top: 28, bottom: 52 },
           tooltip: { trigger: 'axis' },
           xAxis: {
             type: 'category',
             data: bins.map(bin => bin.label),
-            axisLabel: { fontSize: 10, rotate: 30 }
+            axisLabel: { fontSize: 10, rotate: 30, color: axisTextColor },
+            axisLine: { lineStyle: { color: axisLineColor } }
           },
-          yAxis: { type: 'value', minInterval: 1 },
+          yAxis: {
+            type: 'value',
+            minInterval: 1,
+            axisLabel: { fontSize: 10, color: axisTextColor },
+            axisLine: { lineStyle: { color: axisLineColor } },
+            splitLine: { lineStyle: { color: splitLineColor } }
+          },
           series: [
             {
               type: 'bar',
               data: bins.map(bin => bin.count),
               barWidth: '62%',
               itemStyle: { color: chartColors.primary },
-              markLine: medianMarkLine()
+              markLine: medianBinIndex >= 0 ? medianMarkLine(medianBinIndex) : undefined
             }
           ]
         }
@@ -134,6 +161,17 @@ function resize(): void {
 }
 
 onMounted(() => {
+  isDark.value = readTheme()
+  if (typeof MutationObserver !== 'undefined') {
+    themeObserver = new MutationObserver(() => {
+      isDark.value = readTheme()
+      render()
+    })
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme']
+    })
+  }
   render()
   window.addEventListener('resize', resize)
 })
@@ -149,6 +187,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  themeObserver?.disconnect()
+  themeObserver = null
   window.removeEventListener('resize', resize)
   chart?.dispose()
   chart = null
