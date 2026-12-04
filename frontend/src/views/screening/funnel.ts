@@ -8,7 +8,15 @@
 
 import { rowMoleculeKey } from './molecule-key'
 
-export type FunnelStageKey = 'input' | 'pharmacophore' | 'docking' | 'cutoff' | 'coreRmsd' | 'kept' | 'docked'
+export type FunnelStageKey =
+  | 'input'
+  | 'pharmacophore'
+  | 'pharmacophore3d'
+  | 'docking'
+  | 'cutoff'
+  | 'coreRmsd'
+  | 'kept'
+  | 'docked'
 
 export interface FunnelStage {
   key: FunnelStageKey
@@ -31,22 +39,31 @@ export function funnelFromRankedRows(rows: Array<Record<string, string>>): Funne
     // GNINA `output_poses="all"` 每个构象一行：漏斗按分子去重，避免 1 个分子 × 9 个构象被算成 9 个分子。
     const input = countUniqueMolecules(rows)
     const hasCoreRmsd = rows.some(row => Boolean(row.stage_core_rmsd?.trim()))
+    const hasPharmacophore3d = rows.some(row => Boolean(row.stage_pharmacophore_3d?.trim()))
     const docked = countUniqueMolecules(rows, row => isTruthyFlag(row.stage_docked))
     const core = countUniqueMolecules(rows, row => isTruthyFlag(row.stage_core_rmsd))
+    const pharmacophore3d = countUniqueMolecules(rows, row => isTruthyFlag(row.stage_pharmacophore_3d))
     const kept = countUniqueMolecules(rows, row => isTruthyFlag(row.passes))
-    return hasCoreRmsd
-      ? [{ key: 'input', remaining: input }, { key: 'docked', remaining: docked }, { key: 'coreRmsd', remaining: core }, { key: 'kept', remaining: kept }]
-      : [{ key: 'input', remaining: input }, { key: 'docked', remaining: docked }, { key: 'kept', remaining: kept }]
+    return [
+      { key: 'input', remaining: input },
+      { key: 'docked', remaining: docked },
+      ...(hasCoreRmsd ? [{ key: 'coreRmsd' as const, remaining: core }] : []),
+      ...(hasPharmacophore3d ? [{ key: 'pharmacophore3d' as const, remaining: pharmacophore3d }] : []),
+      { key: 'kept', remaining: kept }
+    ]
   }
   const afterPharmacophore = rows.filter(row => isTruthyFlag(row.stage_pharmacophore)).length
   const afterDocking = rows.filter(row => isTruthyFlag(row.stage_docking)).length
+  const afterPharmacophore3d = rows.filter(row => isTruthyFlag(row.stage_pharmacophore_3d)).length
   const afterCutoff = rows.filter(row => isTruthyFlag(row.stage_cutoff)).length
   const kept = rows.filter(row => isTruthyFlag(row.passes)).length
+  const hasPharmacophore3d = rows.some(row => Boolean(row.stage_pharmacophore_3d?.trim()))
 
   return [
     { key: 'input', remaining: total },
     { key: 'pharmacophore', remaining: afterPharmacophore },
     { key: 'docking', remaining: afterDocking },
+    ...(hasPharmacophore3d ? [{ key: 'pharmacophore3d' as const, remaining: afterPharmacophore3d }] : []),
     { key: 'cutoff', remaining: afterCutoff },
     { key: 'kept', remaining: kept }
   ]

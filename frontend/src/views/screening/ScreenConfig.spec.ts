@@ -35,6 +35,9 @@ const GNINA_SCHEMA_KEYS = [
   'seed',
   'device',
   'output_poses',
+  'pharmacophore_filter',
+  'pharmacophore_tolerance',
+  'pharmacophore_min_match_ratio',
   'center_x',
   'center_y',
   'center_z'
@@ -166,6 +169,14 @@ const AInputNumberStub = {
     @input="$emit('update:value', $event.target.value === '' ? null : Number($event.target.value))" />`
 }
 
+const ASwitchStub = defineComponent({
+  name: 'ASwitchStub',
+  props: ['checked', 'disabled'],
+  emits: ['update:checked'],
+  template: `<button type="button" class="a-switch" :disabled="disabled"
+    @click="$emit('update:checked', !checked)"><slot /></button>`
+})
+
 const mountedWrappers: Array<ReturnType<typeof mount>> = []
 
 function mountPage(props: Record<string, unknown> = {}, stubOverrides: Record<string, unknown> = {}) {
@@ -183,6 +194,7 @@ function mountPage(props: Record<string, unknown> = {}, stubOverrides: Record<st
         'a-upload': AUploadStub,
         'a-input': AInputStub,
         'a-input-number': AInputNumberStub,
+        'a-switch': ASwitchStub,
         'a-tag': { template: '<span class="tag"><slot /></span>' },
         'a-alert': { props: ['message'], template: '<div class="alert">{{ message }}</div>' },
         'a-row': { template: '<div><slot /></div>' },
@@ -1398,5 +1410,184 @@ describe('ScreenConfig input sources', () => {
     }
     expect(payload.params).toMatchObject({ center_x: 11.5, center_y: 20, center_z: 30 })
     expect(payload.standardInputUploads).not.toHaveProperty('binding_pocket')
+  })
+
+  it('GNINA：参考配体 3D 药效团开关缺参考配体时禁用，上传后可提交 3 个参数', async () => {
+    mockModelState.optionsRef!.value = [
+      { slug: 'autodock-vina-docking' },
+      { slug: 'gnina-docking' }
+    ]
+    submitToolTaskMock.mockResolvedValue({ id: 'task-gnina-pharmacophore' })
+
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="screening-engine-select"]').setValue('gnina')
+    await flushPromises()
+
+    const uploads = wrapper.findAllComponents(AUploadStub)
+    await (uploads[0]!.props('beforeUpload') as (f: File) => Promise<boolean>)(
+      makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
+    )
+    const vm = wrapper.vm as unknown as {
+      ligandSource: string
+      inlineText: string
+      vinaPocketCoordinates: { x: number | null; y: number | null; z: number | null }
+    }
+    vm.ligandSource = 'inline'
+    vm.inlineText = 'CCO\tethanol'
+    vm.vinaPocketCoordinates.x = 10
+    vm.vinaPocketCoordinates.y = 20
+    vm.vinaPocketCoordinates.z = 30
+    await flushPromises()
+
+    // 常规 dock 模式也能上传参考配体，但未上传前开关禁用并给出提示
+    expect(wrapper.find('[data-testid="screen-reference-ligand-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="screening-pharmacophore-reference-hint"]').text())
+      .toContain('screening.config.pharmacophoreNeedsReference')
+
+    const referenceUpload = wrapper
+      .findAllComponents(AUploadStub)
+      .find(item => item.attributes('data-testid') === 'screen-reference-ligand-upload')!
+    const accepted = (referenceUpload.props('beforeUpload') as (f: File) => boolean)(
+      makeTextFile('reference.sdf', 'reference')
+    )
+    expect(accepted).toBe(false)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screen-reference-ligand-name"]').text()).toContain('reference.sdf')
+    expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="screening-pharmacophore-reference-hint"]').text())
+      .toContain('screening.config.pharmacophoreFilterHint')
+
+    await wrapper.find('[data-testid="screening-pharmacophore-filter"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screening-pharmacophore-params"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="screening-pharmacophore-tolerance"]').element as HTMLInputElement).value).toBe('1.8')
+    expect((wrapper.find('[data-testid="screening-pharmacophore-min-match-ratio"]').element as HTMLInputElement).value).toBe('0.5')
+
+    await wrapper.find('[data-testid="screening-pharmacophore-tolerance"]').setValue('2.2')
+    await wrapper.find('[data-testid="screening-pharmacophore-min-match-ratio"]').setValue('0.65')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      params: Record<string, unknown>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.params).toMatchObject({
+      pharmacophore_filter: true,
+      pharmacophore_tolerance: 2.2,
+      pharmacophore_min_match_ratio: 0.65
+    })
+    expect(payload.standardInputUploads.template_ligand).toBe('file-uploaded')
+  })
+
+  it('Vina：未启用 3D 药效团时提交参数保持原有键集', async () => {
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+
+    const wrapper = mountPage()
+    await flushPromises()
+    const receptorUpload = wrapper
+      .findAllComponents(AUploadStub)
+      .find(item => item.attributes('data-testid') === 'screen-config-receptor-upload')!
+    await (receptorUpload.props('beforeUpload') as (f: File) => Promise<boolean>)(
+      makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
+    )
+    const vm = wrapper.vm as unknown as { ligandSource: string; inlineText: string }
+    vm.ligandSource = 'inline'
+    vm.inlineText = 'CCO\tethanol'
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as { params: Record<string, unknown> }
+    expect(Object.keys(payload.params).sort()).toEqual([
+      'box_size',
+      'docking_score_cutoff',
+      'exhaustiveness',
+      'n_poses',
+      'pharmacophore_min_features',
+      'seed',
+      'top_n'
+    ])
+  })
+
+  it('Vina：启用参考配体 3D 药效团后提交 3 个参数并上传 template_ligand', async () => {
+    const makeTextFile = (name: string, text: string) => {
+      const file = new File([text], name)
+      Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
+      return file
+    }
+
+    const wrapper = mountPage()
+    await flushPromises()
+    const receptorUpload = wrapper
+      .findAllComponents(AUploadStub)
+      .find(item => item.attributes('data-testid') === 'screen-config-receptor-upload')!
+    await (receptorUpload.props('beforeUpload') as (f: File) => Promise<boolean>)(
+      makeTextFile('receptor.pdb', 'ATOM      1  CA  GLY A   1      1.000  2.000  3.000  1.00  0.00           C\nEND\n')
+    )
+    const vm = wrapper.vm as unknown as { ligandSource: string; inlineText: string }
+    vm.ligandSource = 'inline'
+    vm.inlineText = 'CCO\tethanol'
+    const referenceUpload = wrapper
+      .findAllComponents(AUploadStub)
+      .find(item => item.attributes('data-testid') === 'screen-reference-ligand-upload')!
+    ;(referenceUpload.props('beforeUpload') as (f: File) => boolean)(makeTextFile('reference.sdf', 'reference'))
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screening-pharmacophore-filter"]').trigger('click')
+    await wrapper.find('[data-testid="screening-pharmacophore-tolerance"]').setValue('1.4')
+    await wrapper.find('[data-testid="screening-pharmacophore-min-match-ratio"]').setValue('0.4')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(submitToolTaskMock).toHaveBeenCalledTimes(1)
+    const payload = submitToolTaskMock.mock.calls[0]![0] as {
+      params: Record<string, unknown>
+      standardInputUploads: Record<string, string>
+    }
+    expect(payload.params).toMatchObject({
+      pharmacophore_filter: true,
+      pharmacophore_tolerance: 1.4,
+      pharmacophore_min_match_ratio: 0.4
+    })
+    expect(payload.params).toMatchObject({ pharmacophore_min_features: 3 })
+    expect(payload.standardInputUploads.template_ligand).toBe('file-uploaded')
+  })
+
+  it('启用 3D 药效团但未上传参考配体时，handleSubmit 拦截并提示', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      pharmacophoreFilter: boolean
+      handleSubmit: () => Promise<void>
+    }
+    vm.pharmacophoreFilter = true
+    await flushPromises()
+
+    await vm.handleSubmit()
+    await flushPromises()
+
+    expect(submitToolTaskMock).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="screen-config-error"]').text())
+      .toContain('screening.config.pharmacophoreNeedsReference')
   })
 })

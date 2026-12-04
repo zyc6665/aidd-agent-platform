@@ -262,7 +262,7 @@ def test_ensure_3d_optimizes_existing_3d_conformer():
 
 
 @pytest.mark.parametrize("suffix", [".sdf", ".mol"])
-def test_template_box_center_and_input_exclusion(tmp_path, suffix):
+def test_template_box_center_and_input_exclusion(tmp_path, capsys, suffix):
     pytest.importorskip("rdkit")
     from rdkit import Chem
 
@@ -295,13 +295,33 @@ def test_template_box_center_and_input_exclusion(tmp_path, suffix):
         vina.load_ligands(
             files, tmp_path, 42, tmp_path, exclude_non_screening_ligands=True,
         )
+    excluded = ["co-crystal.sdf", "other.sdf"] if suffix == ".sdf" else ["other.sdf"]
+    assert capsys.readouterr().err.strip() == (
+        f"warning: excluded {len(excluded)} non-screening ligand input(s): {', '.join(excluded)}"
+    )
+    excluded_out = []
     (tmp_path / "library.csv").write_text("molecule_id,smiles\nprobe,CCO\n", encoding="utf-8")
     files["ligand_smiles"] = "library.csv"
     assert [
         name for name, _ in vina.load_ligands(
             files, tmp_path, 42, tmp_path, exclude_non_screening_ligands=True,
+            excluded_ligands_out=excluded_out,
         )
     ] == ["probe"]
+    assert excluded_out == excluded
+
+
+def test_template_path_precedence(tmp_path):
+    paths = {}
+    for source in ("staged", "param", "binding"):
+        paths[source] = tmp_path / f"{source}.sdf"
+        paths[source].touch()
+    params = {"template_ligand": paths["param"].name}
+    bindings = {"template_ligand": paths["binding"].name}
+
+    assert vina.load_template_path({"template_ligand": paths["staged"].name}, tmp_path, params, bindings) == paths["staged"]
+    assert vina.load_template_path({}, tmp_path, params, bindings) == paths["param"]
+    assert vina.load_template_path({}, tmp_path, {}, bindings) == paths["binding"]
 
 
 def test_template_ligand_does_not_supply_center_in_dock_mode(tmp_path):

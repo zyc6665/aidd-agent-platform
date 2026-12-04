@@ -48,6 +48,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+sys.path.insert(0, os.environ.get("PLATFORM_SHARED_DIR") or str(Path(__file__).resolve().parents[2] / "shared"))
+from pharmacophore import (  # noqa: E402
+    PHARMACOPHORE_COLUMNS,
+    REFERENCE_NO_FEATURES,
+    REFERENCE_REQUIRED,
+    extract_3d_pharmacophore_features,
+    parse_pharmacophore_parameters,
+    pose_pharmacophore_columns,
+    validate_reference_in_docking_box,
+)
+
 MODES = ("dock", "template_dock", "minimize", "score_only")
 CNN_SCORING_MODES = ("rescore", "refinement", "all", "none")
 TEMPLATE_MODES = ("mcs", "shape")
@@ -882,10 +893,19 @@ def load_template_molecule(path: Path):
 
     if path.suffix.lower() not in {".sdf", ".mol"}:
         raise SystemExit(f"template ligand must be SDF/MOL, got: {path.name}")
-    supplier = Chem.SDMolSupplier(str(path), removeHs=False)
+    supplier = (
+        (Chem.MolFromMolFile(str(path), removeHs=False),) if path.suffix.lower() == ".mol"
+        else Chem.SDMolSupplier(str(path), removeHs=False)
+    )
+    fallback = None  # Preserve older template inputs when 3D filtering is off.
     for mol in supplier:
         if mol is not None and mol.GetNumConformers() > 0:
-            return mol
+            if mol.GetConformer().Is3D():
+                return mol
+            if fallback is None:
+                fallback = mol
+    if fallback is not None:
+        return fallback
     raise SystemExit(f"template ligand has no 3D conformer: {path.name}")
 
 
@@ -1146,6 +1166,8 @@ def _ranked_records(
 ) -> List[Dict[str, Any]]:
     passing: List[Dict[str, Any]] = []
     for record in records:
+        if record.get("mol") is None:
+            continue
         rmsd = None
         if core_smarts is not None and template_mol is not None:
             rmsd = core_rmsd(record["mol"], template_mol, core_smarts)
@@ -1207,6 +1229,7 @@ def main() -> int:
         value = run_params.get(name)
         return default if value is None or value == "" else value
 
+    pharmacophore_filter, pharmacophore_tolerance, min_match_ratio = parse_pharmacophore_parameters(param)
     mode = str(param("mode", "dock")).strip().lower()
     if mode not in MODES:
         raise SystemExit(f"unsupported mode: {mode} (expected one of {', '.join(MODES)})")
@@ -1246,22 +1269,33 @@ def main() -> int:
         files, input_dir, ("pocket",), (".pdb", ".mol2", ".sdf"),
         allow_fallback=False, discover=mode not in POSE_MODES,
     )
-    template_ligand = pick_input(
-        files,
-        input_dir,
-        ("template_ligand", "template", "reference_ligand", "ref_ligand"),
-        (".sdf", ".mol"),
-        allow_fallback=False,
-        discover=mode not in POSE_MODES,
-    )
-    if template_ligand is None:
-        configured_template = run_params.get("template_ligand")
-        if configured_template:
-            template_ligand = resolve_input(input_dir, str(configured_template))
+    template_keywords = ("template_ligand", "template", "reference_ligand", "ref_ligand")
+    template_suffixes = (".sdf", ".mol")
+    try:
+        template_ligand = pick_input(files, input_dir, template_keywords, template_suffixes, discover=False)
+        if template_ligand is None:
+            bindings = params.get("input_bindings") or {}
+            value = run_params.get("template_ligand") or bindings.get("template_ligand")
+            if value:
+                template_ligand = resolve_input(input_dir, str(value))
+        if template_ligand is None and (mode == "template_dock" or pharmacophore_filter):
+            template_ligand = pick_input({}, input_dir, template_keywords, template_suffixes, allow_fallback=False)
+        template_mol = load_template_molecule(template_ligand) if template_ligand else None
+    except (SystemExit, OSError, ValueError) as exc:
+        if pharmacophore_filter:
+            raise SystemExit(f"{REFERENCE_REQUIRED}: {exc}") from exc
+        raise
 
+    has_3d_reference = template_mol is not None and template_mol.GetConformer().Is3D()
+    if pharmacophore_filter and not has_3d_reference:
+        raise SystemExit(REFERENCE_REQUIRED)
     if mode == "template_dock" and template_ligand is None:
         raise SystemExit("template_dock requires a template_ligand input")
-    template_mol = load_template_molecule(template_ligand) if template_ligand else None
+    if mode == "template_dock" and not has_3d_reference:
+        raise SystemExit(f"template ligand has no 3D conformer: {template_ligand.name}")
+    ref_features = extract_3d_pharmacophore_features(template_mol) if has_3d_reference else None
+    if pharmacophore_filter and not ref_features:
+        raise SystemExit(REFERENCE_NO_FEATURES)
 
     # 在准备受体 / 读配体之前先确定盒子：缺盒子属于输入错误，立刻失败。
     box = resolve_box_plan(
@@ -1273,6 +1307,8 @@ def main() -> int:
         autobox_add=autobox_add,
         mode=mode,
     )
+    if pharmacophore_filter and box is not None and box.center is not None:
+        validate_reference_in_docking_box(template_mol, box.center, box_size)
 
     receptor_pdbqt, stripped_heterogens = prepare_receptor(protein, work)
     ligands = load_ligands(files, input_dir, seed, mode)
@@ -1354,6 +1390,20 @@ def main() -> int:
                 records = [{"mol": prepared}]
             _apply_stdout_fallback(records, stdout_scores)
 
+            if ref_features is not None:
+                from rdkit import Chem
+
+                for record in records:
+                    # The GNINA SDF reader is permissive, but feature SMARTS need sanitized atoms.
+                    feature_mol = None
+                    if record.get("mol") is not None:
+                        feature_mol = Chem.Mol(record["mol"])
+                        if Chem.SanitizeMol(feature_mol, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
+                            feature_mol = None
+                    record["pharmacophore"] = pose_pharmacophore_columns(
+                        feature_mol, ref_features, pharmacophore_filter,
+                        pharmacophore_tolerance, min_match_ratio,
+                    )
             ranked = _ranked_records(
                 records,
                 template_mol=template_mol if mode == "template_dock" else None,
@@ -1369,10 +1419,11 @@ def main() -> int:
                 rows.append(row)
                 continue
 
-            selected = ranked[:n_poses] if output_poses == "all" else ranked[:1]
+            pose_limit = n_poses if output_poses == "all" else 1
+            kept_for_ligand = 0
             ligand_pose_rows: List[Dict[str, Any]] = []
             ligand_kept_poses: List[Tuple[int, Any, int, int]] = []
-            for pose_idx, candidate in enumerate(selected, start=1):
+            for pose_idx, candidate in enumerate(ranked, start=1):
                 pose_row = dict(row)
                 pose_row["pose_index"] = pose_idx
                 pose_row["minimized_affinity"] = _format_score(candidate.get("minimized_affinity"))
@@ -1380,6 +1431,13 @@ def main() -> int:
                 pose_row["cnn_affinity"] = _format_score(candidate.get("cnn_affinity"))
                 if candidate.get("core_rmsd") is not None:
                     pose_row["core_rmsd"] = f"{candidate['core_rmsd']:.3f}"
+                pose_row.update(candidate.get("pharmacophore", {}))
+                if pose_row.get("stage_pharmacophore_3d") == "false":
+                    pose_row["error"] = "pharmacophore_3d_below_threshold"
+                    ligand_pose_rows.append(pose_row)
+                    continue
+                if kept_for_ligand >= pose_limit:
+                    continue
                 pose_mol = candidate["mol"]
                 pose_mol.SetProp("_Name", molecule_id)
                 pose_mol.SetProp("molecule_id", molecule_id)
@@ -1394,10 +1452,14 @@ def main() -> int:
                     pose_mol.SetProp("CNNaffinity", f"{candidate['cnn_affinity']:.3f}")
                 if candidate.get("core_rmsd") is not None:
                     pose_mol.SetProp("core_rmsd", f"{candidate['core_rmsd']:.3f}")
+                for field in ("pharmacophore_score", "pharmacophore_matched"):
+                    if pose_row.get(field):
+                        pose_mol.SetProp(field, pose_row[field])
                 pose_row["passes"] = "true"
                 row_pos = len(rows) + len(ligand_pose_rows)
                 ligand_pose_rows.append(pose_row)
                 ligand_kept_poses.append((row_pos, pose_mol, index, pose_idx))
+                kept_for_ligand += 1
         except Exception as exc:  # keep the batch alive; expose the failure per ligand
             row["error"] = str(exc)[:500]
             rows.append(row)
@@ -1466,6 +1528,10 @@ def main() -> int:
         "kept_count": len({row["ligand_uid"] for row in kept_rows}),
         "pose_count": len(kept_poses),
     }
+    if pharmacophore_filter:
+        counts["pharmacophore_3d_pass_count"] = len({
+            row["ligand_uid"] for row in rows if row.get("stage_pharmacophore_3d") == "true"
+        })
     status = "succeeded" if counts["kept_count"] else "failed"
     box_source = box.source if box else None
 
@@ -1487,6 +1553,7 @@ def main() -> int:
         "rank",
         "passes",
         "error",
+        *PHARMACOPHORE_COLUMNS,
     ]
     with table_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)

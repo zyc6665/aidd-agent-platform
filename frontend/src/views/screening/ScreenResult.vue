@@ -149,14 +149,14 @@ async function sendToMd(): Promise<void> {
     await router.push({ path: '/md', query })
   } finally { mdBusy.value = false }
 }
-const NUMERIC_KEYS = ['pharmacophore_features', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank', 'pose_index']
+const NUMERIC_KEYS = ['pharmacophore_features', 'pharmacophore_score', 'mol_weight', 'logp', 'tpsa', 'qed', 'docking_score', 'minimized_affinity', 'cnn_score', 'cnn_affinity', 'core_rmsd', 'rmsd_lb', 'rmsd_ub', 'num_poses', 'rank', 'pose_index']
 const isGnina = ref(false)
 const rankedColumns = computed(() => isGnina.value ? GNINA_RANKED_COLUMNS : SCREENING_RANKED_COLUMNS)
 function columnTitle(key: string): string {
   const suffix = SCREENING_RANKED_COLUMN_I18N[key]
   return suffix ? t(`screening.result.${suffix}`) : key
 }
-function isStageColumn(key: string): boolean { return ['stage_pharmacophore', 'stage_docking', 'stage_cutoff', 'stage_docked', 'stage_core_rmsd'].includes(key) }
+function isStageColumn(key: string): boolean { return ['stage_pharmacophore', 'stage_docking', 'stage_pharmacophore_3d', 'stage_cutoff', 'stage_docked', 'stage_core_rmsd'].includes(key) }
 const tableColumns = computed(() => [
   { title: t('screening.result.poseAction'), key: 'pose', width: 160 },
   ...rankedColumns.value.map(key => ({
@@ -174,7 +174,7 @@ const exportColumns = computed(() => rankedColumns.value.map(key => ({ key, titl
 const funnelStages = computed(() => funnelFromRankedRows(rows.value))
 const keptCount = computed(() => isGnina.value ? countUniquePassingMolecules(rows.value) : countPasses(rows.value))
 const stageLabels = computed<Record<FunnelStageKey, string>>(() => ({
-  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'), coreRmsd: t('screening.result.stageCoreRmsd'), docked: t('screening.result.stageDocked'),
+  input: t('screening.result.stageInput'), pharmacophore: t('screening.result.stageChemicalFeatures'), coreRmsd: t('screening.result.stageCoreRmsd'), docked: t('screening.result.stageDocked'), pharmacophore3d: t('screening.result.stagePharmacophore3d'),
   docking: t('screening.result.stageDocking'), cutoff: t('screening.result.stageCutoff'), kept: t('screening.result.stageKept')
 }))
 const stageRows = computed(() => funnelStages.value.map((stage, index) => {

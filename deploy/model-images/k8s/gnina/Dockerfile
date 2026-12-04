@@ -89,6 +89,7 @@ RUN pip install --no-cache-dir \
 COPY platform_adaptor /opt/aidd/platform_adaptor
 COPY gnina_platform.py /opt/aidd/gnina/gnina_platform.py
 COPY shared/template_docking.py /opt/aidd/shared/template_docking.py
+COPY shared/pharmacophore.py /opt/aidd/shared/pharmacophore.py
 RUN chmod +x /opt/aidd/platform_adaptor/*.sh /opt/aidd/gnina/gnina_platform.py
 
 ENV PYTHONUNBUFFERED=1 \

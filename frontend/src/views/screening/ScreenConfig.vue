@@ -101,6 +101,25 @@ const gninaDevice = ref<GninaDevice>(TEMPLATE_DOCK_DEFAULTS.device)
 const outputPoses = ref<GninaOutputPoses>(TEMPLATE_DOCK_DEFAULTS.output_poses)
 const outputPosesTouched = ref(false)
 const autoboxAdd = ref<number | null>(TEMPLATE_DOCK_DEFAULTS.autobox_add)
+
+// 参考配体 3D 药效团过滤：GNINA 与 AutoDock Vina 共用同一组参数。
+const pharmacophoreFilter = ref(false)
+const pharmacophoreTolerance = ref(1.8)
+const pharmacophoreMinMatchRatio = ref(0.5)
+const PHARMACOPHORE_TOLERANCE_RANGE = { min: 0.5, max: 4.0 } as const
+const PHARMACOPHORE_MIN_MATCH_RATIO_RANGE = { min: 0, max: 1 } as const
+/** 3D 药效团过滤依赖与目标同口袋的参考配体（与模板对接共用同一个上传槽）。 */
+const referenceLigandReady = computed(() => Boolean(templateLigandFile.value))
+const pharmacophoreParamsInvalid = computed(() =>
+  pharmacophoreFilter.value && (
+    !Number.isFinite(pharmacophoreTolerance.value) ||
+    pharmacophoreTolerance.value < PHARMACOPHORE_TOLERANCE_RANGE.min ||
+    pharmacophoreTolerance.value > PHARMACOPHORE_TOLERANCE_RANGE.max ||
+    !Number.isFinite(pharmacophoreMinMatchRatio.value) ||
+    pharmacophoreMinMatchRatio.value < PHARMACOPHORE_MIN_MATCH_RATIO_RANGE.min ||
+    pharmacophoreMinMatchRatio.value > PHARMACOPHORE_MIN_MATCH_RATIO_RANGE.max
+  )
+)
 const templateModeOptions = computed(() => [
   { label: t('screening.config.templateModeMcs'), value: 'mcs' },
   { label: t('screening.config.templateModeShape'), value: 'shape' }
@@ -838,6 +857,7 @@ const canSubmit = computed(() => {
   if (submitting.value) return false
   if (!isLddmDock.value && dockingEngine.value === 'gnina' && !gninaRegistered.value) return false
   if (isTemplateDock.value && (!templateLigandFile.value || !templateParamsValid.value)) return false
+  if (pharmacophoreFilter.value && (!referenceLigandReady.value || pharmacophoreParamsInvalid.value)) return false
   const usesProjectAssets =
     receptorSource.value === 'project' || (!isLddmDock.value && ligandSource.value === 'candidate')
   if (usesProjectAssets && !projectId.value) return false
@@ -1080,6 +1100,7 @@ function handleTemplateLigandUpload(file: File): boolean {
 function clearTemplateLigand(): void {
   templateLigandFile.value = null
   templateLigandName.value = ''
+  pharmacophoreFilter.value = false
 }
 
 
@@ -1151,6 +1172,11 @@ function buildGninaParams(): ParameterValues {
   submission.cnn_scoring = cnnScoring.value
   submission.device = gninaDevice.value
   submission.output_poses = outputPoses.value
+  if (pharmacophoreFilter.value) {
+    submission.pharmacophore_filter = true
+    submission.pharmacophore_tolerance = pharmacophoreTolerance.value
+    submission.pharmacophore_min_match_ratio = pharmacophoreMinMatchRatio.value
+  }
   if (isTemplateDock.value) {
     submission.template_mode = templateMode.value
     if (coreSmarts.value.trim()) submission.core_smarts = coreSmarts.value.trim()
@@ -1167,6 +1193,17 @@ function buildGninaParams(): ParameterValues {
     submission.center_x = centerX
     submission.center_y = centerY
     submission.center_z = centerZ
+  }
+  return submission
+}
+
+/** Vina 只在启用 3D 药效团过滤时追加参数，保持未启用时的既有提交键集不变。 */
+function buildVinaParams(): ParameterValues {
+  const submission: ParameterValues = { ...params }
+  if (pharmacophoreFilter.value) {
+    submission.pharmacophore_filter = true
+    submission.pharmacophore_tolerance = pharmacophoreTolerance.value
+    submission.pharmacophore_min_match_ratio = pharmacophoreMinMatchRatio.value
   }
   return submission
 }
@@ -1266,6 +1303,14 @@ async function handleSubmit(): Promise<void> {
     if (!templateLigandFile.value) { formError.value = t('screening.config.needTemplateLigand'); return }
     if (!templateParamsValid.value) { formError.value = t('screening.config.templateParamsInvalid'); return }
   }
+  if (pharmacophoreFilter.value && !referenceLigandReady.value) {
+    formError.value = t('screening.config.pharmacophoreNeedsReference')
+    return
+  }
+  if (pharmacophoreParamsInvalid.value) {
+    formError.value = t('screening.config.pharmacophoreParamsInvalid')
+    return
+  }
   // canSubmit 已经拦过一遍；这里再守一次，避免回车/程序化调用绕过按钮禁用。
   if (isSingleVina.value) {
     if (!vinaPocketReady.value) { formError.value = t('screening.config.singleVinaPocketRequired'); return }
@@ -1277,7 +1322,7 @@ async function handleSubmit(): Promise<void> {
   // GNINA 的 parameters_schema 声明了 additionalProperties: false，只能提交它认识的键；
   // Vina 契约同样没有 mode / template_* / cnn_scoring / device / autobox_add。
   const submissionParams: ParameterValues =
-    dockingEngine.value === 'gnina' ? buildGninaParams() : { ...params }
+    dockingEngine.value === 'gnina' ? buildGninaParams() : buildVinaParams()
   const snapshot = {
     receptorSource: receptorSource.value,
     receptorFile: receptorFile.value,
@@ -1641,6 +1686,35 @@ const visibleParamFields = computed(() =>
           <p class="screen-config__hint">{{ t('screening.config.templateLigandHint') }}</p>
         </a-form-item>
 
+        <a-form-item
+          v-if="!isLddmDock && !isTemplateDock"
+          :label="t('screening.config.referenceLigand')"
+          data-testid="screen-reference-ligand-section"
+        >
+          <a-upload
+            :before-upload="handleTemplateLigandUpload"
+            :max-count="1"
+            accept=".sdf,.mol"
+            :file-list="[]"
+            :disabled="submitting"
+            data-testid="screen-reference-ligand-upload"
+          >
+            <a-button :disabled="submitting">{{ t('screening.config.chooseFile') }}</a-button>
+          </a-upload>
+          <span v-if="templateLigandName" class="screen-config__file" data-testid="screen-reference-ligand-name">
+            {{ templateLigandName }}
+          </span>
+          <a-button v-if="templateLigandName" type="link" size="small" :disabled="submitting" @click="clearTemplateLigand">
+            {{ t('common.clear') }}
+          </a-button>
+          <a-alert
+            type="warning"
+            show-icon
+            :message="t('screening.config.referenceLigandHint')"
+            data-testid="screen-reference-ligand-hint"
+          />
+        </a-form-item>
+
         <template v-if="isTemplateDock">
           <a-form-item :label="t('screening.config.templateMode')" data-testid="screen-template-mode">
             <a-select
@@ -1816,6 +1890,55 @@ const visibleParamFields = computed(() =>
       <a-col :xs="24" :lg="12">
         <a-card :title="t('screening.config.params')">
           <a-form layout="vertical">
+            <a-form-item
+              :label="t('screening.config.pharmacophoreFilter')"
+              data-testid="screen-pharmacophore-filter-item"
+            >
+              <a-switch
+                v-model:checked="pharmacophoreFilter"
+                :disabled="submitting || !referenceLigandReady"
+                data-testid="screening-pharmacophore-filter"
+              />
+              <p class="screen-config__hint" data-testid="screening-pharmacophore-reference-hint">
+                {{
+                  referenceLigandReady
+                    ? t('screening.config.pharmacophoreFilterHint')
+                    : t('screening.config.pharmacophoreNeedsReference')
+                }}
+              </p>
+            </a-form-item>
+
+            <a-row v-if="pharmacophoreFilter" :gutter="12" data-testid="screening-pharmacophore-params">
+              <a-col :xs="24" :sm="12">
+                <a-form-item :label="t('screening.config.pharmacophoreTolerance')">
+                  <a-input-number
+                    v-model:value="pharmacophoreTolerance"
+                    :min="PHARMACOPHORE_TOLERANCE_RANGE.min"
+                    :max="PHARMACOPHORE_TOLERANCE_RANGE.max"
+                    :step="0.1"
+                    :disabled="submitting"
+                    style="width: 100%"
+                    data-testid="screening-pharmacophore-tolerance"
+                  />
+                  <p class="screen-config__hint">{{ t('screening.config.pharmacophoreToleranceHint') }}</p>
+                </a-form-item>
+              </a-col>
+              <a-col :xs="24" :sm="12">
+                <a-form-item :label="t('screening.config.pharmacophoreMinMatchRatio')">
+                  <a-input-number
+                    v-model:value="pharmacophoreMinMatchRatio"
+                    :min="PHARMACOPHORE_MIN_MATCH_RATIO_RANGE.min"
+                    :max="PHARMACOPHORE_MIN_MATCH_RATIO_RANGE.max"
+                    :step="0.05"
+                    :disabled="submitting"
+                    style="width: 100%"
+                    data-testid="screening-pharmacophore-min-match-ratio"
+                  />
+                  <p class="screen-config__hint">{{ t('screening.config.pharmacophoreMinMatchRatioHint') }}</p>
+                </a-form-item>
+              </a-col>
+            </a-row>
+
             <a-row :gutter="12">
               <a-col v-for="field in visibleParamFields" :key="field.key" :xs="24" :sm="12">
                 <a-form-item :label="field.label">

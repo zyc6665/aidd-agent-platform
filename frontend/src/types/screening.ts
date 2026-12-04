@@ -9,7 +9,8 @@ export const GNINA_TOOL_SLUG = 'gnina-docking'
 
 export const GNINA_RANKED_COLUMNS = [
   'molecule_id', 'pose_id', 'pose_index', 'smiles', 'mode', 'minimized_affinity', 'cnn_score', 'cnn_affinity',
-  'core_rmsd', 'num_poses', 'stage_docked', 'stage_core_rmsd', 'rank', 'passes', 'error'
+  'core_rmsd', 'num_poses', 'stage_docked', 'stage_core_rmsd', 'pharmacophore_matched',
+  'pharmacophore_score', 'stage_pharmacophore_3d', 'rank', 'passes', 'error'
 ] as const
 
 /** 对接引擎：AutoDock Vina 或 GNINA（CNN 打分）。 */
@@ -100,6 +101,9 @@ export const SCREENING_RANKED_COLUMNS = [
   'pharmacophore_features',
   'stage_pharmacophore',
   'stage_docking',
+  'pharmacophore_matched',
+  'pharmacophore_score',
+  'stage_pharmacophore_3d',
   'docking_score',
   'stage_cutoff',
   'rank',
@@ -136,7 +140,9 @@ export const SCREENING_RANKED_COLUMN_I18N: Record<string, string> = {
   num_poses: 'colNumPoses',
   error: 'colError',
   minimized_affinity: 'colMinimizedAffinity', cnn_score: 'colCnnScore', cnn_affinity: 'colCnnAffinity',
-  core_rmsd: 'colCoreRmsd', mode: 'colMode', stage_docked: 'stageDocked', stage_core_rmsd: 'stageCoreRmsd'
+  core_rmsd: 'colCoreRmsd', mode: 'colMode', stage_docked: 'stageDocked', stage_core_rmsd: 'stageCoreRmsd',
+  pharmacophore_matched: 'colPharmacophoreMatched', pharmacophore_score: 'colPharmacophoreScore',
+  stage_pharmacophore_3d: 'stagePharmacophore3d'
 }
 
 /** poses 元数据（ligand_structure@1 的 metadata_json）。 */

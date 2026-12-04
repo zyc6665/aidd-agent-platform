@@ -598,7 +598,8 @@ def test_build_script_stages_dependencies_and_cleans_up(tmp_path, docker_exit):
                 printf '%s\n' "$context" > recorded-context
                 local file
                 for file in Dockerfile gnina_platform.py platform_adaptor/entrypoint.sh \
-                    shared/template_docking.py vendor/libtorch.zip vendor/gnina-1.3.2.tar.gz; do
+                    shared/template_docking.py shared/pharmacophore.py \
+                    vendor/libtorch.zip vendor/gnina-1.3.2.tar.gz; do
                     [[ -f "$context/$file" ]] || return 91
                 done
                 return "$EXPECTED_DOCKER_EXIT"

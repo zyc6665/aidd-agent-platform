@@ -124,6 +124,14 @@ def test_docking_template_exports_role_aware_artifact_inputs():
             "readiness_policy": "prefer_3d_ligand",
             "suggested_preparation_tool": "builtin-rdkit-conformer",
         },
+        {
+            "name": "template_ligand",
+            "type": "ligand_structure@1",
+            "required": False,
+            "role_preferences": ["structure_3d_sdf", "structure_file"],
+            "readiness_policy": "prefer_3d_ligand",
+            "suggested_preparation_tool": "builtin-rdkit-conformer",
+        },
     ]
 
 

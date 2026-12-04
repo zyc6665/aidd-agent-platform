@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir \
 COPY platform_adaptor /opt/aidd/platform_adaptor
 COPY vina_platform.py /opt/aidd/vina/vina_platform.py
 COPY shared/template_docking.py /opt/aidd/shared/template_docking.py
+COPY shared/pharmacophore.py /opt/aidd/shared/pharmacophore.py
 RUN chmod +x /opt/aidd/platform_adaptor/*.sh /opt/aidd/vina/vina_platform.py
 
 ENV PYTHONUNBUFFERED=1 \

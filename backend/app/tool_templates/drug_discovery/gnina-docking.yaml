@@ -66,6 +66,22 @@ input_schema:
       default: 2.0
       title: 母核 RMSD 上限（Å）
       description: 仅 template_dock 生效；超过该值的构象视为丢失模板结合模式而被过滤。
+    pharmacophore_filter:
+      type: boolean
+      default: false
+      description: Filter docked poses by matches to a 3D reference ligand (template_ligand).
+    pharmacophore_tolerance:
+      type: number
+      minimum: 0.5
+      maximum: 4.0
+      default: 1.8
+      description: Maximum same-family feature distance in angstroms.
+    pharmacophore_min_match_ratio:
+      type: number
+      minimum: 0.0
+      maximum: 1.0
+      default: 0.5
+      description: Minimum fraction of reference features matched by a pose when filtering.
     template_mode:
       type: string
       enum:

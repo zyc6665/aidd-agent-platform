@@ -18,6 +18,22 @@ input_schema:
     size_y: { type: number, default: 20 }
     size_z: { type: number, default: 20 }
     exhaustiveness: { type: integer, minimum: 1, default: 8 }
+    pharmacophore_filter:
+      type: boolean
+      default: false
+      description: Filter docked poses by matches to a 3D reference ligand (template_ligand).
+    pharmacophore_tolerance:
+      type: number
+      minimum: 0.5
+      maximum: 4.0
+      default: 1.8
+      description: Maximum same-family feature distance in angstroms.
+    pharmacophore_min_match_ratio:
+      type: number
+      minimum: 0.0
+      maximum: 1.0
+      default: 0.5
+      description: Minimum fraction of reference features matched by a pose when filtering.
   required: [center_x, center_y, center_z, size_x, size_y, size_z]
 output_schema:
   type: object
@@ -36,6 +52,10 @@ agent_capability:
     - semantic_type: ligand_structure@1
       field: ligand
       accepted_extensions: [.sdf, .mol2, .pdbqt]
+    - semantic_type: ligand_structure@1
+      field: template_ligand
+      required: false
+      accepted_extensions: [.sdf, .mol]
   outputs:
     - semantic_type: ligand_structure@1
       source: output_files
@@ -45,7 +65,7 @@ agent_capability:
       match: { extension: .json, filename_contains_any: [docking, report] }
     - semantic_type: molecule_table@1
       source: output_files
-      match: { extension: .csv, filename_contains_any: [ranking, scores] }
+      match: { extension: .csv, filename_contains_any: [ranking, ranked_ligands, scores] }
       required: false
   defaults:
     exhaustiveness: 8
@@ -61,6 +81,12 @@ artifacts:
     - name: ligand
       type: ligand_structure@1
       required: true
+      role_preferences: [structure_3d_sdf, structure_file]
+      readiness_policy: prefer_3d_ligand
+      suggested_preparation_tool: builtin-rdkit-conformer
+    - name: template_ligand
+      type: ligand_structure@1
+      required: false
       role_preferences: [structure_3d_sdf, structure_file]
       readiness_policy: prefer_3d_ligand
       suggested_preparation_tool: builtin-rdkit-conformer

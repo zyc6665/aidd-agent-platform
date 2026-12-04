@@ -263,10 +263,57 @@ describe('ScreenResult', () => {
     ])
     const wrapper = mountResult()
     await flushPromises()
-    expect(wrapper.findAll(byTestId('screen-stage-na'))).toHaveLength(1)
+    // 2 行 × 2 个空 stage 列：stage_core_rmsd 空 1 处 + 新增 stage_pharmacophore_3d 空 2 处
+    expect(wrapper.findAll(byTestId('screen-stage-na'))).toHaveLength(3)
     expect(wrapper.get(byTestId('screen-stage-na')).text()).toBe('-')
     const tags = wrapper.findAll('.a-tag').map(node => node.text())
     expect(tags).toContain('screening.result.yes')
     expect(tags).toContain('screening.result.no')
+  })
+
+  it('renders 3D pharmacophore columns with numeric sorting and stage tags', async () => {
+    mockRows([
+      {
+        ...passed,
+        minimized_affinity: '-8.4',
+        stage_docked: 'true',
+        stage_core_rmsd: 'true',
+        pharmacophore_matched: 'true',
+        pharmacophore_score: '0.82',
+        stage_pharmacophore_3d: 'true'
+      },
+      {
+        ...failed,
+        minimized_affinity: '-6.1',
+        stage_docked: 'true',
+        stage_core_rmsd: 'true',
+        pharmacophore_matched: 'false',
+        pharmacophore_score: '',
+        stage_pharmacophore_3d: ''
+      },
+    ])
+    const wrapper = mountResult()
+    await flushPromises()
+
+    const table = wrapper
+      .findAllComponents(resultTableStub)
+      .find(component => component.props('columns').some((column: { key: string }) => column.key === 'pose'))!
+    const columns = table.props('columns') as Array<{ key: string; title: string; align?: string; sorter?: unknown }>
+    const keys = columns.map(column => column.key)
+    expect(keys).toContain('pharmacophore_matched')
+    expect(keys).toContain('pharmacophore_score')
+    expect(keys).toContain('stage_pharmacophore_3d')
+
+    const scoreColumn = columns.find(column => column.key === 'pharmacophore_score')!
+    expect(scoreColumn.title).toBe('screening.result.colPharmacophoreScore')
+    expect(scoreColumn.align).toBe('right')
+    expect(typeof scoreColumn.sorter).toBe('function')
+    expect(columns.find(column => column.key === 'stage_pharmacophore_3d')!.title)
+      .toBe('screening.result.stagePharmacophore3d')
+
+    // 空 stage 列显示 "-"，有值则显示通过/淘汰标签
+    expect(wrapper.findAll(byTestId('screen-stage-na'))).toHaveLength(1)
+    expect(wrapper.get(byTestId('screen-stage-na')).text()).toBe('-')
+    expect(wrapper.findAll('.a-tag').map(node => node.text())).toContain('screening.result.yes')
   })
 })

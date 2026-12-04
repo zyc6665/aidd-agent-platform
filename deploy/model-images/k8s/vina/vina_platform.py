@@ -18,7 +18,8 @@ The funnel is real:
   2. pharmacophore features >= pharmacophore_min_features (RDKit feature factory)
   3. docking completed
   4. docking score <= docking_score_cutoff
-  5. top_n kept (best scores first)
+  5. optional 3D reference pharmacophore filter
+  6. top_n kept (best scores first)
 """
 
 from __future__ import annotations
@@ -30,10 +31,22 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.environ.get("PLATFORM_SHARED_DIR") or str(Path(__file__).resolve().parents[2] / "shared"))
+from pharmacophore import (  # noqa: E402
+    PHARMACOPHORE_COLUMNS,
+    REFERENCE_NO_FEATURES,
+    REFERENCE_REQUIRED,
+    extract_3d_pharmacophore_features,
+    parse_pharmacophore_parameters,
+    pose_pharmacophore_columns,
+    validate_reference_in_docking_box,
+)
 
 FEATURE_FAMILIES = ("Donor", "Acceptor", "Aromatic", "Hydrophobe")
 MODES = ("dock", "template_dock")
@@ -118,34 +131,24 @@ def pick_input(
     suffixes: tuple[str, ...],
     *,
     allow_fallback: bool = True,
-    exclude_non_screening_ligands: bool = False,
+    excluded_paths: Optional[set[Path]] = None,
     exclude_template_inputs: bool = False,
 ) -> Optional[Path]:
-    excluded = set()
+    excluded_paths = excluded_paths or set()
     for key, value in files.items():
         low = key.lower()
-        if (
-            (exclude_non_screening_ligands and _non_screening_ligand_input(low))
-            or (exclude_template_inputs and _is_template_or_reference_key(low))
-        ):
-            if Path(value).suffix.lower() in suffixes:
-                try:
-                    excluded.add(resolve_input(input_dir, value).resolve())
-                except SystemExit:
-                    # An unstaged reference cannot be picked up by the file scan.
-                    pass
+        if exclude_template_inputs and _is_template_or_reference_key(low):
             continue
         if any(word in low for word in keywords):
             candidate = resolve_input(input_dir, value)
-            if candidate.suffix.lower() in suffixes:
+            if candidate.suffix.lower() in suffixes and candidate.resolve() not in excluded_paths:
                 return candidate
     for path in sorted(input_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in suffixes:
             continue
         parts = path.relative_to(input_dir).parts
         if (
-            path.resolve() in excluded
-            or (exclude_non_screening_ligands and any(map(_non_screening_ligand_input, parts)))
+            path.resolve() in excluded_paths
             or (exclude_template_inputs and any(map(_is_template_or_reference_key, parts)))
         ):
             continue
@@ -359,15 +362,47 @@ def ensure_3d(mol, seed: int):
 def load_ligands(
     files: dict[str, str], input_dir: Path, seed: int, work: Path,
     *, exclude_non_screening_ligands: bool = False,
+    non_screening_paths: tuple[Path, ...] = (),
+    excluded_ligands_out: Optional[list[str]] = None,
 ) -> List[Tuple[str, Any]]:
     from rdkit import Chem
+
+    excluded_paths: set[Path] = set()
+    if exclude_non_screening_ligands:
+        ligand_suffixes = {".sdf", ".csv"}
+        excluded_paths.update(path.resolve() for path in non_screening_paths if path.suffix.lower() in ligand_suffixes)
+        skipped_names = set()
+        screening_files = {}
+        for key, value in files.items():
+            if not _non_screening_ligand_input(key):
+                screening_files[key] = value
+                continue
+            if Path(value).suffix.lower() not in ligand_suffixes:
+                continue
+            try:
+                excluded_paths.add(resolve_input(input_dir, value).resolve())
+            except SystemExit:
+                skipped_names.add(value)
+        files = screening_files
+        for path in input_dir.rglob("*"):
+            if path.suffix.lower() in ligand_suffixes and path.is_file() and any(
+                map(_non_screening_ligand_input, path.relative_to(input_dir).parts)
+            ):
+                excluded_paths.add(path.resolve())
+        for path in excluded_paths:
+            skipped_names.add(path.relative_to(input_dir).as_posix() if path.is_relative_to(input_dir) else path.name)
+        if skipped_names:
+            names = sorted(skipped_names)
+            print(f"warning: excluded {len(names)} non-screening ligand input(s): {', '.join(names)}", file=sys.stderr)
+            if excluded_ligands_out is not None:
+                excluded_ligands_out.extend(names)
 
     sdf = pick_input(
         files,
         input_dir,
         ("ligand_sdf", "ligand", "sdf"),
         (".sdf",),
-        exclude_non_screening_ligands=exclude_non_screening_ligands,
+        excluded_paths=excluded_paths,
     )
     if sdf is not None:
         supplier = Chem.SDMolSupplier(str(sdf), removeHs=False)
@@ -385,7 +420,7 @@ def load_ligands(
         input_dir,
         ("ligand_smiles", "smiles", "csv"),
         (".csv",),
-        exclude_non_screening_ligands=exclude_non_screening_ligands,
+        excluded_paths=excluded_paths,
     )
     if table is not None:
         molecules = []
@@ -436,10 +471,16 @@ def load_template_molecule(path: Path):
     raise SystemExit(f"template ligand has no 3D conformer: {path.name}")
 
 
-def load_template_path(files: dict[str, str], input_dir: Path) -> Optional[Path]:
+def load_template_path(
+    files: dict[str, str], input_dir: Path, run_params: Optional[dict] = None,
+    input_bindings: Optional[dict] = None,
+) -> Optional[Path]:
     for key, value in files.items():
         if key.lower() == "template_ligand":
             return resolve_input(input_dir, value)
+    for source in (run_params or {}, input_bindings or {}):
+        if source.get("template_ligand"):
+            return resolve_input(input_dir, str(source["template_ligand"]))
     return None
 
 
@@ -778,8 +819,6 @@ def main() -> int:
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
 
-    from vina import Vina
-
     input_dir = Path(args.input_dir).resolve()
     output_dir = Path(args.output_dir).resolve()
     work = Path(args.work_dir or (output_dir / "work")).resolve()
@@ -806,10 +845,22 @@ def main() -> int:
         value = run_params.get(name)
         return default if value is None or value == "" else value
 
+    pharmacophore_filter, pharmacophore_tolerance, min_match_ratio = parse_pharmacophore_parameters(param)
     mode = str(param("mode", "dock"))
     if mode not in MODES:
         raise SystemExit(f"invalid mode {mode!r}; expected one of {', '.join(MODES)}")
-    template_mol = None
+    try:
+        template_file = load_template_path(files, input_dir, run_params, params.get("input_bindings"))
+        template_mol = load_template_molecule(template_file) if template_file else None
+    except (SystemExit, OSError, ValueError) as exc:
+        if pharmacophore_filter:
+            raise SystemExit(f"{REFERENCE_REQUIRED}: {exc}") from exc
+        raise
+    if pharmacophore_filter and template_mol is None:
+        raise SystemExit(REFERENCE_REQUIRED)
+    ref_features = extract_3d_pharmacophore_features(template_mol) if template_mol is not None else None
+    if pharmacophore_filter and not ref_features:
+        raise SystemExit(REFERENCE_NO_FEATURES)
     if mode == "template_dock":
         template_mode = str(param("template_mode", "mcs"))
         if template_mode not in TEMPLATE_MODES:
@@ -825,10 +876,8 @@ def main() -> int:
         if template_num_confs < 1:
             raise SystemExit("template_num_confs must be positive")
 
-        template_file = load_template_path(files, input_dir)
         if template_file is None:
             raise SystemExit("template_dock mode requires a template_ligand SDF or MOL input")
-        template_mol = load_template_molecule(template_file)
         template_module = _shared_template_module()
         if template_module is None:
             raise SystemExit("template_dock mode requires shared template_docking.py")
@@ -858,14 +907,23 @@ def main() -> int:
         receptor_pdb=protein,
         box_size=box_size,
     )
+    if pharmacophore_filter:
+        validate_reference_in_docking_box(template_mol, docking_center, box_size)
 
     receptor_pdbqt, stripped_heterogens = prepare_receptor(protein, work)
+    excluded_ligands: list[str] = []
     ligands = load_ligands(
-        files, input_dir, seed, work, exclude_non_screening_ligands=mode == "template_dock",
+        files, input_dir, seed, work,
+        exclude_non_screening_ligands=mode == "template_dock" or pharmacophore_filter,
+        non_screening_paths=tuple(path for path in (template_file, pocket_file) if path is not None),
+        excluded_ligands_out=excluded_ligands,
     )
 
+    from rdkit import Chem
+    from vina import Vina
+
     rows: List[Dict[str, Any]] = []
-    pose_files: Dict[str, Path] = {}
+    pose_files: Dict[int, Path] = {}
 
     for index, (molecule_id, molecule) in enumerate(ligands, start=1):
         descriptors = descriptor_values(molecule)
@@ -953,7 +1011,19 @@ def main() -> int:
             if mode == "dock":
                 poses_to_sdf(pose_file, pose_single, molecule_id, best)
             if pose_single.is_file():
-                pose_files[molecule_id] = pose_single
+                pose_files[id(row)] = pose_single
+            if ref_features is not None:
+                if pharmacophore_filter:
+                    row["stage_pharmacophore_3d"] = "false"
+                pose_mol = None
+                if pose_single.is_file() and pose_single.stat().st_size:
+                    pose_mol = next(
+                        (mol for mol in Chem.SDMolSupplier(str(pose_single), removeHs=False) if mol is not None),
+                        None,
+                    )
+                row.update(pose_pharmacophore_columns(
+                    pose_mol, ref_features, pharmacophore_filter, pharmacophore_tolerance, min_match_ratio,
+                ))
         except Exception as exc:  # keep the batch alive; expose the failure per ligand
             row["error"] = str(exc)[:500]
         rows.append(row)
@@ -965,20 +1035,20 @@ def main() -> int:
         row["stage_cutoff"] = flag(float(row["docking_score"]) <= score_cutoff)
 
     cutoff_rows = [row for row in docked_rows if row["stage_cutoff"] == "true"]
-    for index, row in enumerate(cutoff_rows, start=1):
-        if index <= top_n:
-            row["passes"] = "true"
-
-    kept_rows = [row for row in cutoff_rows if row["passes"] == "true"]
+    eligible_rows = [
+        row for row in cutoff_rows
+        if not pharmacophore_filter or row.get("stage_pharmacophore_3d") == "true"
+    ]
+    kept_rows = eligible_rows[:top_n]
+    for row in kept_rows:
+        row["passes"] = "true"
 
     poses_path = output_dir / "artifacts" / "docked_poses.sdf"
     pose_writer = None
     try:
-        from rdkit import Chem
-
         pose_writer = Chem.SDWriter(str(poses_path))
         for row in kept_rows:
-            single = pose_files.get(row["molecule_id"])
+            single = pose_files.get(id(row))
             if single is None:
                 continue
             supplier = Chem.SDMolSupplier(str(single), removeHs=False)
@@ -991,7 +1061,7 @@ def main() -> int:
     if not poses_path.is_file():
         poses_path.write_text("", encoding="utf-8")
 
-    table_path = output_dir / "artifacts" / "docking_results.csv"
+    table_path = output_dir / "artifacts" / "ranked_ligands.csv"
     fieldnames = [
         "molecule_id",
         "smiles",
@@ -1013,10 +1083,13 @@ def main() -> int:
     ]
     if mode == "template_dock":
         fieldnames.append("core_rmsd")
+    fieldnames.extend(PHARMACOPHORE_COLUMNS)
     with table_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+    # Keep the existing artifact path available to consumers.
+    shutil.copyfile(table_path, table_path.with_name("docking_results.csv"))
 
     input_count = len(rows)
     pharmacophore_pass_count = sum(1 for row in rows if row["stage_pharmacophore"] == "true")
@@ -1024,6 +1097,15 @@ def main() -> int:
     score_pass_count = len(cutoff_rows)
     kept_count = len(kept_rows)
     best_affinities = [float(row["docking_score"]) for row in docked_rows]
+    summary = {
+        "num_ligands": input_count,
+        "pharmacophore_pass_count": pharmacophore_pass_count,
+        "docked_count": docked_count,
+        "score_pass_count": score_pass_count,
+        "kept_count": kept_count,
+    }
+    if pharmacophore_filter:
+        summary["pharmacophore_3d_pass_count"] = sum(row.get("stage_pharmacophore_3d") == "true" for row in rows)
 
     metadata_path = output_dir / "artifacts" / "metadata.json"
     write_json(
@@ -1036,6 +1118,8 @@ def main() -> int:
             "pocket_file": pocket_file.name if pocket_file else None,
             "docking_center": docking_center,
             "stripped_heterogens": stripped_heterogens,
+            "excluded_non_screening_ligand_count": len(excluded_ligands),
+            "excluded_non_screening_ligands": excluded_ligands,
             "box_size": box_size,
             "exhaustiveness": exhaustiveness,
             "n_poses": n_poses,
@@ -1052,11 +1136,8 @@ def main() -> int:
             "source_task_id": args.task_id,
             "tool": "autodock-vina",
             "status": "succeeded",
-            "num_ligands": input_count,
-            "pharmacophore_pass_count": pharmacophore_pass_count,
-            "docked_count": docked_count,
-            "score_pass_count": score_pass_count,
-            "kept_count": kept_count,
+            **summary,
+            "summary": summary,
             "best_affinity_kcal_mol": min(best_affinities) if best_affinities else None,
             "docking_center": docking_center,
             "box_size": box_size,
@@ -1070,12 +1151,8 @@ def main() -> int:
     )
 
     metrics = {
-        "num_ligands": input_count,
+        **summary,
         "input_count": input_count,
-        "pharmacophore_pass_count": pharmacophore_pass_count,
-        "docked_count": docked_count,
-        "score_pass_count": score_pass_count,
-        "kept_count": kept_count,
         "best_affinity_kcal_mol": min(best_affinities) if best_affinities else None,
         "docking_center": docking_center,
     }
@@ -1085,7 +1162,7 @@ def main() -> int:
             "docking_results": {
                 "type": "molecule_table@1",
                 "files": {
-                    "table_file": file_ref(output_dir, "artifacts/docking_results.csv"),
+                    "table_file": file_ref(output_dir, "artifacts/ranked_ligands.csv"),
                     "metadata_json": file_ref(output_dir, "artifacts/metadata.json"),
                 },
                 "metadata": {"molecule_id_field": "molecule_id", "source_task_id": args.task_id},
