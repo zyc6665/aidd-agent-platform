@@ -70,7 +70,7 @@
               </div>
 
               <ToolExamplePanel
-                v-if="example"
+                v-if="showExamplePanel"
                 :example="example"
                 :applying="applyingExample"
                 @preview-file="handlePreviewExampleFile"
@@ -198,6 +198,7 @@
     getToolFileAccept,
     getToolRequestErrorMessage,
     isFileSchemaProperty,
+    hasApplicableToolExample,
   } from '@/domain/tools'
 
   const route = useRoute()
@@ -322,6 +323,12 @@
     },
     onExampleLoaded: () => message.success(t('tools.exampleLoaded')),
   })
+
+  const showExamplePanel = computed(() => hasApplicableToolExample({
+    example: example.value,
+    flattenedSchema: flattenedSchema.value,
+    standardInputSlots: standardInputSlots.value,
+  }))
 
   const presentationLabels = computed<ToolDetailPresentationLabels>(() => ({
     detailFallback: t('tools.detail'),

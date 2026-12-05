@@ -73,7 +73,7 @@ const stubs = {
   AppPageHeader: { template: '<header><slot name="actions" /><slot /></header>' },
   SkeletonDetail: { template: '<div />' },
   SkeletonCard: { template: '<div />' },
-  ToolExamplePanel: { template: '<div />' },
+  ToolExamplePanel: { template: '<div class="tool-example-panel-stub" />' },
   ArtifactFilePicker: {
     props: ['accept'],
     emits: ['update:uploadList', 'update:selectedArtifact'],
@@ -611,5 +611,60 @@ describe('ToolDetail run preparation preview', () => {
 
     expect(wrapper.text()).toContain('项目不存在或已被删除，请重新选择项目。')
     expect(wrapper.find('[data-testid="standard-artifact-empty"]').exists()).toBe(false)
+  })
+
+  it('hides the example panel when the backend example only repeats form defaults', async () => {
+    routeState.params = { id: 'tool-protein-prep' }
+    routeState.query = { project_id: 'project-1' }
+    mockBuiltinProteinPreparationDetail()
+    vi.mocked(getToolExample).mockResolvedValue({
+      code: 200,
+      message: 'ok',
+      data: {
+        name: '默认示例',
+        description: '根据工具参数自动生成的示例输入',
+        params: { ph: 7.4 },
+        input_files: [],
+      },
+    } as never)
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.find('.tool-example-panel-stub').exists()).toBe(false)
+  })
+
+  it('keeps the example panel when the example carries input files', async () => {
+    routeState.params = { id: 'tool-protein-prep' }
+    routeState.query = { project_id: 'project-1' }
+    mockBuiltinProteinPreparationDetail()
+    vi.mocked(getToolExample).mockResolvedValue({
+      code: 200,
+      message: 'ok',
+      data: {
+        name: '带文件示例',
+        params: { ph: 7.4 },
+        input_files: [
+          {
+            field: 'protein',
+            path: 'input/protein.pdb',
+            filename: 'protein.pdb',
+            exists: true,
+            previewable: true,
+          },
+        ],
+      },
+    } as never)
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.find('.tool-example-panel-stub').exists()).toBe(true)
   })
 })
