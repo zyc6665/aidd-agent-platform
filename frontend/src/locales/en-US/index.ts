@@ -2518,7 +2518,15 @@ export default {
       sourceUpload: 'Upload SMILES CSV',
       sourceCandidateSet: 'From project candidate set',
       sourceSmiles: 'Paste SMILES',
-      uploadHint: 'The CSV must contain a smiles column with a header row.',
+      uploadHint:
+        'The CSV must contain a smiles column with a header row; see the format guide and example below.',
+      csvGuideTitle: 'CSV format guide',
+      csvGuideEncoding: 'UTF-8 encoded, comma separated; the first row must be the header.',
+      csvGuideRequired: 'Must include a smiles column (case-insensitive), one SMILES per row.',
+      csvGuideOptional: 'An optional name or id column labels each result.',
+      csvGuideProperty:
+        'RDKit preserves any other input columns and appends descriptor columns such as molecular weight, LogP and TPSA plus rdkit_status; rows with unparsable SMILES are marked invalid_smiles.',
+      downloadCsvExample: 'Download example CSV',
       chooseFile: 'Choose CSV file',
       selectedFile: 'Selected file',
       preuploadedFile: 'Reusing upstream file',

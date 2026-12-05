@@ -363,6 +363,27 @@ describe('PropertyPredictSubmit', () => {
     )
   })
 
+  it('上传区展示 CSV 表头、列要求与示例，并按预测类型补充说明', async () => {
+    route.query = { project_id: 'p1', type: 'property' }
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const guide = wrapper.find('[data-testid="predict-submit-csv-guide"]')
+    expect(guide.exists()).toBe(true)
+    expect(guide.text()).toContain('predict.submit.csvGuideRequired')
+    expect(guide.text()).toContain('predict.submit.csvGuideOptional')
+    expect(guide.text()).toContain('predict.submit.csvGuideProperty')
+    expect(guide.find('pre').text()).toContain('smiles,name')
+    expect(wrapper.find('[data-testid="predict-submit-download-example"]').exists()).toBe(true)
+
+    wrapper.findAllComponents(ARadioGroupStub)[0]!.vm.$emit('update:value', 'admet')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="predict-submit-csv-guide"]').text()).not.toContain(
+      'predict.submit.csvGuideProperty'
+    )
+  })
+
   it('切换预测类型后只提交当前类型的输入槽，不残留上一类型的键', async () => {
     route.query = {
       project_id: 'p1',

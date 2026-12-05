@@ -17,6 +17,7 @@ import { resolveModelFamily } from '@/domain/design/modelFamilies'
 import { useModelOptions } from '@/composables/useModelOptions'
 import { useParameterMemory } from '@/composables/useParameterMemory'
 import { useRequestSequence } from '@/composables/useRequestSequence'
+import { saveBlobAsFile } from '@/utils/protected-file-access'
 import { buildInlineSmilesFile as makeInlineSmilesFile, parseInlineSmiles } from '@/domain/molecules/submission-smiles'
 import {
   buildDefaultValues,
@@ -567,6 +568,12 @@ function handleProjectChange(value: unknown): void {
   void router.replace({ query })
 }
 
+const CSV_EXAMPLE = 'smiles,name\nCCO,ethanol\nc1ccccc1,benzene\nCC(=O)O,acetic acid\n'
+
+async function downloadCsvExample(): Promise<void> {
+  await saveBlobAsFile(CSV_EXAMPLE, 'smiles-example.csv', 'text/csv;charset=utf-8')
+}
+
 function handleBeforeUpload(file: File): boolean {
   smilesFile.value = file
   smilesFileName.value = file.name
@@ -968,6 +975,26 @@ onMounted(() => {
           <a-button>{{ t('predict.submit.chooseFile') }}</a-button>
         </a-upload>
         <p class="predict-submit__hint">{{ t('predict.submit.uploadHint') }}</p>
+        <div class="predict-submit__csv-guide" data-testid="predict-submit-csv-guide">
+          <div class="predict-submit__csv-guide-head">
+            <strong>{{ t('predict.submit.csvGuideTitle') }}</strong>
+            <a-button
+              type="link"
+              size="small"
+              data-testid="predict-submit-download-example"
+              @click="downloadCsvExample"
+            >
+              {{ t('predict.submit.downloadCsvExample') }}
+            </a-button>
+          </div>
+          <ul class="predict-submit__csv-guide-list">
+            <li>{{ t('predict.submit.csvGuideEncoding') }}</li>
+            <li>{{ t('predict.submit.csvGuideRequired') }}</li>
+            <li>{{ t('predict.submit.csvGuideOptional') }}</li>
+            <li v-if="predictType === 'property'">{{ t('predict.submit.csvGuideProperty') }}</li>
+          </ul>
+          <pre class="predict-submit__csv-example">{{ CSV_EXAMPLE }}</pre>
+        </div>
         <p v-if="smilesFileName" class="predict-submit__selected">
           {{ t('predict.submit.selectedFile') }}: {{ smilesFileName }}
         </p>
@@ -1215,6 +1242,42 @@ onMounted(() => {
 .predict-submit__hint {
   margin: 8px 0 0;
   color: var(--ant-color-text-secondary, var(--theme-text-secondary));
+}
+
+.predict-submit__csv-guide {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--ant-color-border, var(--theme-border));
+  border-radius: 8px;
+  background: var(--ant-color-fill-quaternary, transparent);
+}
+
+.predict-submit__csv-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.predict-submit__csv-guide-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  color: var(--ant-color-text-secondary, var(--theme-text-secondary));
+}
+
+.predict-submit__csv-guide-list li + li {
+  margin-top: 4px;
+}
+
+.predict-submit__csv-example {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--ant-color-fill-secondary, rgba(0, 0, 0, 0.04));
+  font-family: var(--ant-font-family-code, monospace);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .predict-submit__selected {
