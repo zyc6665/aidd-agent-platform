@@ -25,6 +25,14 @@ import {
   type AdmetRowRiskSummary
 } from './admet-risk'
 import { buildPredictDistributionGroups } from './predict-distribution'
+import {
+  ADMET_OVERVIEW_DEFAULT_LIMIT,
+  bandPercent,
+  buildAdmetOverview,
+  resolveColumnPolarity,
+  type AdmetOverviewMetric,
+  type AdmetRiskBand
+} from './admet-overview'
 import { isValidHandoffSmiles, uploadMoleculeHandoff } from '@/domain/molecules/result-handoff'
 import type { CsvPreviewColumn, CsvPreviewRow } from '@/domain/tasks/csv-result'
 import ResultDisclaimer from '@/components/common/ResultDisclaimer.vue'
@@ -57,6 +65,9 @@ const createdCandidateIds = new Map<string, string>()
 const taskProjectId = ref('')
 const distributionKey = ref('')
 const distributionOpen = ref(false)
+const admetBand = ref<{ key: string; status: AdmetRiskBand } | null>(null)
+const admetSafeOnly = ref(false)
+const admetOverviewExpanded = ref(false)
 
 function openDetail(record: CsvPreviewRow): void { detailRow.value = record; detailOpen.value = true }
 function columnTitle(key: string, fallback: string): string {
@@ -100,11 +111,56 @@ function handleDistributionCascadeChange(value: Array<string | number> | undefin
   if (selected) distributionKey.value = selected
 }
 const distributionColumn = computed(() => distributionColumns.value.find(column => column.key === activeDistributionKey.value) ?? null)
-const filteredRows = computed(() => filterPredictRows(rows.value, {
-  searchText: searchText.value, hasSmilesColumn: hasSmilesColumn.value, isAffinityResult: isAffinityResult.value,
-  affinityColumnKey: affinityColumnKey.value, affinityMin: affinityMin.value, affinityLowerIsBetter: affinityLowerIsBetter.value, column: filterColumn.value,
-  min: filterMin.value, max: filterMax.value
-}))
+const detailProfile = computed(() => resolvePredictDetailProfile(modelFamily.value))
+const distributionPolarity = computed(() => (distributionColumn.value
+  ? resolveColumnPolarity(detailProfile.value, columns.value, distributionColumn.value.key)
+  : 'neutral'))
+
+function riskMetricLabel(def: PredictDetailMetricDef): string {
+  return def.labelKey ? t(def.labelKey) : (def.label ?? '')
+}
+const showAdmetOverview = computed(() => detailProfile.value.key === 'admet_prediction')
+const admetOverviewMetrics = computed(() => (showAdmetOverview.value
+  ? buildAdmetOverview(rows.value, columns.value, detailProfile.value, riskMetricLabel)
+  : []))
+const visibleAdmetOverview = computed(() => (admetOverviewExpanded.value
+  ? admetOverviewMetrics.value
+  : admetOverviewMetrics.value.slice(0, ADMET_OVERVIEW_DEFAULT_LIMIT)))
+const activeAdmetMetric = computed(() => admetOverviewMetrics.value.find(metric => metric.key === admetBand.value?.key) ?? null)
+const bandFilter = computed(() => {
+  const active = admetBand.value
+  const metric = activeAdmetMetric.value
+  if (!active || !metric || metric.polarity === 'neutral') return null
+  return { columnKey: active.key, polarity: metric.polarity, status: active.status }
+})
+const ADMET_BAND_LABEL_KEY: Record<AdmetRiskBand, string> = {
+  good: 'predict.result.admetOverviewGood',
+  warn: 'predict.result.admetOverviewWarn',
+  bad: 'predict.result.admetOverviewBad'
+}
+function bandLabel(status: AdmetRiskBand): string {
+  return t(ADMET_BAND_LABEL_KEY[status])
+}
+function dominantRisk(metric: AdmetOverviewMetric): { status: AdmetRiskBand; percent: number } {
+  const { bucket } = metric
+  if (bucket.bad > 0) return { status: 'bad', percent: bandPercent(bucket.bad, bucket.total) }
+  if (bucket.warn > 0) return { status: 'warn', percent: bandPercent(bucket.warn, bucket.total) }
+  return { status: 'good', percent: 100 }
+}
+function toggleAdmetBand(metric: AdmetOverviewMetric, status: AdmetRiskBand): void {
+  admetBand.value = admetBand.value?.key === metric.key && admetBand.value.status === status
+    ? null
+    : { key: metric.key, status }
+}
+
+const filteredRows = computed(() => {
+  const matched = filterPredictRows(rows.value, {
+    searchText: searchText.value, hasSmilesColumn: hasSmilesColumn.value, isAffinityResult: isAffinityResult.value,
+    affinityColumnKey: affinityColumnKey.value, affinityMin: affinityMin.value, affinityLowerIsBetter: affinityLowerIsBetter.value, column: filterColumn.value,
+    min: filterMin.value, max: filterMax.value, band: bandFilter.value
+  })
+  return admetSafeOnly.value ? matched.filter(row => riskForRow(row)?.level === 'good') : matched
+})
 const distributionPoints = computed(() => {
   const key = activeDistributionKey.value
   if (!key) return []
@@ -123,12 +179,8 @@ watch([distributionColumns, affinityColumnKey], ([available, affinityKey]) => {
 }, { immediate: true })
 function formatStat(value: number): string { return formatPredictNumber(value) }
 
-const detailProfile = computed(() => resolvePredictDetailProfile(modelFamily.value))
 const showRiskSummary = computed(() => detailProfile.value.showRadar)
 const columnLookup = computed(() => buildColumnIndex(columns.value))
-function riskMetricLabel(def: PredictDetailMetricDef): string {
-  return def.labelKey ? t(def.labelKey) : (def.label ?? '')
-}
 const riskByRowKey = computed(() => {
   const map = new Map<string, AdmetRowRiskSummary>()
   if (!showRiskSummary.value) return map
@@ -191,7 +243,7 @@ const handoffScopeRows = computed(() => (selectedKeys.value.length
 const handoffRows = computed(() => handoffScopeRows.value.slice(0, MAX_SAVE_CANDIDATES))
 const saveSkippedCount = computed(() => Math.max(0, filteredRows.value.length - eligibleFilteredRows.value.length))
 const rowSelection = computed(() => ({ selectedRowKeys: selectedKeys.value, preserveSelectedRowKeys: true, onChange: (keys: Array<string | number>) => { selectedKeys.value = keys.map(String) } }))
-function resetFilter(): void { searchText.value = ''; filterColumn.value = undefined; filterMin.value = null; filterMax.value = null; affinityMin.value = null }
+function resetFilter(): void { searchText.value = ''; filterColumn.value = undefined; filterMin.value = null; filterMax.value = null; affinityMin.value = null; admetBand.value = null; admetSafeOnly.value = false }
 function handleFilterColumnChange(value: string | undefined): void { if (!value) { filterMin.value = null; filterMax.value = null } }
 function handleExport(): void { downloadCsv(`predictions-${taskId.value}.csv`, exportColumns.value, filteredRows.value) }
 async function projectIdForTask(): Promise<string> {
@@ -262,6 +314,7 @@ async function load(): Promise<void> {
   if (!id) return
   const sequence = ++requestSequence
   loading.value = true; errorMessage.value = ''; rows.value = []; columns.value = []; selectedKeys.value = []; taskProjectId.value = ''; createdCandidateIds.clear()
+  admetBand.value = null; admetSafeOnly.value = false; admetOverviewExpanded.value = false
   try {
     const data = await loadMoleculeTable(id)
     if (sequence !== requestSequence) return
@@ -293,11 +346,65 @@ watch(taskId, () => { void load() }, { immediate: true })
         <template v-else><a-select v-model:value="filterColumn" style="width: 200px" allow-clear :placeholder="t('predict.result.filterColumn')" :options="filterColumnOptions" @change="handleFilterColumnChange" /><a-input-number v-model:value="filterMin" style="width: 150px" :disabled="!filterColumn" :placeholder="t('predict.result.filterMin')" /><a-input-number v-model:value="filterMax" style="width: 150px" :disabled="!filterColumn" :placeholder="t('predict.result.filterMax')" /></template>
         <a-button data-testid="predict-result-reset" @click="resetFilter">{{ t('predict.result.resetFilter') }}</a-button><span class="predict-result__count">{{ t('predict.result.filterCount', { shown: filteredRows.length, total: rows.length }) }}</span><span v-if="filterRangeInvalid" class="predict-result__filter-warning">{{ t('predict.result.filterRangeInvalid') }}</span>
       </a-space></a-card>
+      <a-card v-if="showAdmetOverview" class="predict-result__admet-overview" data-testid="admet-overview">
+        <template #title>
+          <div class="predict-result__admet-title">
+            <span>{{ t('predict.result.admetOverviewTitle') }}</span>
+            <span class="predict-result__admet-hint">{{ t('predict.result.admetOverviewHint') }}</span>
+          </div>
+        </template>
+        <template #extra>
+          <a-space wrap>
+            <a-checkbox v-model:checked="admetSafeOnly" data-testid="admet-safe-only">{{ t('predict.result.admetOverviewSafeOnly') }}</a-checkbox>
+            <a-button v-if="admetOverviewMetrics.length > ADMET_OVERVIEW_DEFAULT_LIMIT" type="link" size="small" data-testid="admet-overview-toggle" @click="admetOverviewExpanded = !admetOverviewExpanded">
+              {{ admetOverviewExpanded ? t('predict.result.admetOverviewCollapse') : t('predict.result.admetOverviewShowAll', { count: admetOverviewMetrics.length }) }}
+              <UpOutlined v-if="admetOverviewExpanded" /><DownOutlined v-else />
+            </a-button>
+          </a-space>
+        </template>
+        <a-empty v-if="!admetOverviewMetrics.length" :description="t('predict.result.admetOverviewEmpty')" />
+        <template v-else>
+          <div class="predict-result__admet-legend">
+            <span><i class="predict-result__dot predict-result__dot--good" />{{ t('predict.result.admetOverviewGood') }}</span>
+            <span><i class="predict-result__dot predict-result__dot--warn" />{{ t('predict.result.admetOverviewWarn') }}</span>
+            <span><i class="predict-result__dot predict-result__dot--bad" />{{ t('predict.result.admetOverviewBad') }}</span>
+            <span class="predict-result__admet-legend-note">{{ t('predict.result.admetOverviewLegendNote') }}</span>
+          </div>
+          <div v-if="admetBand && activeAdmetMetric" class="predict-result__admet-active" data-testid="admet-band-active">
+            <span>{{ t('predict.result.admetOverviewActive', { metric: activeAdmetMetric.label, band: bandLabel(admetBand.status) }) }}</span>
+            <a-button type="link" size="small" data-testid="admet-band-clear" @click="admetBand = null">{{ t('predict.result.admetOverviewClear') }}</a-button>
+          </div>
+          <div class="predict-result__admet-list">
+            <div v-for="metric in visibleAdmetOverview" :key="metric.key" class="predict-result__admet-row" :data-testid="`admet-metric-${metric.key}`">
+              <a-tooltip :title="t('predict.result.admetOverviewEvaluated', { count: metric.bucket.total })">
+                <span class="predict-result__admet-label">{{ metric.label }}</span>
+              </a-tooltip>
+              <div class="predict-result__admet-bar" role="group" :aria-label="metric.label">
+                <button
+                  v-for="band in (['good', 'warn', 'bad'] as const)"
+                  :key="band"
+                  type="button"
+                  class="predict-result__admet-seg"
+                  :class="[`predict-result__admet-seg--${band}`, { 'predict-result__admet-seg--active': admetBand?.key === metric.key && admetBand.status === band }]"
+                  :style="{ flexGrow: metric.bucket[band] }"
+                  :disabled="!metric.bucket[band]"
+                  :title="`${metric.label} · ${bandLabel(band)} ${bandPercent(metric.bucket[band], metric.bucket.total)}% (${metric.bucket[band]})`"
+                  :data-testid="`admet-band-${metric.key}-${band}`"
+                  @click="toggleAdmetBand(metric, band)"
+                >
+                  <span v-if="bandPercent(metric.bucket[band], metric.bucket.total) >= 14">{{ bandPercent(metric.bucket[band], metric.bucket.total) }}%</span>
+                </button>
+              </div>
+              <span class="predict-result__admet-meta" :class="`predict-result__admet-meta--${dominantRisk(metric).status}`">{{ dominantRisk(metric).percent }}% {{ bandLabel(dominantRisk(metric).status) }}</span>
+            </div>
+          </div>
+        </template>
+      </a-card>
       <a-card :title="t('predict.result.matrix')"><p class="predict-result__hint">{{ t('predict.result.detailHint') }}</p>
         <a-table :columns="matrixColumns" :data-source="filteredRows" :row-selection="rowSelection" :pagination="{ pageSize: 20, showSizeChanger: true }" :scroll="{ x: 'max-content' }" :row-key="(record: CsvPreviewRow) => record.__rowKey" :custom-row="(record: CsvPreviewRow) => ({ onClick: () => openDetail(record), style: 'cursor: pointer;' })" size="small" data-testid="predict-result-matrix"><template #bodyCell="{ column, record }"><template v-if="column.key === '__risk'"><a-tooltip v-if="riskForRow(record as CsvPreviewRow)" :title="riskTooltipText(riskForRow(record as CsvPreviewRow)!)"><a-tag :color="riskForRow(record as CsvPreviewRow)!.level === 'bad' ? 'red' : riskForRow(record as CsvPreviewRow)!.level === 'warn' ? 'gold' : riskForRow(record as CsvPreviewRow)!.level === 'good' ? 'green' : 'default'" data-testid="predict-risk-tag">{{ riskForRow(record as CsvPreviewRow)!.level === 'bad' ? t('predict.result.riskHighCount', { count: riskForRow(record as CsvPreviewRow)!.badCount }) : riskForRow(record as CsvPreviewRow)!.level === 'warn' ? t('predict.result.riskWarnCount', { count: riskForRow(record as CsvPreviewRow)!.warnCount }) : riskForRow(record as CsvPreviewRow)!.level === 'good' ? t('predict.result.riskLow') : '-' }}</a-tag></a-tooltip></template><template v-else-if="column.key === '__detail'"><a-button type="link" size="small" @click.stop="openDetail(record as CsvPreviewRow)">{{ t('predict.result.detail') }}</a-button></template></template></a-table>
       </a-card>
-      <a-card class="predict-result__distribution"><template #title><div class="predict-result__distribution-title"><span>{{ t('predict.result.histograms') }}</span><span class="predict-result__distribution-hint">{{ t('predict.result.distributionHint') }}</span></div></template><template #extra><a-button type="link" size="small" data-testid="predict-distribution-toggle" @click="distributionOpen = !distributionOpen">{{ distributionOpen ? t('predict.result.distributionCollapse') : t('predict.result.distributionExpand') }}<UpOutlined v-if="distributionOpen" /><DownOutlined v-else /></a-button></template>
-        <div v-if="distributionOpen"><a-empty v-if="!distributionColumns.length" :description="t('predict.result.noHistogram')" /><template v-else><div class="predict-result__distribution-toolbar"><span class="predict-result__distribution-label">{{ t('predict.result.distributionMetric') }}</span><a-cascader :value="distributionCascadeValue" :options="distributionOptions" :placeholder="t('predict.result.distributionMetric')" expand-trigger="hover" :show-search="true" style="width: 320px" data-testid="predict-distribution-metric" @change="handleDistributionCascadeChange" /></div><div v-if="distributionStats" class="predict-result__distribution-stats"><div><span>{{ t('predict.result.distributionCount') }}</span><strong>{{ distributionStats.count }}</strong></div><div><span>{{ t('predict.result.distributionMin') }}</span><strong>{{ formatStat(distributionStats.min) }}</strong></div><div><span>{{ t('predict.result.distributionMedian') }}</span><strong>{{ formatStat(distributionStats.median) }}</strong></div><div><span>{{ t('predict.result.distributionMax') }}</span><strong>{{ formatStat(distributionStats.max) }}</strong></div></div><MetricDistributionChart v-if="distributionColumn" :points="distributionPoints" :height="320" :bins="12" :median-label="t('predict.result.distributionMedian')" /></template></div>
+      <a-card v-if="!isAffinityResult" class="predict-result__distribution" data-testid="predict-distribution-card"><template #title><div class="predict-result__distribution-title"><span>{{ t('predict.result.histograms') }}</span><span class="predict-result__distribution-hint">{{ t('predict.result.distributionHint') }}</span></div></template><template #extra><a-button type="link" size="small" data-testid="predict-distribution-toggle" @click="distributionOpen = !distributionOpen">{{ distributionOpen ? t('predict.result.distributionCollapse') : t('predict.result.distributionExpand') }}<UpOutlined v-if="distributionOpen" /><DownOutlined v-else /></a-button></template>
+        <div v-if="distributionOpen"><a-empty v-if="!distributionColumns.length" :description="t('predict.result.noHistogram')" /><template v-else><div class="predict-result__distribution-toolbar"><span class="predict-result__distribution-label">{{ t('predict.result.distributionMetric') }}</span><a-cascader :value="distributionCascadeValue" :options="distributionOptions" :placeholder="t('predict.result.distributionMetric')" expand-trigger="hover" :show-search="true" style="width: 320px" data-testid="predict-distribution-metric" @change="handleDistributionCascadeChange" /></div><div v-if="distributionStats" class="predict-result__distribution-stats"><div><span>{{ t('predict.result.distributionCount') }}</span><strong>{{ distributionStats.count }}</strong></div><div><span>{{ t('predict.result.distributionMin') }}</span><strong>{{ formatStat(distributionStats.min) }}</strong></div><div><span>{{ t('predict.result.distributionMedian') }}</span><strong>{{ formatStat(distributionStats.median) }}</strong></div><div><span>{{ t('predict.result.distributionMax') }}</span><strong>{{ formatStat(distributionStats.max) }}</strong></div></div><MetricDistributionChart v-if="distributionColumn" :points="distributionPoints" :height="320" :bins="12" :median-label="t('predict.result.distributionMedian')" :polarity="distributionPolarity" /></template></div>
       </a-card>
       <MoleculePredictDetail v-model:open="detailOpen" :row="detailRow" :rows="rows" :columns="columns" :task-id="taskId" :family="modelFamily" :tool-name="toolName" @select-candidate="detailRow = $event" />
     </template>
@@ -326,5 +433,31 @@ watch(taskId, () => { void load() }, { immediate: true })
 .predict-result__distribution-stats > div { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid var(--ant-color-border, #e5e7eb); border-radius: 8px; background: var(--ant-color-fill-quaternary, rgba(0, 0, 0, 0.02)); }
 .predict-result__distribution-stats span { color: var(--ant-color-text-secondary, var(--theme-text-secondary)); font-size: 12px; }
 .predict-result__distribution-stats strong { font-size: 18px; font-variant-numeric: tabular-nums; color: var(--ant-color-text, inherit); }
+.predict-result__admet-title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.predict-result__admet-hint { color: var(--ant-color-text-secondary, var(--theme-text-secondary)); font-size: 12px; font-weight: normal; }
+.predict-result__admet-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; margin-bottom: 12px; font-size: 12px; color: var(--ant-color-text-secondary, var(--theme-text-secondary)); }
+.predict-result__dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.predict-result__dot--good { background: #52c41a; }
+.predict-result__dot--warn { background: #f6bd16; }
+.predict-result__dot--bad { background: #f5222d; }
+.predict-result__admet-legend-note { margin-left: auto; }
+.predict-result__admet-active { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 6px 10px; border-radius: 6px; background: var(--ant-color-fill-quaternary, rgba(0, 0, 0, 0.03)); font-size: 12px; }
+.predict-result__admet-list { display: flex; flex-direction: column; gap: 10px; }
+.predict-result__admet-row { display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) 96px; align-items: center; gap: 12px; }
+.predict-result__admet-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.predict-result__admet-bar { display: flex; height: 22px; border-radius: 6px; overflow: hidden; background: var(--ant-color-fill-quaternary, rgba(0, 0, 0, 0.04)); }
+.predict-result__admet-seg { flex-basis: 0; min-width: 0; border: 0; padding: 0; cursor: pointer; color: #fff; font-size: 11px; line-height: 22px; transition: filter 0.15s ease; }
+.predict-result__admet-seg:disabled { cursor: default; }
+.predict-result__admet-seg:not(:disabled) { min-width: 3px; }
+.predict-result__admet-seg:not(:disabled):hover { filter: brightness(1.12); }
+.predict-result__admet-seg--good { background: #52c41a; }
+.predict-result__admet-seg--warn { background: #f6bd16; }
+.predict-result__admet-seg--bad { background: #f5222d; }
+.predict-result__admet-seg--active { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.85); }
+.predict-result__admet-meta { font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.predict-result__admet-meta--bad { color: #f5222d; }
+.predict-result__admet-meta--warn { color: #d48806; }
+.predict-result__admet-meta--good { color: #52c41a; }
+@media (max-width: 640px) { .predict-result__admet-row { grid-template-columns: minmax(0, 1fr) 76px; } .predict-result__admet-bar { grid-column: 1 / -1; } .predict-result__admet-legend-note { margin-left: 0; } }
 @media (max-width: 640px) { .predict-result__distribution-title { align-items: flex-start; flex-direction: column; gap: 4px; } .predict-result__distribution-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .predict-result__distribution-toolbar { align-items: flex-start; flex-direction: column; } }
 </style>

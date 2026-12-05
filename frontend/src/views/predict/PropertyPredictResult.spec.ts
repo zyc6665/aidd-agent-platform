@@ -22,7 +22,7 @@ vi.mock('./csv-export', () => ({ downloadCsv }))
 vi.mock('ant-design-vue', () => ({ message: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 import PropertyPredictResult from './PropertyPredictResult.vue'
 
-const stubs = { AppPageHeader: { template: '<div><slot name="actions" /></div>' }, TaskContextBar: true, ResultDisclaimer: true, MoleculePredictDetail: true, MetricDistributionChart: true, 'a-button': { template: '<button><slot /></button>' }, 'a-alert': true, 'a-empty': true, 'a-spin': true, 'a-card': { template: '<div><slot /><slot name="title" /><slot name="extra" /></div>' }, 'a-space': { template: '<div><slot /></div>' }, 'a-input': true, 'a-input-number': true, 'a-select': true, 'a-cascader': { props: ['options'], template: '<div :data-options="JSON.stringify(options || [])" />' }, 'a-table': { props: ['columns', 'dataSource'], template: '<div data-testid="predict-result-matrix" :data-columns="(columns || []).map((column) => column.key).join(\',\')">{{ dataSource?.length }}</div>' } }
+const stubs = { AppPageHeader: { template: '<div><slot name="actions" /></div>' }, TaskContextBar: true, ResultDisclaimer: true, MoleculePredictDetail: true, MetricDistributionChart: true, 'a-button': { template: '<button><slot /></button>' }, 'a-alert': true, 'a-empty': true, 'a-spin': true, 'a-card': { template: '<div><slot /><slot name="title" /><slot name="extra" /></div>' }, 'a-space': { template: '<div><slot /></div>' }, 'a-input': true, 'a-input-number': true, 'a-select': true, 'a-checkbox': { props: ['checked'], template: '<button @click="$emit(\'update:checked\', !checked)"><slot /></button>' }, 'a-cascader': { props: ['options'], template: '<div :data-options="JSON.stringify(options || [])" />' }, 'a-table': { props: ['columns', 'dataSource'], template: '<div data-testid="predict-result-matrix" :data-columns="(columns || []).map((column) => column.key).join(\',\')">{{ dataSource?.length }}</div>' } }
 
 describe('PropertyPredictResult', () => {
   beforeEach(() => {
@@ -79,12 +79,7 @@ describe('PropertyPredictResult', () => {
     expect(matrixKeys).not.toContain('prediction.predicted_ligand_to_pocket')
     expect(matrixKeys).not.toContain('prediction.predicted_pocket_to_ligand')
 
-    await wrapper.get('[data-testid="predict-distribution-toggle"]').trigger('click')
-    const distributionOptions = JSON.parse(wrapper.get('[data-testid="predict-distribution-metric"]').attributes('data-options') ?? '[]')
-    const distributionKeys = distributionOptions.flatMap((group: { children: Array<{ value: string }> }) => group.children.map(child => child.value))
-    expect(distributionKeys).toContain('prediction.predicted_affinity')
-    expect(distributionKeys).not.toContain('prediction.predicted_ligand_to_pocket')
-    expect(distributionKeys).not.toContain('prediction.predicted_pocket_to_ligand')
+    expect(wrapper.find('[data-testid="predict-distribution-card"]').exists()).toBe(false)
 
     await wrapper.get('[data-testid="predict-result-export"]').trigger('click')
     expect(downloadCsv).toHaveBeenCalledTimes(1)
@@ -96,5 +91,34 @@ describe('PropertyPredictResult', () => {
       'prediction.predicted_ligand_to_pocket',
       'prediction.predicted_pocket_to_ligand'
     ])
+  })
+
+  it('renders the ADMET risk overview and filters the matrix by clicked band or low-risk toggle', async () => {
+    loadMoleculeTable.mockResolvedValue({
+      columns: [
+        { key: 'smiles', title: 'SMILES', originalKey: 'smiles' },
+        { key: 'DILI', title: 'DILI', originalKey: 'DILI' },
+        { key: 'hERG', title: 'hERG', originalKey: 'hERG' }
+      ],
+      rows: [
+        { __rowKey: 'a', smiles: 'CCO', DILI: '0.1', hERG: '0.1' },
+        { __rowKey: 'b', smiles: 'CCN', DILI: '0.9', hERG: '0.1' },
+        { __rowKey: 'c', smiles: 'CCC', DILI: '0.5', hERG: '0.2' }
+      ],
+      detail: { project_id: 'p1', model_family: 'admet_prediction', tool_name: 'tool' }
+    })
+    const wrapper = mount(PropertyPredictResult, { global: { plugins: [i18n], stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="admet-overview"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="predict-result-matrix"]').text()).toContain('3')
+
+    await wrapper.get('[data-testid="admet-band-DILI-bad"]').trigger('click')
+    expect(wrapper.get('[data-testid="predict-result-matrix"]').text()).toContain('1')
+    expect(wrapper.find('[data-testid="admet-band-active"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="admet-band-clear"]').trigger('click')
+    await wrapper.get('[data-testid="admet-safe-only"]').trigger('click')
+    expect(wrapper.get('[data-testid="predict-result-matrix"]').text()).toContain('1')
   })
 })

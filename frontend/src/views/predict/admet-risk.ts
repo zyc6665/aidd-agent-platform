@@ -18,7 +18,7 @@ export interface AdmetRowRiskSummary {
   score: number
 }
 
-function normalizeKey(value: string): string {
+export function normalizeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 

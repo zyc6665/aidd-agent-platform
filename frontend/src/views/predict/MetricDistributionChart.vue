@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { buildHistogram, findHistogramBinIndex } from './histogram'
-import { formatPredictNumber } from './admet-risk'
+import { admetMetricStatus, formatPredictNumber } from './admet-risk'
+import type { PredictDetailPolarity } from './predictDetailProfiles'
 import { chartColors } from '@/utils/chartTheme'
 
 export interface DistributionPoint {
@@ -11,8 +12,15 @@ export interface DistributionPoint {
 }
 
 const props = withDefaults(
-  defineProps<{ points: DistributionPoint[]; height?: number; bins?: number; medianLabel?: string }>(),
-  { height: 300, bins: 12, medianLabel: '' }
+  defineProps<{
+    points: DistributionPoint[]
+    height?: number
+    bins?: number
+    medianLabel?: string
+    /** 端点极性：非中性时按安全 / 注意 / 高风险给点或柱体分色。 */
+    polarity?: PredictDetailPolarity
+  }>(),
+  { height: 300, bins: 12, medianLabel: '', polarity: 'neutral' }
 )
 
 const chartRef = ref<HTMLDivElement | null>(null)
@@ -40,6 +48,17 @@ const median = computed(() => {
 
 function formatNumber(value: number): string {
   return formatPredictNumber(value)
+}
+
+function colorForValue(value: number): string {
+  if (props.polarity === 'neutral') {
+    return chartColors.primary
+  }
+  const status = admetMetricStatus(String(value), props.polarity)
+  if (status === 'good') return chartColors.positive
+  if (status === 'warn') return chartColors.warning
+  if (status === 'bad') return chartColors.negative
+  return chartColors.primary
 }
 
 function medianMarkLine(xAxisValue: number | string) {
@@ -108,9 +127,8 @@ function render(): void {
         series: [
           {
             type: 'scatter',
-            data: sorted.value.map(point => point.value),
+            data: sorted.value.map(point => ({ value: point.value, itemStyle: { color: colorForValue(point.value) } })),
             symbolSize: 11,
-            itemStyle: { color: chartColors.primary },
             label: {
               show: true,
               position: 'right',
@@ -144,9 +162,11 @@ function render(): void {
           series: [
             {
               type: 'bar',
-              data: bins.map(bin => bin.count),
+              data: bins.map(bin => ({
+                value: bin.count,
+                itemStyle: { color: colorForValue((bin.start + bin.end) / 2) }
+              })),
               barWidth: '62%',
-              itemStyle: { color: chartColors.primary },
               markLine: medianBinIndex >= 0 ? medianMarkLine(medianBinIndex) : undefined
             }
           ]
@@ -177,7 +197,7 @@ onMounted(() => {
 })
 
 watch(
-  () => [props.points, props.height, props.bins, props.medianLabel] as const,
+  () => [props.points, props.height, props.bins, props.medianLabel, props.polarity] as const,
   async () => {
     await nextTick()
     render()
