@@ -121,4 +121,24 @@ describe('PropertyPredictResult', () => {
     await wrapper.get('[data-testid="admet-safe-only"]').trigger('click')
     expect(wrapper.get('[data-testid="predict-result-matrix"]').text()).toContain('1')
   })
+
+  it('shows the overview scope, excluded endpoints and small-sample markers', async () => {
+    loadMoleculeTable.mockResolvedValue({
+      columns: [
+        { key: 'smiles', title: 'SMILES', originalKey: 'smiles' },
+        { key: 'BCF', title: 'BCF', originalKey: 'BCF' },
+        { key: 'DILI', title: 'DILI', originalKey: 'DILI' }
+      ],
+      rows: [
+        { __rowKey: 'a', smiles: 'CCO', BCF: '2.4', DILI: '0.1' },
+        { __rowKey: 'b', smiles: 'CCN', BCF: '3.1', DILI: '0.9' }
+      ],
+      detail: { project_id: 'p1', model_family: 'admet_prediction', tool_name: 'tool' }
+    })
+    const wrapper = mount(PropertyPredictResult, { global: { plugins: [i18n], stubs } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="admet-overview-scope"]').text()).toContain('BCF')
+    expect(wrapper.get('[data-testid="admet-metric-DILI"]').text()).toContain('n=2')
+  })
 })

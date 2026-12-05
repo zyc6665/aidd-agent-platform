@@ -22,6 +22,20 @@ export interface AdmetOverviewMetric {
   riskScore: number
 }
 
+export interface AdmetOverviewExcludedMetric {
+  key: string
+  label: string
+}
+
+export interface AdmetOverviewReport {
+  metrics: AdmetOverviewMetric[]
+  /**
+   * 有数据列、但所有数值都落在 0~1 之外而无法判定的端点。
+   * 典型是 log10 尺度的生态毒性端点（BCF / IGC50 / LC50 / LC50DM）。
+   */
+  excluded: AdmetOverviewExcludedMetric[]
+}
+
 /** 总览默认展示的高风险端点数，其余折叠。 */
 export const ADMET_OVERVIEW_DEFAULT_LIMIT = 8
 
@@ -36,11 +50,22 @@ export function buildAdmetOverview(
   profile: PredictDetailProfile,
   resolveLabel: (def: PredictDetailMetricDef) => string
 ): AdmetOverviewMetric[] {
+  return buildAdmetOverviewReport(rows, columns, profile, resolveLabel).metrics
+}
+
+/** 同 buildAdmetOverview，但额外返回「有数据却无法按 0~1 判定」的端点，供 UI 明示。 */
+export function buildAdmetOverviewReport(
+  rows: CsvPreviewRow[],
+  columns: CsvPreviewColumn[],
+  profile: PredictDetailProfile,
+  resolveLabel: (def: PredictDetailMetricDef) => string
+): AdmetOverviewReport {
   if (!rows.length || !columns.length) {
-    return []
+    return { metrics: [], excluded: [] }
   }
   const index = buildColumnIndex(columns)
   const metrics: AdmetOverviewMetric[] = []
+  const excluded: AdmetOverviewExcludedMetric[] = []
 
   for (const section of profile.sections) {
     for (const def of section.defs) {
@@ -53,8 +78,13 @@ export function buildAdmetOverview(
         continue
       }
       const bucket: AdmetOverviewBucket = { good: 0, warn: 0, bad: 0, total: 0 }
+      let hasValue = false
       for (const row of rows) {
-        const status = admetMetricStatus(String(row[column.key] ?? ''), polarity)
+        const raw = String(row[column.key] ?? '').trim()
+        if (raw) {
+          hasValue = true
+        }
+        const status = admetMetricStatus(raw, polarity)
         if (status === 'neutral') {
           continue
         }
@@ -62,6 +92,9 @@ export function buildAdmetOverview(
         bucket.total += 1
       }
       if (!bucket.total) {
+        if (hasValue) {
+          excluded.push({ key: column.key, label: resolveLabel(def) })
+        }
         continue
       }
       metrics.push({
@@ -74,11 +107,14 @@ export function buildAdmetOverview(
     }
   }
 
-  return metrics.sort((left, right) =>
-    right.riskScore - left.riskScore
-      || right.bucket.bad - left.bucket.bad
-      || left.label.localeCompare(right.label)
-  )
+  return {
+    metrics: metrics.sort((left, right) =>
+      right.riskScore - left.riskScore
+        || right.bucket.bad - left.bucket.bad
+        || left.label.localeCompare(right.label)
+    ),
+    excluded
+  }
 }
 
 /** 取某个 CSV 列在 profile 中登记的极性；未登记时按中性处理。 */

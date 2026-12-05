@@ -28,7 +28,7 @@ import { buildPredictDistributionGroups } from './predict-distribution'
 import {
   ADMET_OVERVIEW_DEFAULT_LIMIT,
   bandPercent,
-  buildAdmetOverview,
+  buildAdmetOverviewReport,
   resolveColumnPolarity,
   type AdmetOverviewMetric,
   type AdmetRiskBand
@@ -120,12 +120,19 @@ function riskMetricLabel(def: PredictDetailMetricDef): string {
   return def.labelKey ? t(def.labelKey) : (def.label ?? '')
 }
 const showAdmetOverview = computed(() => detailProfile.value.key === 'admet_prediction')
-const admetOverviewMetrics = computed(() => (showAdmetOverview.value
-  ? buildAdmetOverview(rows.value, columns.value, detailProfile.value, riskMetricLabel)
-  : []))
+const admetOverviewRows = computed(() => filterPredictRows(rows.value, {
+  searchText: searchText.value, hasSmilesColumn: hasSmilesColumn.value, isAffinityResult: false,
+  column: filterColumn.value, min: filterMin.value, max: filterMax.value
+}))
+const admetOverviewReport = computed(() => (showAdmetOverview.value
+  ? buildAdmetOverviewReport(admetOverviewRows.value, columns.value, detailProfile.value, riskMetricLabel)
+  : { metrics: [], excluded: [] }))
+const admetOverviewMetrics = computed(() => admetOverviewReport.value.metrics)
+const excludedAdmetLabels = computed(() => admetOverviewReport.value.excluded.map(item => item.label).join(', '))
+const admetOverviewShownCount = computed(() => Math.min(ADMET_OVERVIEW_DEFAULT_LIMIT, admetOverviewMetrics.value.length))
 const visibleAdmetOverview = computed(() => (admetOverviewExpanded.value
   ? admetOverviewMetrics.value
-  : admetOverviewMetrics.value.slice(0, ADMET_OVERVIEW_DEFAULT_LIMIT)))
+  : admetOverviewMetrics.value.slice(0, admetOverviewShownCount.value)))
 const activeAdmetMetric = computed(() => admetOverviewMetrics.value.find(metric => metric.key === admetBand.value?.key) ?? null)
 const bandFilter = computed(() => {
   const active = admetBand.value
@@ -141,11 +148,11 @@ const ADMET_BAND_LABEL_KEY: Record<AdmetRiskBand, string> = {
 function bandLabel(status: AdmetRiskBand): string {
   return t(ADMET_BAND_LABEL_KEY[status])
 }
-function dominantRisk(metric: AdmetOverviewMetric): { status: AdmetRiskBand; percent: number } {
+function dominantRisk(metric: AdmetOverviewMetric): { status: AdmetRiskBand; percent: number; sample: number } {
   const { bucket } = metric
-  if (bucket.bad > 0) return { status: 'bad', percent: bandPercent(bucket.bad, bucket.total) }
-  if (bucket.warn > 0) return { status: 'warn', percent: bandPercent(bucket.warn, bucket.total) }
-  return { status: 'good', percent: 100 }
+  if (bucket.bad > 0) return { status: 'bad', percent: bandPercent(bucket.bad, bucket.total), sample: bucket.total }
+  if (bucket.warn > 0) return { status: 'warn', percent: bandPercent(bucket.warn, bucket.total), sample: bucket.total }
+  return { status: 'good', percent: 100, sample: bucket.total }
 }
 function toggleAdmetBand(metric: AdmetOverviewMetric, status: AdmetRiskBand): void {
   admetBand.value = admetBand.value?.key === metric.key && admetBand.value.status === status
@@ -357,7 +364,7 @@ watch(taskId, () => { void load() }, { immediate: true })
           <a-space wrap>
             <a-checkbox v-model:checked="admetSafeOnly" data-testid="admet-safe-only">{{ t('predict.result.admetOverviewSafeOnly') }}</a-checkbox>
             <a-button v-if="admetOverviewMetrics.length > ADMET_OVERVIEW_DEFAULT_LIMIT" type="link" size="small" data-testid="admet-overview-toggle" @click="admetOverviewExpanded = !admetOverviewExpanded">
-              {{ admetOverviewExpanded ? t('predict.result.admetOverviewCollapse') : t('predict.result.admetOverviewShowAll', { count: admetOverviewMetrics.length }) }}
+              {{ admetOverviewExpanded ? t('predict.result.admetOverviewCollapse') : t('predict.result.admetOverviewShowAll', { shown: admetOverviewShownCount, total: admetOverviewMetrics.length }) }}
               <UpOutlined v-if="admetOverviewExpanded" /><DownOutlined v-else />
             </a-button>
           </a-space>
@@ -369,6 +376,9 @@ watch(taskId, () => { void load() }, { immediate: true })
             <span><i class="predict-result__dot predict-result__dot--warn" />{{ t('predict.result.admetOverviewWarn') }}</span>
             <span><i class="predict-result__dot predict-result__dot--bad" />{{ t('predict.result.admetOverviewBad') }}</span>
             <span class="predict-result__admet-legend-note">{{ t('predict.result.admetOverviewLegendNote') }}</span>
+          </div>
+          <div class="predict-result__admet-scope" data-testid="admet-overview-scope">
+            {{ t('predict.result.admetOverviewScope', { count: admetOverviewRows.length }) }}<template v-if="admetOverviewReport.excluded.length"> · {{ t('predict.result.admetOverviewExcluded', { count: admetOverviewReport.excluded.length, endpoints: excludedAdmetLabels }) }}</template>
           </div>
           <div v-if="admetBand && activeAdmetMetric" class="predict-result__admet-active" data-testid="admet-band-active">
             <span>{{ t('predict.result.admetOverviewActive', { metric: activeAdmetMetric.label, band: bandLabel(admetBand.status) }) }}</span>
@@ -395,7 +405,7 @@ watch(taskId, () => { void load() }, { immediate: true })
                   <span v-if="bandPercent(metric.bucket[band], metric.bucket.total) >= 14">{{ bandPercent(metric.bucket[band], metric.bucket.total) }}%</span>
                 </button>
               </div>
-              <span class="predict-result__admet-meta" :class="`predict-result__admet-meta--${dominantRisk(metric).status}`">{{ dominantRisk(metric).percent }}% {{ bandLabel(dominantRisk(metric).status) }}</span>
+              <span class="predict-result__admet-meta" :class="[`predict-result__admet-meta--${dominantRisk(metric).status}`, { 'predict-result__admet-meta--muted': dominantRisk(metric).sample < 3 }]">{{ dominantRisk(metric).percent }}% {{ bandLabel(dominantRisk(metric).status) }}<template v-if="dominantRisk(metric).sample < 3"> · n={{ dominantRisk(metric).sample }}</template></span>
             </div>
           </div>
         </template>
@@ -441,14 +451,15 @@ watch(taskId, () => { void load() }, { immediate: true })
 .predict-result__dot--warn { background: #f6bd16; }
 .predict-result__dot--bad { background: #f5222d; }
 .predict-result__admet-legend-note { margin-left: auto; }
+.predict-result__admet-scope { margin: -4px 0 12px; font-size: 12px; color: var(--ant-color-text-secondary, var(--theme-text-secondary)); }
 .predict-result__admet-active { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 6px 10px; border-radius: 6px; background: var(--ant-color-fill-quaternary, rgba(0, 0, 0, 0.03)); font-size: 12px; }
 .predict-result__admet-list { display: flex; flex-direction: column; gap: 10px; }
-.predict-result__admet-row { display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) 96px; align-items: center; gap: 12px; }
+.predict-result__admet-row { display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) 108px; align-items: center; gap: 12px; }
 .predict-result__admet-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .predict-result__admet-bar { display: flex; height: 22px; border-radius: 6px; overflow: hidden; background: var(--ant-color-fill-quaternary, rgba(0, 0, 0, 0.04)); }
 .predict-result__admet-seg { flex-basis: 0; min-width: 0; border: 0; padding: 0; cursor: pointer; color: #fff; font-size: 11px; line-height: 22px; transition: filter 0.15s ease; }
 .predict-result__admet-seg:disabled { cursor: default; }
-.predict-result__admet-seg:not(:disabled) { min-width: 3px; }
+.predict-result__admet-seg:not(:disabled) { min-width: 6px; }
 .predict-result__admet-seg:not(:disabled):hover { filter: brightness(1.12); }
 .predict-result__admet-seg--good { background: #52c41a; }
 .predict-result__admet-seg--warn { background: #f6bd16; }
@@ -458,6 +469,7 @@ watch(taskId, () => { void load() }, { immediate: true })
 .predict-result__admet-meta--bad { color: #f5222d; }
 .predict-result__admet-meta--warn { color: #d48806; }
 .predict-result__admet-meta--good { color: #52c41a; }
-@media (max-width: 640px) { .predict-result__admet-row { grid-template-columns: minmax(0, 1fr) 76px; } .predict-result__admet-bar { grid-column: 1 / -1; } .predict-result__admet-legend-note { margin-left: 0; } }
+.predict-result__admet-meta--muted { color: var(--ant-color-text-tertiary, var(--theme-text-secondary)); }
+@media (max-width: 640px) { .predict-result__admet-row { grid-template-columns: minmax(0, 1fr) 84px; } .predict-result__admet-bar { grid-column: 1 / -1; } .predict-result__admet-legend-note { margin-left: 0; } }
 @media (max-width: 640px) { .predict-result__distribution-title { align-items: flex-start; flex-direction: column; gap: 4px; } .predict-result__distribution-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .predict-result__distribution-toolbar { align-items: flex-start; flex-direction: column; } }
 </style>

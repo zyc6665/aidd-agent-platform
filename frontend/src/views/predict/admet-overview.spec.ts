@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { CsvPreviewColumn, CsvPreviewRow } from '@/domain/tasks/csv-result'
 import { ADMET_DETAIL_PROFILE, type PredictDetailMetricDef } from './predictDetailProfiles'
-import { bandPercent, buildAdmetOverview, resolveColumnPolarity } from './admet-overview'
+import { bandPercent, buildAdmetOverview, buildAdmetOverviewReport, resolveColumnPolarity } from './admet-overview'
 import { filterPredictRows } from './predict-filter'
 
 function column(key: string): CsvPreviewColumn {
@@ -38,6 +38,27 @@ describe('buildAdmetOverview', () => {
       label
     )
     expect(metrics).toEqual([])
+  })
+
+  it('reports endpoints whose values fall outside the 0~1 scale instead of dropping them silently', () => {
+    const report = buildAdmetOverviewReport(
+      [{ __rowKey: 'a', BCF: '2.4' }, { __rowKey: 'b', BCF: '3.1' }, { __rowKey: 'c', BCF: '' }],
+      [column('BCF')],
+      ADMET_DETAIL_PROFILE,
+      label
+    )
+    expect(report.metrics).toEqual([])
+    expect(report.excluded).toEqual([{ key: 'BCF', label: 'BCF' }])
+  })
+
+  it('does not report fully empty endpoints as excluded', () => {
+    const report = buildAdmetOverviewReport(
+      [{ __rowKey: 'a', DILI: '' }],
+      [column('DILI')],
+      ADMET_DETAIL_PROFILE,
+      label
+    )
+    expect(report.excluded).toEqual([])
   })
 })
 
