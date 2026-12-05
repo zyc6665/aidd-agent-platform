@@ -30,7 +30,7 @@ python -m venv .venv && . .venv/Scripts/activate   # Windows
 pip install -r requirements-dev.txt
 cd ..
 
-# 3. 前端依赖（Node 20）
+# 3. 前端依赖（Node 22.13+）
 cd frontend
 npm ci
 cd ..

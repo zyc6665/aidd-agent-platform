@@ -7,7 +7,6 @@ starlette==1.10.0
 opentelemetry-api==1.45.3
 uvicorn[standard]==0.27.0
 python-multipart==0.0.32
-websockets==12.0
 
 # Database
 sqlalchemy==2.0.25
@@ -17,7 +16,8 @@ alembic==1.17.0
 
 # Authentication
 python-jose[cryptography]==3.5.0
-passlib[bcrypt]==1.7.4
+# 口令哈希：app/auth/password.py 直接调用 bcrypt（gensalt/hashpw/checkpw）
+bcrypt==5.0.0
 ldap3==2.9.1
 
 # Validation
@@ -30,8 +30,7 @@ jsonschema==4.25.1
 # HTTP Client
 httpx==0.26.0
 
-# Agent orchestration
-langgraph==0.2.74
+# 加密（app/common/secret_crypto.py 的 Fernet 依赖）
 cryptography==50.0.2
 
 # Email
@@ -63,9 +62,6 @@ kombu==5.3.7
 
 # Redis
 redis==5.0.1
-
-# Docker SDK（用于Docker执行器）
-docker==7.0.0
 
 # MinIO (optional, for production)
 minio==7.2.3

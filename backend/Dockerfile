@@ -3,8 +3,10 @@
 # ============================================================================
 #
 # 多阶段构建 Dockerfile
-# - development: 开发环境（包含调试工具）
-# - production: 生产环境（精简镜像）
+# - builder-prod: 仅构建生产依赖 wheel（requirements.txt）
+# - builder-dev:  构建开发依赖 wheel（requirements-dev.txt，含生产依赖）
+# - development:  开发环境（包含调试工具）
+# - production:   生产环境（精简镜像，不携带开发依赖 wheel）
 #
 # 使用方法:
 #   开发: docker build --target development -t scitool-backend:dev .
@@ -23,8 +25,8 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# ========== 依赖构建阶段 ==========
-FROM base AS builder
+# ========== 编译工具层（生产/开发 wheel 构建共用） ==========
+FROM base AS builder-base
 
 # 安装编译依赖（仅用于构建 Python 包）
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,13 +34,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     && rm -rf /var/lib/apt/lists/*
 
-# 复制依赖文件
-COPY requirements.txt requirements-dev.txt ./
+# ========== 生产依赖构建阶段 ==========
+FROM builder-base AS builder-prod
 
-# 安装 Python 依赖
-# 使用 wheel 加速后续阶段的安装
-RUN pip install --upgrade pip && \
-    pip wheel --no-cache-dir --wheel-dir /wheels -r requirements-dev.txt
+# 只编译生产依赖；pytest/flake8/flower/watchfiles/pypdf 等开发 wheel 不进入此层
+COPY requirements.txt ./
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
+# ========== 开发依赖构建阶段 ==========
+FROM builder-base AS builder-dev
+
+COPY requirements.txt requirements-dev.txt ./
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements-dev.txt
 
 # ========== 开发阶段 ==========
 FROM base AS development
@@ -54,13 +61,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     vim \
     && rm -rf /var/lib/apt/lists/*
 
-# 从 builder 复制预编译的 wheels
-COPY --from=builder /wheels /wheels
+# 从 builder-dev 复制预编译的 wheels（含开发依赖）
+COPY --from=builder-dev /wheels /wheels
 COPY requirements.txt requirements-dev.txt ./
 
 # 安装所有依赖（使用预编译的 wheels，更快）
-RUN pip install --upgrade pip && \
-    pip install --no-cache --no-index --find-links=/wheels -r requirements-dev.txt && \
+RUN pip install --no-cache --no-index --find-links=/wheels -r requirements-dev.txt && \
     rm -rf /wheels
 
 # 创建必要的目录
@@ -82,21 +88,18 @@ FROM python:3.11-slim AS production
 
 WORKDIR /app
 
-# 仅安装运行时依赖（不需要编译工具）
+# 仅安装运行时必需的系统包（SSH 相关系统包经核实未被应用引用，已移除）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     openbabel \
-    openssh-client \
-    sshpass \
     && rm -rf /var/lib/apt/lists/*
 
-# 从 builder 复制预编译的 wheels
-COPY --from=builder /wheels /wheels
+# 只从 builder-prod 复制生产依赖 wheels，镜像内不携带开发依赖
+COPY --from=builder-prod /wheels /wheels
 COPY requirements.txt .
 
 # 安装依赖（使用预编译的 wheels）
-RUN pip install --upgrade pip && \
-    pip install --no-cache --no-index --find-links=/wheels -r requirements.txt && \
+RUN pip install --no-cache --no-index --find-links=/wheels -r requirements.txt && \
     rm -rf /wheels
 
 # 复制应用代码
@@ -132,9 +135,5 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--worker
 #
 # 查看镜像大小:
 #   docker images | grep scitool-backend
-#
-# 镜像大小对比:
-#   开发镜像: ~650MB (包含编译工具和调试工具)
-#   生产镜像: ~450MB (精简，仅运行时依赖)
 #
 # ============================================================================

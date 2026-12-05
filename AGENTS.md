@@ -55,7 +55,7 @@ wc -l frontend/src/locales/zh-CN/index.ts                   # 中文词条文件
 | 层 | 组件 |
 |---|---|
 | 后端 | Python 3.11、FastAPI、SQLAlchemy、Alembic、Celery（worker + beat）、flower |
-| 前端 | Vue 3、Vite、ant-design-vue 4、Pinia、vitest、Playwright、Node 20 |
+| 前端 | Vue 3、Vite、ant-design-vue 4、Pinia、vitest、Playwright、Node 22.13+ |
 | 数据 | PostgreSQL **16**（`postgres:16-alpine`）、Redis 7、MinIO（集群内 registry 镜像 `bitnami-legacy-2025.5.24`，内含 minio `DEVELOPMENT.2025-05-24`） |
 
 > `docs/02-架构/04-数据模型设计说明书.md` 里写的 PostgreSQL 15 是早期口径；以 compose 与集群清单里的 16 为准。

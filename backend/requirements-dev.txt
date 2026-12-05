@@ -1,5 +1,9 @@
 -r requirements.txt
 
+# E2E 脚本 scripts/e2e_model_task.py 直接 import requests；
+# 移除 Docker SDK（docker==7.0.0）后不再有该传递依赖，这里显式声明。
+requests==2.32.3
+
 # Development, testing, and local monitoring
 watchfiles==0.21.0
 flower==2.0.1
