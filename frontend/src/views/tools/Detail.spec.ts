@@ -6,11 +6,14 @@ import ToolDetail from './Detail.vue'
 import { getToolDetail, getToolExample } from '@/api/tools'
 import { createTask, prepareTaskRun } from '@/api/tasks'
 import { uploadFile } from '@/api/files'
+import { getAllProjectArtifacts } from '@/api/artifacts'
+import { listProjects } from '@/api/projects'
 import { useUserStore } from '@/stores'
 import type { UserInfo } from '@/types/models'
 import i18n from '@/locales'
 
 const routerPush = vi.fn()
+const routerReplace = vi.fn()
 const routeState = vi.hoisted(() => ({
   params: { id: 'tool-lvpocket' } as Record<string, unknown>,
   query: { project_id: 'project-1' } as Record<string, unknown>,
@@ -18,7 +21,7 @@ const routeState = vi.hoisted(() => ({
 
 vi.mock('vue-router', () => ({
   useRoute: () => routeState,
-  useRouter: () => ({ push: routerPush }),
+  useRouter: () => ({ push: routerPush, replace: routerReplace }),
 }))
 
 vi.mock('ant-design-vue', () => ({
@@ -50,6 +53,10 @@ vi.mock('@/api/files', () => ({
 
 vi.mock('@/api/artifacts', () => ({
   getAllProjectArtifacts: vi.fn(),
+}))
+
+vi.mock('@/api/projects', () => ({
+  listProjects: vi.fn(),
 }))
 
 vi.mock('@/api/tasks', () => ({
@@ -96,7 +103,12 @@ const stubs = {
   },
   AInput: { template: '<input />' },
   AInputNumber: { template: '<input />' },
-  ASelect: { template: '<select><slot /></select>' },
+  ASelect: {
+    props: ['value', 'options', 'loading'],
+    emits: ['change'],
+    template:
+      '<select :value="value" @change="$emit(\'change\', $event.target.value)"><option v-for="option in (options || [])" :key="option.value" :value="option.value">{{ option.label }}</option><slot /></select>',
+  },
   ASelectOption: { template: '<option><slot /></option>' },
   AUpload: { template: '<div><slot /></div>' },
   ATag: { template: '<span><slot /></span>' },
@@ -282,17 +294,91 @@ function mockToolPackageV2DetailWithLegacyFileSchema() {
   vi.mocked(getToolExample).mockResolvedValue({ code: 200, message: 'ok', data: null } as never)
 }
 
+function mockBuiltinProteinPreparationDetail() {
+  vi.mocked(getToolDetail).mockResolvedValue({
+    code: 200,
+    message: 'ok',
+    data: {
+      id: 'tool-protein-prep',
+      slug: 'builtin-protein-preparation',
+      name: 'AIDD Protein Preparation',
+      description: 'Prepare protein structures for docking',
+      status: 'published',
+      is_public: true,
+      tags: [],
+      statistics: { usage_count: 5, view_count: 17, favorite_count: 0 },
+      contract: {
+        contract_version: '1.0',
+        slug: 'builtin-protein-preparation',
+        name: 'AIDD Protein Preparation',
+        status: 'published',
+        executor: { type: 'builtin' },
+        schema: {
+          input: {
+            type: 'object',
+            properties: {
+              ph: { type: 'number', title: 'Target pH', default: 7.4 },
+            },
+            required: [],
+          },
+          output: { type: 'object', properties: {} },
+        },
+        capability: { enabled: true, inputs: [], outputs: [], defaults: {} },
+        artifacts: {
+          inputs: [{ name: 'protein', type: 'protein_structure@1', required: true }],
+          outputs: [],
+        },
+        validation: { status: 'valid', errors: [] },
+      },
+      current_version: {
+        id: 'version-protein-prep',
+        tool_id: 'tool-protein-prep',
+        version: '1.0.0',
+        config: {
+          type: 'builtin',
+          builtin_slug: 'builtin-protein-preparation',
+          input_schema: {
+            type: 'object',
+            properties: {
+              ph: { type: 'number', title: 'Target pH', default: 7.4 },
+            },
+            required: [],
+          },
+        },
+        is_active: true,
+        deprecated: false,
+        created_at: '2026-08-20T00:00:00Z',
+      },
+      created_at: '2026-08-20T00:00:00Z',
+    },
+  } as never)
+  vi.mocked(getToolExample).mockResolvedValue({ code: 200, message: 'ok', data: null } as never)
+}
+
 describe('ToolDetail run preparation preview', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     routeState.params = { id: 'tool-lvpocket' }
     routeState.query = { project_id: 'project-1' }
     routerPush.mockReset()
+    routerReplace.mockReset()
     vi.mocked(getToolDetail).mockReset()
     vi.mocked(getToolExample).mockReset()
     vi.mocked(createTask).mockReset()
     vi.mocked(prepareTaskRun).mockReset()
     vi.mocked(uploadFile).mockReset()
+    vi.mocked(getAllProjectArtifacts).mockReset()
+    vi.mocked(getAllProjectArtifacts).mockResolvedValue({
+      code: 200,
+      message: 'ok',
+      data: { items: [] },
+    } as never)
+    vi.mocked(listProjects).mockReset()
+    vi.mocked(listProjects).mockResolvedValue({
+      code: 200,
+      message: 'ok',
+      data: { items: [{ id: 'project-1', name: 'Project One' }] },
+    } as never)
     vi.mocked(message.error).mockReset()
     vi.mocked(message.success).mockReset()
 
@@ -457,5 +543,42 @@ describe('ToolDetail run preparation preview', () => {
     expect(uploadFile).toHaveBeenCalledWith({ name: 'protein.pdb' })
     expect(prepareTaskRun).toHaveBeenCalledWith(expectedPayload)
     expect(createTask).toHaveBeenCalledWith(expectedPayload)
+  })
+
+  it('offers a project context on catalog entries and writes the choice into the URL', async () => {
+    routeState.params = { id: 'tool-protein-prep' }
+    routeState.query = {}
+    mockBuiltinProteinPreparationDetail()
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="tool-project-context"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="standard-artifact-select"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="standard-artifact-project-hint"]').exists()).toBe(true)
+    expect(getAllProjectArtifacts).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="tool-project-context-select"]').setValue('project-1')
+
+    expect(routerReplace).toHaveBeenCalledWith({ query: { project_id: 'project-1' } })
+  })
+
+  it('loads project artifacts for standard inputs when the project context is present', async () => {
+    routeState.params = { id: 'tool-protein-prep' }
+    routeState.query = { project_id: 'project-1' }
+    mockBuiltinProteinPreparationDetail()
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(getAllProjectArtifacts).toHaveBeenCalledWith('project-1')
+    expect(wrapper.find('[data-testid="standard-artifact-select"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="standard-artifact-project-hint"]').exists()).toBe(false)
   })
 })

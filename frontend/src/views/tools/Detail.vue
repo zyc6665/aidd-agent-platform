@@ -25,6 +25,29 @@
                 <h2 class="section-title">{{ t('tools.parameters') }}</h2>
               </div>
 
+              <div
+                v-if="userStore.isLoggedIn"
+                class="tool-project-context"
+                data-testid="tool-project-context"
+              >
+                <span class="tool-project-context__label">{{ t('tools.projectContext') }}</span>
+                <a-select
+                  :value="currentProjectId"
+                  :options="projectOptions"
+                  :loading="projectsLoading"
+                  allow-clear
+                  show-search
+                  option-filter-prop="label"
+                  class="tool-project-context__select"
+                  :placeholder="t('tools.projectContextPlaceholder')"
+                  data-testid="tool-project-context-select"
+                  @change="handleProjectContextChange"
+                />
+                <p class="tool-project-context__hint">
+                  {{ currentProjectId ? t('tools.projectContextReady') : t('tools.projectContextHint') }}
+                </p>
+              </div>
+
               <ToolExamplePanel
                 v-if="example"
                 :example="example"
@@ -148,6 +171,7 @@
   import { useToolDetailRunForm } from '@/composables/useToolDetailRunForm'
   import { useToolDetailStandardArtifacts } from '@/composables/useToolDetailStandardArtifacts'
   import { useToolDetailSubmission } from '@/composables/useToolDetailSubmission'
+  import { useActiveProject } from '@/composables/useActiveProject'
   import { getToolFileAccept, getToolRequestErrorMessage } from '@/domain/tools'
 
   const route = useRoute()
@@ -156,6 +180,11 @@
   const toolsStore = useToolsStore()
   const tasksStore = useTasksStore()
   const userStore = useUserStore()
+  const {
+    loading: projectsLoading,
+    projectOptions,
+    ensureProjects,
+  } = useActiveProject()
 
   const formRef = ref<FormInstance>()
   const loading = ref(false)
@@ -170,9 +199,8 @@
   function openWorkbench() {
     const target = workspaceTarget.value
     if (!target) return
-    const projectId = route.query.project_id
     const query = { ...target.query }
-    if (typeof projectId === 'string' && projectId) query.project_id = projectId
+    if (currentProjectId.value) query.project_id = currentProjectId.value
     void router.push({ path: target.path, query })
   }
   const documentationOpen = ref(false)
@@ -293,6 +321,26 @@
     const value = Array.isArray(raw) ? raw[0] : raw
     return typeof value === 'string' && value.trim() ? value.trim() : undefined
   })
+
+  function handleProjectContextChange(value: unknown) {
+    const projectId = typeof value === 'string' && value.trim() ? value.trim() : undefined
+    const query = { ...route.query }
+    delete query.projectId
+    if (projectId) {
+      query.project_id = projectId
+    } else {
+      delete query.project_id
+    }
+    void router.replace({ query })
+  }
+
+  watch(
+    () => userStore.isLoggedIn,
+    isLoggedIn => {
+      if (isLoggedIn) void ensureProjects()
+    },
+    { immediate: true }
+  )
 
   const {
     standardProjectArtifacts,
@@ -417,10 +465,15 @@
     { immediate: true }
   )
 
-  watch(currentProjectId, () => {
-    if (tool.value) {
-      void loadStandardProjectArtifacts()
+  watch(currentProjectId, (nextProjectId, previousProjectId) => {
+    if (!tool.value) return
+    // 项目切换后，上一个项目选中的产物版本不能跟着提交到新项目。
+    if (nextProjectId !== previousProjectId) {
+      Object.keys(selectedStandardArtifacts).forEach(slotName => {
+        selectedStandardArtifacts[slotName] = undefined
+      })
     }
+    void loadStandardProjectArtifacts()
   })
 
   onBeforeUnmount(() => {
@@ -475,6 +528,34 @@
       margin-bottom: 0;
     }
 
+  }
+
+  .tool-project-context {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: @spacing-lg;
+    padding: @spacing-sm @spacing-md;
+    border: 1px solid @border-color;
+    border-radius: @border-radius-md;
+    background: @accent-color-light;
+  }
+
+  .tool-project-context__label {
+    color: @text-color-light-secondary;
+    font-size: @font-size-xs;
+    font-weight: @font-weight-semibold;
+  }
+
+  .tool-project-context__select {
+    width: 100%;
+  }
+
+  .tool-project-context__hint {
+    margin: 0;
+    color: @text-color-light-tertiary;
+    font-size: @font-size-xs;
+    line-height: 1.5;
   }
 
   :deep(.ant-btn-primary) {

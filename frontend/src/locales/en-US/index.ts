@@ -1322,6 +1322,14 @@ export default {
     fileSourceArtifact: 'My Artifacts',
     selectArtifact: 'Select Artifact',
     selectProjectArtifact: 'Select a project file',
+    chooseProjectForArtifacts:
+      'No project is bound, so only local upload is available. Select a project to reuse its artifacts directly.',
+    projectContext: 'Project context',
+    projectContextPlaceholder: 'Select a project (optional)',
+    projectContextHint:
+      'No project bound: upload files only, and the task will not be linked to a project. Select a project to reuse its artifacts.',
+    projectContextReady:
+      'Project bound: inputs can be selected from project artifacts, and the task will be filed under this project.',
     noCompatibleArtifact:
       'The project has no artifact compatible with this input yet: upload a file, or produce one in the project first.',
     libraryMoleculePlaceholder: 'Select one molecule from the library',

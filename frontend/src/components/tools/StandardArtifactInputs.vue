@@ -10,6 +10,7 @@
       <div class="standard-artifact-input-control">
         <a-select
           v-if="currentProjectId"
+          data-testid="standard-artifact-select"
           :value="selectedArtifacts[slot.name]?.latest_version.id"
           :loading="loading"
           allow-clear
@@ -38,6 +39,13 @@
         />
         <p v-if="libraryArtifact(slot)" class="standard-artifact-library-hint">
           {{ t('tools.libraryMoleculeHint') }}
+        </p>
+        <p
+          v-if="!currentProjectId"
+          class="standard-artifact-project-hint"
+          data-testid="standard-artifact-project-hint"
+        >
+          {{ t('tools.chooseProjectForArtifacts') }}
         </p>
         <ArtifactFilePicker
           :upload-list="uploadLists[slot.name] ?? []"
@@ -173,5 +181,12 @@
     margin: 0;
     color: @text-color-light-tertiary;
     font-size: @font-size-sm;
+  }
+
+  .standard-artifact-project-hint {
+    margin: 0;
+    color: @text-color-light-tertiary;
+    font-size: @font-size-sm;
+    line-height: 1.5;
   }
 </style>

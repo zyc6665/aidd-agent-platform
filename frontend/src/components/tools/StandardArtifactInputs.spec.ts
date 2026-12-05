@@ -76,6 +76,7 @@ describe('StandardArtifactInputs', () => {
     expect(wrapper.text()).not.toContain('Tool Package')
     expect(wrapper.text()).not.toContain('molecule_table@1')
     expect(wrapper.find('.artifact-select').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="standard-artifact-project-hint"]').exists()).toBe(true)
     expect(wrapper.find('.artifact-picker').attributes('data-accept')).toBe('.csv,.json,.smi,.txt')
 
     await wrapper.find('.artifact-picker').trigger('click')
