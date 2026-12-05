@@ -12,7 +12,7 @@ import MoleculePredictDetail from './MoleculePredictDetail.vue'
 import MetricDistributionChart from './MetricDistributionChart.vue'
 import { loadMoleculeTable } from './molecule-table'
 import { filterPredictRows } from './predict-filter'
-import { affinityIsLowerBetter, findAffinityColumn, readAffinityField } from './affinityComparison'
+import { affinityIsLowerBetter, findAffinityColumn, isAffinityDirectionColumn, readAffinityField } from './affinityComparison'
 import { isNumericColumn } from './histogram'
 import { downloadCsv } from './csv-export'
 import { PREDICT_COLUMN_I18N } from '@/types/predict'
@@ -66,7 +66,10 @@ function columnTitle(key: string, fallback: string): string {
 const numericColumns = computed(() => columns.value.filter(column => isNumericColumn(rows.value, column.key)))
 const hasSmilesColumn = computed(() => columns.value.some(column => column.key.toLowerCase() === 'smiles' || column.originalKey?.toLowerCase() === 'smiles'))
 const FILTER_EXCLUDED_PATTERN = /(^|\.)(complex_id|molecule_id|smiles|duration_sec|scale)$/i
-const filterColumnOptions = computed(() => numericColumns.value.filter(column => !FILTER_EXCLUDED_PATTERN.test(column.key)).map(column => ({ label: columnTitle(column.key, column.title), value: column.key })))
+function isHiddenAffinityColumn(column: CsvPreviewColumn): boolean {
+  return isAffinityResult.value && isAffinityDirectionColumn(column.originalKey || column.key)
+}
+const filterColumnOptions = computed(() => numericColumns.value.filter(column => !FILTER_EXCLUDED_PATTERN.test(column.key) && !isHiddenAffinityColumn(column)).map(column => ({ label: columnTitle(column.key, column.title), value: column.key })))
 const affinityColumn = computed(() => {
   const field = findAffinityColumn(columns.value.map(column => column.originalKey || column.key))
   return field ? columns.value.find(column => (column.originalKey || column.key) === field) : undefined
@@ -81,7 +84,7 @@ const filterRangeInvalid = computed(() => filterMin.value !== null && filterMax.
 function hasNumericValue(key: string): boolean {
   return rows.value.some(row => { const raw = String(row[key] ?? '').trim(); return raw !== '' && Number.isFinite(Number(raw)) })
 }
-const distributionColumns = computed(() => columns.value.filter(column => !FILTER_EXCLUDED_PATTERN.test(column.key) && hasNumericValue(column.key)))
+const distributionColumns = computed(() => columns.value.filter(column => !FILTER_EXCLUDED_PATTERN.test(column.key) && !isHiddenAffinityColumn(column) && hasNumericValue(column.key)))
 const distributionGroups = computed(() => {
   const profile = resolvePredictDetailProfile(modelFamily.value)
   return buildPredictDistributionGroups(profile, distributionColumns.value).map(group => ({ key: group.titleKey, label: t(group.titleKey), options: group.columns.map(column => ({ label: columnTitle(column.key, column.title), value: column.key })) }))
@@ -146,7 +149,7 @@ function riskTooltipText(risk: AdmetRowRiskSummary): string {
 }
 
 const matrixColumns = computed(() => {
-  const mapped = columns.value.map((column, index) => {
+  const mapped = columns.value.filter(column => !isHiddenAffinityColumn(column)).map((column, index) => {
     const numeric = isNumericColumn(rows.value, column.key)
     return {
       title: columnTitle(column.key, column.title), dataIndex: column.key, key: column.key,

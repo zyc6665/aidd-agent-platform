@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { affinityIsLowerBetter, buildAffinityComparison } from './affinityComparison'
+import { affinityIsLowerBetter, buildAffinityComparison, isAffinityDirectionColumn } from './affinityComparison'
 import type { CsvPreviewRow } from '@/domain/tasks/csv-result'
 
 function row(index: number, affinity: number, moleculeId: string, ligand = 0, pocket = 0): CsvPreviewRow {
@@ -71,5 +71,18 @@ describe('buildAffinityComparison', () => {
     const result = buildAffinityComparison([...rows, broken], rows[1]!)
     expect(result.total).toBe(4)
     expect(result.candidates.map(item => item.moleculeId)).not.toContain('MX')
+  })
+})
+
+describe('isAffinityDirectionColumn', () => {
+  it('recognizes every directional sub-score alias without matching the final affinity', () => {
+    expect(isAffinityDirectionColumn('prediction.predicted_ligand_to_pocket')).toBe(true)
+    expect(isAffinityDirectionColumn('predicted_ligand_to_pocket')).toBe(true)
+    expect(isAffinityDirectionColumn('ligand_to_pocket')).toBe(true)
+    expect(isAffinityDirectionColumn('prediction.predicted_pocket_to_ligand')).toBe(true)
+    expect(isAffinityDirectionColumn('predicted_pocket_to_ligand')).toBe(true)
+    expect(isAffinityDirectionColumn('pocket_to_ligand')).toBe(true)
+    expect(isAffinityDirectionColumn('prediction.predicted_affinity')).toBe(false)
+    expect(isAffinityDirectionColumn('molecule_id')).toBe(false)
   })
 })

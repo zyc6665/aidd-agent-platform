@@ -6,8 +6,8 @@ export const AFFINITY_FIELD_ALIASES = {
   duration: ['duration_sec'],
   predictedAffinity: ['prediction.predicted_affinity', 'predicted_affinity', 'affinity_pred_value', 'log(IC50)', 'binding_energy', 'energy', 'pKd', 'pKi', 'affinity_probability_binary', 'probability'],
   probability: ['affinity_probability_binary'],
-  ligandToPocket: ['prediction.predicted_ligand_to_pocket', 'predicted_ligand_to_pocket'],
-  pocketToLigand: ['prediction.predicted_pocket_to_ligand', 'predicted_pocket_to_ligand'],
+  ligandToPocket: ['prediction.predicted_ligand_to_pocket', 'predicted_ligand_to_pocket', 'ligand_to_pocket'],
+  pocketToLigand: ['prediction.predicted_pocket_to_ligand', 'predicted_pocket_to_ligand', 'pocket_to_ligand'],
   scale: ['prediction.scale', 'scale'],
   pocketAtoms: ['preprocessing.pocket_atom_count', 'pocket_atom_count'],
   ligandAtoms: ['preprocessing.ligand_atom_count', 'ligand_atom_count'],
@@ -17,6 +17,19 @@ export const AFFINITY_FIELD_ALIASES = {
 } as const
 
 export type AffinityField = keyof typeof AFFINITY_FIELD_ALIASES
+
+const AFFINITY_DIRECTION_KEYS = new Set(
+  [...AFFINITY_FIELD_ALIASES.ligandToPocket, ...AFFINITY_FIELD_ALIASES.pocketToLigand]
+    .map(alias => normalize(alias.replace(/^prediction\./i, '')))
+)
+
+/**
+ * Directional sub-scores are model internals; result views show the averaged
+ * predicted affinity and only expose these fields in collapsed details or CSV.
+ */
+export function isAffinityDirectionColumn(key: string): boolean {
+  return AFFINITY_DIRECTION_KEYS.has(normalize(String(key ?? '').replace(/^prediction\./i, '')))
+}
 
 export interface AffinityCandidate {
   row: CsvPreviewRow

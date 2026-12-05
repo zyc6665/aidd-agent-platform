@@ -54,103 +54,78 @@
       data-testid="affinity-summary"
     />
 
-    <div class="affinity-columns">
-      <section class="affinity-panel affinity-panel--comparison">
-        <header class="affinity-panel__head">
-          <div>
-            <h3>{{ t('predict.result.affinityComparisonTitle') }}</h3>
-            <p>{{ t('predict.result.affinityComparisonHint') }}</p>
-          </div>
-        </header>
-
-        <a-table
-          class="affinity-candidate-table"
-          :columns="candidateColumns"
-          :data-source="comparison.candidates"
-          :pagination="false"
-          :scroll="{ y: 248 }"
-          row-key="rowKey"
-          size="small"
-          :row-class-name="candidateRowClass"
-          :custom-row="candidateRow"
-          data-testid="affinity-comparison-table"
-        >
-          <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'moleculeId'">
-              <span class="affinity-candidate-name">{{ record.moleculeId }}</span>
-              <a-tag v-if="record.rowKey === comparison.current?.rowKey" color="blue" class="affinity-current-tag">
-                {{ t('predict.result.affinityCurrentTag') }}
-              </a-tag>
-            </template>
-            <template v-else-if="column.key === 'affinity'">
-              <div class="affinity-score-cell">
-                <span>{{ formatNumber(record.affinity) }}</span>
-                <span class="affinity-score-bar">
-                  <i :style="{ width: `${scorePercent(record.affinity)}%` }" />
-                </span>
-              </div>
-            </template>
-            <template v-else-if="column.key === 'ligandToPocket' || column.key === 'pocketToLigand'">
-              {{ formatNumber(record[column.key]) }}
-            </template>
-            <template v-else>{{ record[column.key] }}</template>
-          </template>
-        </a-table>
-      </section>
-
-      <section class="affinity-panel affinity-panel--breakdown">
-        <header class="affinity-panel__head">
-          <div>
-            <h3>{{ t('predict.result.affinityBreakdownTitle') }}</h3>
-            <p>{{ t('predict.result.affinityBreakdownHint') }}</p>
-          </div>
-        </header>
-
-        <div class="affinity-direction">
-          <div class="affinity-direction__row">
-            <div class="affinity-direction__label">
-              <span>{{ t('predict.result.detailFieldLigandToPocket') }}</span>
-              <strong>{{ formatNumber(comparison.current.ligandToPocket) }}</strong>
-            </div>
-            <div class="affinity-bar">
-              <span class="affinity-bar__fill affinity-bar__fill--ligand" :style="{ width: `${directionPercent(comparison.current.ligandToPocket)}%` }" />
-            </div>
-          </div>
-          <div class="affinity-direction__row">
-            <div class="affinity-direction__label">
-              <span>{{ t('predict.result.detailFieldPocketToLigand') }}</span>
-              <strong>{{ formatNumber(comparison.current.pocketToLigand) }}</strong>
-            </div>
-            <div class="affinity-bar">
-              <span class="affinity-bar__fill affinity-bar__fill--pocket" :style="{ width: `${directionPercent(comparison.current.pocketToLigand)}%` }" />
-            </div>
-          </div>
+    <section class="affinity-panel affinity-panel--comparison">
+      <header class="affinity-panel__head">
+        <div>
+          <h3>{{ t('predict.result.affinityComparisonTitle') }}</h3>
+          <p>{{ t('predict.result.affinityComparisonHint') }}</p>
         </div>
+      </header>
 
-        <p v-if="comparison.scale" class="affinity-scale">
-          {{ t('predict.result.detailFieldScale') }}：{{ comparison.scale }}
-        </p>
-
-        <a-collapse ghost class="affinity-technical">
-          <a-collapse-panel key="technical" :header="t('predict.result.affinityTechnical')">
-            <div class="affinity-tech-grid">
-              <div v-for="item in technicalItems" :key="item.label" class="affinity-tech-item">
-                <span>{{ item.label }}</span>
-                <strong>{{ item.value }}</strong>
-              </div>
+      <a-table
+        class="affinity-candidate-table"
+        :columns="candidateColumns"
+        :data-source="comparison.candidates"
+        :pagination="false"
+        :scroll="{ y: 248 }"
+        row-key="rowKey"
+        size="small"
+        :row-class-name="candidateRowClass"
+        :custom-row="candidateRow"
+        data-testid="affinity-comparison-table"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'moleculeId'">
+            <span class="affinity-candidate-name">{{ record.moleculeId }}</span>
+            <a-tag v-if="record.rowKey === comparison.current?.rowKey" color="blue" class="affinity-current-tag">
+              {{ t('predict.result.affinityCurrentTag') }}
+            </a-tag>
+          </template>
+          <template v-else-if="column.key === 'affinity'">
+            <div class="affinity-score-cell">
+              <span>{{ formatNumber(record.affinity) }}</span>
+              <span class="affinity-score-bar">
+                <i :style="{ width: `${scorePercent(record.affinity)}%` }" />
+              </span>
             </div>
-            <dl class="affinity-report">
-              <dt>{{ t('predict.result.detailTask') }}</dt>
-              <dd class="affinity-mono">{{ taskId }}</dd>
-              <dt>{{ t('predict.result.detailTool') }}</dt>
-              <dd>{{ toolName || '-' }}</dd>
-              <dt>{{ t('predict.result.detailSource') }}</dt>
-              <dd>{{ t('predict.result.detailSourceValue') }}</dd>
-            </dl>
-          </a-collapse-panel>
-        </a-collapse>
-      </section>
-    </div>
+          </template>
+          <template v-else>{{ record[column.key] }}</template>
+        </template>
+      </a-table>
+
+      <a-collapse ghost class="affinity-technical" data-testid="affinity-technical-details">
+        <a-collapse-panel key="technical" :header="t('predict.result.affinityTechnical')">
+          <p v-if="comparison.scale" class="affinity-scale">
+            {{ t('predict.result.detailFieldScale') }}：{{ comparison.scale }}
+          </p>
+          <div v-if="directionalItems.length" class="affinity-tech-grid affinity-tech-grid--scores">
+            <div
+              v-for="item in directionalItems"
+              :key="item.key"
+              class="affinity-tech-item"
+              :data-testid="`affinity-direction-${item.key}`"
+            >
+              <span>{{ item.label }}</span>
+              <strong>{{ item.value }}</strong>
+            </div>
+          </div>
+          <div class="affinity-tech-grid">
+            <div v-for="item in technicalItems" :key="item.label" class="affinity-tech-item">
+              <span>{{ item.label }}</span>
+              <strong>{{ item.value }}</strong>
+            </div>
+          </div>
+          <dl class="affinity-report">
+            <dt>{{ t('predict.result.detailTask') }}</dt>
+            <dd class="affinity-mono">{{ taskId }}</dd>
+            <dt>{{ t('predict.result.detailTool') }}</dt>
+            <dd>{{ toolName || '-' }}</dd>
+            <dt>{{ t('predict.result.detailSource') }}</dt>
+            <dd>{{ t('predict.result.detailSourceValue') }}</dd>
+          </dl>
+        </a-collapse-panel>
+      </a-collapse>
+    </section>
   </div>
   <a-empty v-else :description="t('predict.result.detailNoData')" />
 </template>
@@ -278,10 +253,31 @@ const summary = computed(() => {
 const candidateColumns = computed(() => [
   { title: '#', dataIndex: 'rank', key: 'rank', width: 50 },
   { title: t('predict.result.affinityCandidateMolecule'), dataIndex: 'moleculeId', key: 'moleculeId' },
-  { title: t('predict.result.detailFieldPredictedAffinity'), dataIndex: 'affinity', key: 'affinity', width: 150 },
-  { title: t('predict.result.detailFieldLigandToPocket'), dataIndex: 'ligandToPocket', key: 'ligandToPocket', width: 108, align: 'right' as const },
-  { title: t('predict.result.detailFieldPocketToLigand'), dataIndex: 'pocketToLigand', key: 'pocketToLigand', width: 108, align: 'right' as const }
+  { title: t('predict.result.detailFieldPredictedAffinity'), dataIndex: 'affinity', key: 'affinity', width: 150 }
 ])
+
+const directionalItems = computed(() => {
+  const current = comparison.value.current
+  if (!current) {
+    return []
+  }
+  const items: Array<{ key: string; label: string; value: string }> = []
+  if (current.ligandToPocket !== null) {
+    items.push({
+      key: 'ligandToPocket',
+      label: t('predict.result.detailFieldLigandToPocket'),
+      value: formatNumber(current.ligandToPocket)
+    })
+  }
+  if (current.pocketToLigand !== null) {
+    items.push({
+      key: 'pocketToLigand',
+      label: t('predict.result.detailFieldPocketToLigand'),
+      value: formatNumber(current.pocketToLigand)
+    })
+  }
+  return items
+})
 
 const technicalItems = computed(() => [
   { label: t('predict.result.detailFieldPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'pocketAtoms')) },
@@ -312,18 +308,6 @@ function scorePercent(value: number): number {
     return 100
   }
   return 12 + ((value - min) / (max - min)) * 88
-}
-
-function directionPercent(value: number | null): number {
-  if (value === null) {
-    return 0
-  }
-  const max = Math.max(
-    Math.abs(comparison.value.current?.ligandToPocket ?? 0),
-    Math.abs(comparison.value.current?.pocketToLigand ?? 0),
-    0.0001
-  )
-  return Math.min(100, Math.max(0, (Math.abs(value) / max) * 100))
 }
 
 function candidateRowClass(record: AffinityCandidate): string {
@@ -466,13 +450,6 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   margin: 0;
 }
 
-.affinity-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
-  gap: 16px;
-  align-items: start;
-}
-
 .affinity-panel {
   min-width: 0;
   padding: 16px 18px;
@@ -536,55 +513,6 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   background: rgba(59, 130, 246, 0.12);
 }
 
-.affinity-direction {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  margin: 18px 0 12px;
-}
-
-.affinity-direction__row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.affinity-direction__label {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--theme-text-secondary, #94a3b8);
-}
-
-.affinity-direction__label strong {
-  font-size: 18px;
-  font-variant-numeric: tabular-nums;
-  color: var(--theme-text-primary, #f1f5f9);
-}
-
-.affinity-bar {
-  height: 10px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--theme-bg-hover, rgba(255, 255, 255, 0.08));
-}
-
-.affinity-bar__fill {
-  display: block;
-  height: 100%;
-  min-width: 4px;
-  border-radius: inherit;
-}
-
-.affinity-bar__fill--ligand {
-  background: #3b82f6;
-}
-
-.affinity-bar__fill--pocket {
-  background: #8b5cf6;
-}
-
 .affinity-scale {
   margin: 8px 0 0;
   padding: 10px 12px;
@@ -604,6 +532,11 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.affinity-tech-grid--scores {
+  margin-top: 12px;
+  margin-bottom: 8px;
 }
 
 .affinity-tech-item {
@@ -650,8 +583,7 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 }
 
 @media (max-width: 1100px) {
-  .affinity-hero,
-  .affinity-columns {
+  .affinity-hero {
     grid-template-columns: minmax(0, 1fr);
   }
 

@@ -3,13 +3,14 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { filterPredictRows } from './predict-filter'
 import i18n from '@/locales'
 
-const { loadMoleculeTable, push, uploadFile, createCandidate, createCandidateSet, addCandidateSetItems } = vi.hoisted(() => ({
+const { loadMoleculeTable, push, uploadFile, createCandidate, createCandidateSet, addCandidateSetItems, downloadCsv } = vi.hoisted(() => ({
   loadMoleculeTable: vi.fn(),
   push: vi.fn(),
   uploadFile: vi.fn(),
   createCandidate: vi.fn(),
   createCandidateSet: vi.fn(),
   addCandidateSetItems: vi.fn(),
+  downloadCsv: vi.fn(),
 }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { id: 'task-1' }, query: {}, fullPath: '/predict-results/task-1' }), useRouter: () => ({ push }) }))
 vi.mock('./molecule-table', () => ({ loadMoleculeTable }))
@@ -17,10 +18,11 @@ vi.mock('@/api/task-events', () => ({ openTaskEventStream: vi.fn() }))
 vi.mock('@/api/files', () => ({ uploadFile }))
 vi.mock('@/api/compounds', () => ({ createCandidate, createCandidateSet, addCandidateSetItems }))
 vi.mock('@/api/tasks', () => ({ getTaskDetail: vi.fn() }))
+vi.mock('./csv-export', () => ({ downloadCsv }))
 vi.mock('ant-design-vue', () => ({ message: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 import PropertyPredictResult from './PropertyPredictResult.vue'
 
-const stubs = { AppPageHeader: { template: '<div><slot name="actions" /></div>' }, TaskContextBar: true, ResultDisclaimer: true, MoleculePredictDetail: true, MetricDistributionChart: true, 'a-button': { template: '<button><slot /></button>' }, 'a-alert': true, 'a-empty': true, 'a-spin': true, 'a-card': { template: '<div><slot /><slot name="title" /><slot name="extra" /></div>' }, 'a-space': { template: '<div><slot /></div>' }, 'a-input': true, 'a-input-number': true, 'a-select': true, 'a-cascader': true, 'a-table': { props: ['columns', 'dataSource'], template: '<div data-testid="predict-result-matrix">{{ dataSource?.length }}</div>' } }
+const stubs = { AppPageHeader: { template: '<div><slot name="actions" /></div>' }, TaskContextBar: true, ResultDisclaimer: true, MoleculePredictDetail: true, MetricDistributionChart: true, 'a-button': { template: '<button><slot /></button>' }, 'a-alert': true, 'a-empty': true, 'a-spin': true, 'a-card': { template: '<div><slot /><slot name="title" /><slot name="extra" /></div>' }, 'a-space': { template: '<div><slot /></div>' }, 'a-input': true, 'a-input-number': true, 'a-select': true, 'a-cascader': { props: ['options'], template: '<div :data-options="JSON.stringify(options || [])" />' }, 'a-table': { props: ['columns', 'dataSource'], template: '<div data-testid="predict-result-matrix" :data-columns="(columns || []).map((column) => column.key).join(\',\')">{{ dataSource?.length }}</div>' } }
 
 describe('PropertyPredictResult', () => {
   beforeEach(() => {
@@ -47,5 +49,52 @@ describe('PropertyPredictResult', () => {
     await wrapper.get('[data-testid="predict-result-send-screening"]').trigger('click')
     await flushPromises()
     expect(push).toHaveBeenCalledWith({ name: 'ScreenConfig', query: { project_id: 'p1', file_id: 'f-handoff-1', filename: 'prediction-task-1-screening.csv' } })
+  })
+
+  it('hides directional affinity sub-scores from the matrix and pickers but keeps them in CSV export', async () => {
+    loadMoleculeTable.mockResolvedValue({
+      columns: [
+        { key: 'molecule_id', title: 'Molecule', originalKey: 'molecule_id' },
+        { key: 'prediction.predicted_affinity', title: 'Affinity', originalKey: 'prediction.predicted_affinity' },
+        { key: 'prediction.predicted_ligand_to_pocket', title: 'Ligand to pocket', originalKey: 'prediction.predicted_ligand_to_pocket' },
+        { key: 'prediction.predicted_pocket_to_ligand', title: 'Pocket to ligand', originalKey: 'prediction.predicted_pocket_to_ligand' }
+      ],
+      rows: [
+        {
+          __rowKey: 'a',
+          molecule_id: 'M1',
+          'prediction.predicted_affinity': '4.2',
+          'prediction.predicted_ligand_to_pocket': '4.9',
+          'prediction.predicted_pocket_to_ligand': '3.2'
+        }
+      ],
+      detail: { project_id: 'p1', model_family: 'affinity', tool_name: 'affinity-tool' }
+    })
+
+    const wrapper = mount(PropertyPredictResult, { global: { plugins: [i18n], stubs } })
+    await flushPromises()
+
+    const matrixKeys = (wrapper.get('[data-testid="predict-result-matrix"]').attributes('data-columns') ?? '').split(',')
+    expect(matrixKeys).toContain('prediction.predicted_affinity')
+    expect(matrixKeys).not.toContain('prediction.predicted_ligand_to_pocket')
+    expect(matrixKeys).not.toContain('prediction.predicted_pocket_to_ligand')
+
+    await wrapper.get('[data-testid="predict-distribution-toggle"]').trigger('click')
+    const distributionOptions = JSON.parse(wrapper.get('[data-testid="predict-distribution-metric"]').attributes('data-options') ?? '[]')
+    const distributionKeys = distributionOptions.flatMap((group: { children: Array<{ value: string }> }) => group.children.map(child => child.value))
+    expect(distributionKeys).toContain('prediction.predicted_affinity')
+    expect(distributionKeys).not.toContain('prediction.predicted_ligand_to_pocket')
+    expect(distributionKeys).not.toContain('prediction.predicted_pocket_to_ligand')
+
+    await wrapper.get('[data-testid="predict-result-export"]').trigger('click')
+    expect(downloadCsv).toHaveBeenCalledTimes(1)
+    const [filename, exportColumns] = downloadCsv.mock.calls[0] as [string, Array<{ key: string }>]
+    expect(filename).toBe('predictions-task-1.csv')
+    expect(exportColumns.map(column => column.key)).toEqual([
+      'molecule_id',
+      'prediction.predicted_affinity',
+      'prediction.predicted_ligand_to_pocket',
+      'prediction.predicted_pocket_to_ligand'
+    ])
   })
 })
