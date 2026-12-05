@@ -581,4 +581,35 @@ describe('ToolDetail run preparation preview', () => {
     expect(wrapper.find('[data-testid="standard-artifact-select"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="standard-artifact-project-hint"]').exists()).toBe(false)
   })
+
+  it('does not show project context for tools without file or artifact inputs', async () => {
+    routeState.params = { id: 'tool-lvpocket' }
+    routeState.query = {}
+    mockToolDetail()
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="tool-project-context"]').exists()).toBe(false)
+    expect(getAllProjectArtifacts).not.toHaveBeenCalled()
+  })
+
+  it('shows a deleted-project message with retry when artifacts return 404', async () => {
+    routeState.params = { id: 'tool-protein-prep' }
+    routeState.query = { project_id: 'project-missing' }
+    mockBuiltinProteinPreparationDetail()
+    vi.mocked(getAllProjectArtifacts).mockRejectedValue({ response: { status: 404 } })
+
+    const wrapper = mount(ToolDetail, {
+      global: { plugins: [i18n], stubs },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('项目不存在或已被删除，请重新选择项目。')
+    expect(wrapper.find('[data-testid="standard-artifact-empty"]').exists()).toBe(false)
+  })
 })

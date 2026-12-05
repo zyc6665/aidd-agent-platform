@@ -26,11 +26,20 @@
               </div>
 
               <div
-                v-if="userStore.isLoggedIn"
+                v-if="userStore.isLoggedIn && hasArtifactInputs"
                 class="tool-project-context"
                 data-testid="tool-project-context"
               >
-                <span class="tool-project-context__label">{{ t('tools.projectContext') }}</span>
+                <div class="tool-project-context__row">
+                  <span class="tool-project-context__label">{{ t('tools.projectContext') }}</span>
+                  <router-link
+                    to="/workspace"
+                    target="_blank"
+                    class="tool-project-context__create"
+                  >
+                    {{ t('workspace.createProject') }}
+                  </router-link>
+                </div>
                 <a-select
                   :value="currentProjectId"
                   :options="projectOptions"
@@ -46,6 +55,18 @@
                 <p class="tool-project-context__hint">
                   {{ currentProjectId ? t('tools.projectContextReady') : t('tools.projectContextHint') }}
                 </p>
+                <div v-if="standardArtifactsError" class="tool-project-context__error">
+                  <span>{{ projectArtifactsErrorMessage }}</span>
+                  <a-button type="link" size="small" @click="loadStandardProjectArtifacts">
+                    {{ t('common.retry') }}
+                  </a-button>
+                </div>
+                <div v-else-if="projectsError" class="tool-project-context__error">
+                  <span>{{ t('tools.projectListLoadFailed') }}</span>
+                  <a-button type="link" size="small" @click="refreshProjects">
+                    {{ t('common.retry') }}
+                  </a-button>
+                </div>
               </div>
 
               <ToolExamplePanel
@@ -73,6 +94,7 @@
                   :current-project-id="currentProjectId"
                   :project-artifact-placeholder="t('tools.selectProjectArtifact')"
                   :project-artifacts="standardProjectArtifacts"
+                  :project-artifacts-error="Boolean(standardArtifactsError)"
                   :standard-artifacts-loading="standardArtifactsLoading"
                   :selected-standard-artifacts="selectedStandardArtifacts"
                   :standard-input-file-list="standardInputFileList"
@@ -172,7 +194,11 @@
   import { useToolDetailStandardArtifacts } from '@/composables/useToolDetailStandardArtifacts'
   import { useToolDetailSubmission } from '@/composables/useToolDetailSubmission'
   import { useActiveProject } from '@/composables/useActiveProject'
-  import { getToolFileAccept, getToolRequestErrorMessage } from '@/domain/tools'
+  import {
+    getToolFileAccept,
+    getToolRequestErrorMessage,
+    isFileSchemaProperty,
+  } from '@/domain/tools'
 
   const route = useRoute()
   const router = useRouter()
@@ -182,8 +208,10 @@
   const userStore = useUserStore()
   const {
     loading: projectsLoading,
+    loadFailed: projectsError,
     projectOptions,
     ensureProjects,
+    refresh: refreshProjects,
   } = useActiveProject()
 
   const formRef = ref<FormInstance>()
@@ -257,6 +285,14 @@
     },
   })
 
+  const hasArtifactInputs = computed(() => {
+    if (standardInputSlots.value.length > 0) {
+      return true
+    }
+    const properties = flattenedSchema.value?.properties
+    return Boolean(properties && Object.values(properties).some(isFileSchemaProperty))
+  })
+
   const {
     example,
     applyingExample,
@@ -325,6 +361,7 @@
   function handleProjectContextChange(value: unknown) {
     const projectId = typeof value === 'string' && value.trim() ? value.trim() : undefined
     const query = { ...route.query }
+    // `projectId` 是旧链接（/tools/:id?projectId=）的驼峰别名；新链接统一写 `project_id`。
     delete query.projectId
     if (projectId) {
       query.project_id = projectId
@@ -345,6 +382,7 @@
   const {
     standardProjectArtifacts,
     standardArtifactsLoading,
+    standardArtifactsError,
     loadStandardProjectArtifacts,
     handleStandardArtifactSelection,
     handleStandardInputFileListChange,
@@ -354,6 +392,19 @@
     api: { getAllProjectArtifacts },
     selectStandardArtifact,
     updateStandardInputFileList,
+  })
+
+  const projectArtifactsErrorMessage = computed(() => {
+    switch (standardArtifactsError.value) {
+      case 'not_found':
+        return t('tools.projectNotFound')
+      case 'forbidden':
+        return t('tools.projectForbidden')
+      case 'unknown':
+        return t('tools.projectArtifactsLoadFailed')
+      default:
+        return ''
+    }
   })
 
   const { submitting, handleSubmit } = useToolDetailSubmission({
@@ -547,6 +598,18 @@
     font-weight: @font-weight-semibold;
   }
 
+  .tool-project-context__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: @spacing-sm;
+  }
+
+  .tool-project-context__create {
+    color: @accent-color;
+    font-size: @font-size-xs;
+  }
+
   .tool-project-context__select {
     width: 100%;
   }
@@ -554,6 +617,15 @@
   .tool-project-context__hint {
     margin: 0;
     color: @text-color-light-tertiary;
+    font-size: @font-size-xs;
+    line-height: 1.5;
+  }
+
+  .tool-project-context__error {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: @error-color;
     font-size: @font-size-xs;
     line-height: 1.5;
   }

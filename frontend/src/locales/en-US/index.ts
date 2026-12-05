@@ -96,7 +96,8 @@ export default {
     results: 'Results',
     decisions: 'Decisions',
     lineage: 'Artifact lineage',
-    settings: 'Project settings'
+    settings: 'Project settings',
+    loadFailed: 'Failed to load projects'
   },
 
   nav: {
@@ -1330,6 +1331,10 @@ export default {
       'No project bound: upload files only, and the task will not be linked to a project. Select a project to reuse its artifacts.',
     projectContextReady:
       'Project bound: inputs can be selected from project artifacts, and the task will be filed under this project.',
+    projectNotFound: 'This project does not exist or has been deleted. Select another project.',
+    projectForbidden: 'You do not have access to this project. Select another project.',
+    projectArtifactsLoadFailed: 'Failed to load project artifacts. Please try again later.',
+    projectListLoadFailed: 'Failed to load the project list.',
     noCompatibleArtifact:
       'The project has no artifact compatible with this input yet: upload a file, or produce one in the project first.',
     libraryMoleculePlaceholder: 'Select one molecule from the library',

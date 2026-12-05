@@ -12,17 +12,20 @@ import type { ResearchProject } from '@/types/projects'
  */
 const projects = ref<ResearchProject[]>([])
 const loading = ref(false)
+const loadFailed = ref(false)
 let loadedOnce = false
 
 async function ensureProjects(): Promise<void> {
   if (loadedOnce || loading.value) return
   loading.value = true
+  loadFailed.value = false
   try {
     const response = await listProjects()
     projects.value = response.data.items ?? []
     loadedOnce = true
   } catch {
     projects.value = []
+    loadFailed.value = true
   } finally {
     loading.value = false
   }
@@ -30,6 +33,7 @@ async function ensureProjects(): Promise<void> {
 
 function refresh(): void {
   loadedOnce = false
+  loadFailed.value = false
   void ensureProjects()
 }
 
@@ -68,6 +72,7 @@ export function useActiveProject() {
   return {
     projects,
     loading,
+    loadFailed,
     activeProjectId,
     activeProject,
     projectOptions,

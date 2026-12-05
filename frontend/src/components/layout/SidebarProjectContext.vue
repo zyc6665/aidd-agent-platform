@@ -29,6 +29,12 @@
           <ArrowRightOutlined />
         </router-link>
       </div>
+      <p v-if="loadFailed && !loading" class="project-context__error">
+        {{ t('projectNav.loadFailed') }}
+        <a-button type="link" size="small" @click="refreshProjects">
+          {{ t('common.retry') }}
+        </a-button>
+      </p>
       <p v-if="!activeProjectId" class="project-context__hint">{{ t('projectNav.hint') }}</p>
     </template>
 
@@ -57,7 +63,15 @@
   const route = useRoute()
   const { t } = useI18n()
   const userStore = useUserStore()
-  const { loading, activeProjectId, projectOptions, ensureProjects, switchProject } = useActiveProject()
+  const {
+    loading,
+    loadFailed,
+    activeProjectId,
+    projectOptions,
+    ensureProjects,
+    refresh: refreshProjects,
+    switchProject,
+  } = useActiveProject()
 
   const selectedId = ref<string>(activeProjectId.value)
 
@@ -157,6 +171,16 @@
   .project-context__hint {
     margin: 8px 0 0;
     color: @text-tertiary;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .project-context__error {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 6px 0 0;
+    color: @error-color;
     font-size: 12px;
     line-height: 1.5;
   }

@@ -96,7 +96,8 @@ export default {
     results: '结果中心',
     decisions: '决策记录',
     lineage: 'Artifact 谱系',
-    settings: '项目设置'
+    settings: '项目设置',
+    loadFailed: '项目列表加载失败'
   },
 
   nav: {
@@ -1324,6 +1325,10 @@ export default {
     projectContextPlaceholder: '选择项目（可选）',
     projectContextHint: '未绑定项目：只能本地上传，任务不会关联到项目；选择项目后可直接复用项目产物。',
     projectContextReady: '已绑定项目：输入可直接从项目产物中选择，任务会归档到该项目。',
+    projectNotFound: '项目不存在或已被删除，请重新选择项目。',
+    projectForbidden: '当前账号无权访问该项目，请重新选择项目。',
+    projectArtifactsLoadFailed: '项目产物加载失败，请稍后重试。',
+    projectListLoadFailed: '项目列表加载失败。',
     noCompatibleArtifact: '项目里还没有与该输入兼容的产物：可以直接上传文件，或先在项目里产出该类型产物。',
     libraryMoleculePlaceholder: '从库中选择一个分子使用',
     libraryMoleculeHint: '这是多分子库；选中一个分子后会物化为单条 SDF 并作为本输入。',

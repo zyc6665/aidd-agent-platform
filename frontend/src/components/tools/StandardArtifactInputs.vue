@@ -57,7 +57,7 @@
           @update:upload-list="(files) => emit('update-upload-list', slot.name, files)"
         />
         <p
-          v-if="currentProjectId && compatibleArtifacts(slot).length === 0"
+          v-if="currentProjectId && !projectArtifactsError && compatibleArtifacts(slot).length === 0"
           class="standard-artifact-empty"
           data-testid="standard-artifact-empty"
         >
@@ -90,6 +90,7 @@
       slots: readonly StandardArtifactInputSlot[]
       currentProjectId?: string
       projectArtifacts: readonly TypedArtifact[]
+      projectArtifactsError?: boolean
       loading?: boolean
       selectedArtifacts: Record<string, TypedArtifact | undefined>
       uploadLists: Record<string, UploadFile[]>
@@ -98,6 +99,7 @@
     }>(),
     {
       currentProjectId: undefined,
+      projectArtifactsError: false,
       loading: false,
       projectArtifactPlaceholder: 'Select a project file',
       toolSlug: null,

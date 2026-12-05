@@ -2,7 +2,10 @@ import { computed } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import type { UploadFile } from 'ant-design-vue'
 import type { TypedArtifact } from '@/types/artifacts'
-import { useToolDetailStandardArtifacts } from './useToolDetailStandardArtifacts'
+import {
+  resolveProjectArtifactsError,
+  useToolDetailStandardArtifacts,
+} from './useToolDetailStandardArtifacts'
 
 function makeArtifact(id: string, versionId: string): TypedArtifact {
   return {
@@ -68,5 +71,37 @@ describe('useToolDetailStandardArtifacts', () => {
     expect(standardArtifacts.standardArtifactsLoading.value).toBe(false)
     expect(selectStandardArtifact).toHaveBeenCalledWith('protein', 'version-protein', [artifact])
     expect(updateStandardInputFileList).toHaveBeenCalledWith('protein', files)
+  })
+
+  it('maps project artifact failures to not_found, forbidden and unknown', () => {
+    expect(resolveProjectArtifactsError({ response: { status: 404 } })).toBe('not_found')
+    expect(resolveProjectArtifactsError({ response: { status: 403 } })).toBe('forbidden')
+    expect(resolveProjectArtifactsError({ response: { status: 500 } })).toBe('unknown')
+    expect(resolveProjectArtifactsError(new Error('network'))).toBe('unknown')
+  })
+
+  it('records the failure kind and clears it after a successful reload', async () => {
+    const getAllProjectArtifacts = vi
+      .fn()
+      .mockRejectedValueOnce({ response: { status: 404 } })
+      .mockResolvedValueOnce({ data: { items: [] } })
+    const standardArtifacts = useToolDetailStandardArtifacts({
+      projectId: computed(() => 'project-1'),
+      standardInputSlots: computed(() => [
+        { name: 'protein', type: 'protein_structure@1', required: true },
+      ]),
+      api: { getAllProjectArtifacts },
+      selectStandardArtifact: vi.fn(),
+      updateStandardInputFileList: vi.fn(),
+    })
+
+    await standardArtifacts.loadStandardProjectArtifacts()
+
+    expect(standardArtifacts.standardArtifactsError.value).toBe('not_found')
+
+    await standardArtifacts.loadStandardProjectArtifacts()
+
+    expect(standardArtifacts.standardArtifactsError.value).toBeUndefined()
+    expect(standardArtifacts.standardProjectArtifacts.value).toEqual([])
   })
 })

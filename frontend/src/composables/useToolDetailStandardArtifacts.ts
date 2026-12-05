@@ -6,6 +6,8 @@ import type { StandardArtifactInputSlot } from '@/domain/tools'
 
 type MaybeRef<T> = T | Ref<T>
 
+export type ProjectArtifactsError = 'not_found' | 'forbidden' | 'unknown'
+
 export interface ToolDetailStandardArtifactApi {
   getAllProjectArtifacts: (projectId: string) => Promise<ApiResponse<ArtifactListResponse>>
 }
@@ -25,6 +27,7 @@ export interface ToolDetailStandardArtifactsOptions {
 export function useToolDetailStandardArtifacts(options: ToolDetailStandardArtifactsOptions) {
   const standardProjectArtifacts = ref<TypedArtifact[]>([])
   const standardArtifactsLoading = ref(false)
+  const standardArtifactsError = ref<ProjectArtifactsError | undefined>()
   let requestId = 0
 
   async function loadStandardProjectArtifacts() {
@@ -33,18 +36,22 @@ export function useToolDetailStandardArtifacts(options: ToolDetailStandardArtifa
     if (!projectId || !unref(options.standardInputSlots).length) {
       standardProjectArtifacts.value = []
       standardArtifactsLoading.value = false
+      standardArtifactsError.value = undefined
       return
     }
 
     standardArtifactsLoading.value = true
+    standardArtifactsError.value = undefined
     try {
       const res = await options.api.getAllProjectArtifacts(projectId)
       if (currentRequestId === requestId) {
         standardProjectArtifacts.value = res.data.items
+        standardArtifactsError.value = undefined
       }
-    } catch {
+    } catch (error) {
       if (currentRequestId === requestId) {
         standardProjectArtifacts.value = []
+        standardArtifactsError.value = resolveProjectArtifactsError(error)
       }
     } finally {
       if (currentRequestId === requestId) {
@@ -64,8 +71,16 @@ export function useToolDetailStandardArtifacts(options: ToolDetailStandardArtifa
   return {
     standardProjectArtifacts,
     standardArtifactsLoading,
+    standardArtifactsError,
     loadStandardProjectArtifacts,
     handleStandardArtifactSelection,
     handleStandardInputFileListChange,
   }
+}
+
+export function resolveProjectArtifactsError(error: unknown): ProjectArtifactsError {
+  const status = (error as { response?: { status?: number } } | undefined)?.response?.status
+  if (status === 404) return 'not_found'
+  if (status === 403) return 'forbidden'
+  return 'unknown'
 }

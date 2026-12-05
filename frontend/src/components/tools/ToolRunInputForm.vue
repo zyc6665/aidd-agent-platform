@@ -6,6 +6,7 @@
       :current-project-id="currentProjectId"
       :project-artifact-placeholder="projectArtifactPlaceholder"
       :project-artifacts="projectArtifacts"
+      :project-artifacts-error="projectArtifactsError"
       :loading="standardArtifactsLoading"
       :selected-artifacts="selectedStandardArtifacts"
       :upload-lists="standardInputFileList"
@@ -62,6 +63,7 @@
       currentProjectId?: string
       projectArtifactPlaceholder?: string
       projectArtifacts: readonly TypedArtifact[]
+      projectArtifactsError?: boolean
       standardArtifactsLoading?: boolean
       selectedStandardArtifacts: Record<string, TypedArtifact | undefined>
       standardInputFileList: Record<string, UploadFile[]>
@@ -83,6 +85,7 @@
       schema: undefined,
       currentProjectId: undefined,
       projectArtifactPlaceholder: 'Select a project file',
+      projectArtifactsError: false,
       standardArtifactsLoading: false,
       allowArtifacts: true,
       allowUploads: true,

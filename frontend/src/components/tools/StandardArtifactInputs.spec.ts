@@ -117,6 +117,25 @@ describe('StandardArtifactInputs', () => {
     expect(wrapper.emitted('select-artifact')).toEqual([['molecules', 'version-1']])
   })
 
+  it('hides the empty-project hint when artifact loading failed', () => {
+    const wrapper = mount(StandardArtifactInputs, {
+      props: {
+        slots: [{ name: 'molecules', type: 'molecule_table@1', required: true }],
+        currentProjectId: 'project-1',
+        projectArtifacts: [],
+        projectArtifactsError: true,
+        loading: false,
+        selectedArtifacts: {},
+        uploadLists: {},
+        toolId: 'tool-1',
+        toolSlug: 'molp-pc',
+      },
+      global: { plugins: [i18n], stubs },
+    })
+
+    expect(wrapper.find('[data-testid="standard-artifact-empty"]').exists()).toBe(false)
+  })
+
   it('materializes a selected library molecule as a single upload file', async () => {
     const base = makeArtifact()
     const library = makeArtifact({
