@@ -38,7 +38,7 @@ CELERY_QUEUE_NAMES: tuple[str, ...] = (
 QUEUE_LENGTH_KEY_TEMPLATE = "celery:queue:{name}:length"
 # 比 beat 周期（60s）长，短暂一次任务丢失不会立刻让指标变成「无数据」；
 # 但 beat 长时间不跑时键会自然过期，避免把陈旧长度当成实时值。
-QUEUE_LENGTH_TTL_SECONDS = 300
+QUEUE_LENGTH_TTL_SECONDS = 600  # ≥ 2× 采集周期（60s），避免采集一停就自然过期导致"刚好恢复"
 
 
 def collect_queue_lengths() -> dict[str, int] | None:

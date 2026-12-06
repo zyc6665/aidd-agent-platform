@@ -13,7 +13,7 @@ Windows（平台部署机）
                    127.0.0.1:30901 -> 9001   volume cnpharm-minio-data
   本机进程
     uvicorn  app.main:app    127.0.0.1:8000
-    celery worker            队列 default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance
+    celery worker            队列 default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance,monitoring
     celery beat
     vite dev                 127.0.0.1:5173
 
@@ -71,7 +71,7 @@ foreach ($p in 30432,30379,30900) { "$p => " + (Test-NetConnection 127.0.0.1 -Po
 
 # 应用
 cd backend;  E:\anaconda\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-cd backend;  E:\anaconda\python.exe -m celery -A app.worker.celery_app worker --loglevel=info --pool=solo -Q default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance
+cd backend;  E:\anaconda\python.exe -m celery -A app.worker.celery_app worker --loglevel=info --pool=solo -Q default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance,monitoring
 cd backend;  E:\anaconda\python.exe -m celery -A app.worker.celery_app beat --loglevel=info
 cd frontend; npm run dev -- --host 127.0.0.1 --port 5173
 ```
