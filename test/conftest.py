@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import os
 from pathlib import Path
@@ -55,3 +56,23 @@ def reset_in_memory_rate_limit_cache():
 
     if isinstance(cache, MemoryCacheBackend):
         cache._cache.clear()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def dispose_global_database_engine():
+    """测试会话结束时释放全局数据库引擎，避免 aiosqlite 线程卡住退出。
+
+    ``get_async_session()`` 使用的是 ``app.database.session.engine``；session
+    关闭只把连接还池，进程退出时 aiosqlite 的 ``_connection_worker_thread``
+    （非守护线程）仍阻塞在队列上，``threading._shutdown`` 会一直等它。
+    这里只在测试进程收尾时 dispose，生产路径的连接池配置与行为不变。
+    """
+    yield
+
+    session_module = sys.modules.get("app.database.session")
+    if session_module is None:
+        return
+    engine = getattr(session_module, "engine", None)
+    if engine is None:
+        return
+    asyncio.run(engine.dispose())
