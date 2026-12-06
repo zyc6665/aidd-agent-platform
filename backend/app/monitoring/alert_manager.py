@@ -11,9 +11,14 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 import logging
 import json
+import uuid
 from app.common.time import utcnow
 
 logger = logging.getLogger(__name__)
+
+
+class AlertDeliveryError(RuntimeError):
+    """所有通知渠道都失败时抛出，让调用方不要记账/占用冷却窗口。"""
 
 
 class AlertSeverity(str, Enum):
@@ -91,6 +96,8 @@ class AlertManager:
         # 告警历史（内存缓存，用于无Redis场景）
         self._alert_history: List[Alert] = []
         self._last_alert_times: Dict[str, datetime] = {}
+        # 共享冷却键的认领 token：投递全失败时只回滚自己占的那把锁。
+        self._cooldown_tokens: Dict[str, str] = {}
 
         # 通知处理器
         self._handlers: Dict[AlertChannel, Callable] = {
@@ -126,9 +133,11 @@ class AlertManager:
 
         Returns:
             Optional[Alert]: 告警对象，如果被去重则返回None
-        """
-        import uuid
 
+        Raises:
+            AlertDeliveryError: 所有通知渠道都失败。此时不记历史、不占用冷却
+                窗口，调用方可以立即重试（规则引擎据此「失败不记账」）。
+        """
         # 生成去重键
         if dedupe_key is None:
             dedupe_key = f"{source}:{title}"
@@ -160,19 +169,34 @@ class AlertManager:
                 if self.email_config:
                     channels.append(AlertChannel.EMAIL)
 
-        # 发送到各渠道
+        # 发送到各渠道：汇总结果，只有全部失败才算投递失败。
+        delivered = 0
+        channel_errors: List[str] = []
         for channel in channels:
             handler = self._handlers.get(channel)
-            if handler:
-                try:
-                    await handler(alert)
-                except Exception as e:
-                    logger.error(f"Failed to send alert via {channel}: {e}")
+            if handler is None:
+                channel_errors.append(f"{channel.value}: no handler")
+                continue
+            try:
+                await handler(alert)
+                delivered += 1
+            except Exception as e:
+                logger.error(f"Failed to send alert via {channel}: {e}")
+                channel_errors.append(f"{channel.value}: {e}")
+
+        if delivered == 0:
+            # 先回滚冷却键，再抛错：否则这一轮真实告警会被冷却窗口吞掉，
+            # 而引擎侧收到的却是「发送成功」。
+            await self._release_cooldown(dedupe_key)
+            raise AlertDeliveryError(
+                f"Alert delivery failed on all channels for {dedupe_key}: "
+                f"{'; '.join(channel_errors) or 'no channels configured'}"
+            )
 
         # 记录历史
         await self._record_alert(alert)
 
-        # 更新冷却时间
+        # 更新冷却时间（与 _check_cooldown 共用同一把共享键）
         self._last_alert_times[dedupe_key] = utcnow()
 
         return alert
@@ -210,6 +234,10 @@ class AlertManager:
     async def _check_cooldown(self, dedupe_key: str, cooldown: int) -> bool:
         """检查冷却时间
 
+        去重/冷却状态外置到缓存，用 ``SET NX EX`` 原子占位：prefork 多进程
+        或重启后，同一个 dedupe_key 在冷却窗口内也只有一个进程能发出告警。
+        缓存不可用时退回进程内 ``_last_alert_times``，单进程语义保持不变。
+
         Args:
             dedupe_key: 去重键
             cooldown: 冷却时间（秒）
@@ -217,12 +245,62 @@ class AlertManager:
         Returns:
             bool: 是否可以发送
         """
+        if cooldown <= 0:
+            return True
+
+        ttl = max(int(cooldown), 1)
+        token = uuid.uuid4().hex
+        try:
+            from app.cache.factory import get_cache_backend
+
+            acquired = await get_cache_backend().set(
+                f"alert:cooldown:{dedupe_key}",
+                token,
+                ex=ttl,
+                nx=True,
+            )
+            if acquired is False:
+                logger.debug(f"Alert suppressed (shared cooldown): {dedupe_key}")
+                return False
+            self._cooldown_tokens[dedupe_key] = token
+            self._last_alert_times[dedupe_key] = utcnow()
+            return True
+        except Exception:
+            logger.warning(
+                "共享告警冷却检查失败，退回进程内冷却: %s",
+                dedupe_key,
+                exc_info=True,
+            )
+
         last_time = self._last_alert_times.get(dedupe_key)
         if last_time is None:
             return True
 
         elapsed = (utcnow() - last_time).total_seconds()
         return elapsed >= cooldown
+
+    async def _release_cooldown(self, dedupe_key: str) -> None:
+        """投递全失败时回滚本轮冷却占位，允许下一轮立即重试。
+
+        只按 token 删除自己认领的键，不会误删别的进程刚占上的冷却；本地
+        ``_last_alert_times`` 也一并清除，缓存不可用时的退路同样可重试。
+        """
+        token = self._cooldown_tokens.pop(dedupe_key, None)
+        self._last_alert_times.pop(dedupe_key, None)
+        if token is None:
+            return
+        try:
+            from app.cache.factory import get_cache_backend
+
+            await get_cache_backend().delete_if_value(
+                f"alert:cooldown:{dedupe_key}", token
+            )
+        except Exception:
+            logger.warning(
+                "回滚告警冷却键失败，等待 TTL 自然过期: %s",
+                dedupe_key,
+                exc_info=True,
+            )
 
     async def _log_alert(self, alert: Alert) -> None:
         """记录告警到日志"""

@@ -111,6 +111,7 @@ def create_celery_app() -> Celery:
             "app.worker.tasks.reconcile_execution_records": {"queue": "maintenance"},
             "app.worker.tasks.collect_celery_queue_lengths": {"queue": "monitoring"},
             "app.worker.tasks.collect_gpu_stats": {"queue": "monitoring"},
+            "app.worker.tasks.run_alert_checks": {"queue": "monitoring"},
         },
 
         # 默认队列
@@ -163,6 +164,11 @@ def create_celery_app() -> Celery:
             # 每分钟把各队列 LLEN 写入 celery:queue:<name>:length，供积压告警读取（Q-11b）
             "collect-celery-queue-lengths": {
                 "task": "app.worker.tasks.collect_celery_queue_lengths",
+                "schedule": 60.0,
+            },
+            # 每分钟执行一轮告警规则检查（Q-23）
+            "run-alert-checks": {
+                "task": "app.worker.tasks.run_alert_checks",
                 "schedule": 60.0,
             },
         },

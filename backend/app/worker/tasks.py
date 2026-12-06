@@ -1333,6 +1333,28 @@ def collect_celery_queue_lengths():
     return {"written": written}
 
 
+@shared_task(name="app.worker.tasks.run_alert_checks")
+def run_alert_checks_task():
+    """周期执行告警规则检查（Q-23）。
+
+    ``app.monitoring.alert_rules.run_alert_checks`` 此前全仓没有调用方，规则
+    引擎与通知渠道都是死代码；这里把它挂进 beat，每分钟自动评估一轮。
+
+    告警检查自身失败（指标读取、通知通道、规则配置）只记录日志并返回空结果，
+    绝不让异常冒泡成任务失败——监控任务不能反过来拖垮其它 beat 任务。
+    """
+    from app.monitoring.alert_rules import run_alert_checks
+
+    try:
+        events = run_coro_sync(run_alert_checks())
+    except Exception:  # noqa: BLE001 - 监控任务失败不得影响调度
+        logger.exception("告警规则检查失败，本轮跳过（不影响其它 beat 任务）")
+        return {"events": [], "error": "alert checks failed"}
+
+    if events:
+        logger.info("告警规则检查完成，产生 %s 个事件", len(events))
+    return {"events": events}
+
 
 @shared_task(name="app.worker.tasks.collect_gpu_stats")
 def collect_gpu_stats():

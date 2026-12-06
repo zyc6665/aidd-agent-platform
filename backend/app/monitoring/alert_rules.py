@@ -12,12 +12,54 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import asyncio
 import logging
 import os
+import uuid
 
 from app.common.time import utcnow
 from app.config import settings
 from app.monitoring.alert_manager import AlertManager, AlertSeverity, get_alert_manager
 
 logger = logging.getLogger(__name__)
+
+# 指标采集周期与「多久读不到算采集失效」。告警检查与指标采集是 beat 上
+# 两个独立任务：只要 run_alert_checks 还在跑，就能用本进程记录的时间戳
+# 判断采集链路是否已经停摆，不需要再读一次指标来「自证」。
+METRIC_COLLECTION_INTERVAL_SECONDS = 60
+METRIC_STALE_COLLECTION_CYCLES = 3
+METRIC_STALE_AFTER_SECONDS = (
+    METRIC_COLLECTION_INTERVAL_SECONDS * METRIC_STALE_COLLECTION_CYCLES
+)
+
+# 采集失效告警用独立命名空间，避免和业务规则状态/去重键互相覆盖。
+METRIC_COLLECTION_ALERT_PREFIX = "metric_collection_stale"
+METRIC_PROVIDER_ERROR_PREFIX = "metric_provider_error"
+
+# 告警去重状态外置到缓存（Redis 优先，Memory 后端作为单进程退化）。
+# 只放「跨进程必须共享」的少量标记，规则状态本身仍留在进程内用于展示。
+ALERT_STATE_KEY_PREFIX = "alert:engine"
+RULE_EPISODE_TTL_SECONDS = 3600
+METRIC_HEALTH_TTL_SECONDS = 7 * 24 * 3600
+METRIC_ALERT_FLAG_TTL_SECONDS = 3600
+
+# 缓存操作不可用时的哨兵：调用方据此退回进程内状态，不能把「读写失败」
+# 当成「键不存在」——那会造成重复告警或假恢复。
+_CACHE_UNAVAILABLE = object()
+
+# 进程级失败计数，和日志里的 alert_notify_failures_total 一起作为可观测
+# 指标；Prometheus 客户端未启用时也至少能在日志/单测里看到。
+ALERT_NOTIFY_FAILURE_TOTAL = 0
+
+
+def _parse_shared_datetime(value: Any) -> Optional[datetime]:
+    """解析缓存里的 ISO 时间字符串（Redis 返回 JSON 后为 str）。"""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
 
 
 class RuleType(str, Enum):
@@ -64,6 +106,10 @@ class RuleState:
     last_triggered: Optional[datetime] = None
     last_value: Optional[float] = None
     trigger_count: int = 0
+    # 本轮持续超阈值期间是否已经发过告警。``is_firing`` 在首次进入时就置
+    # True（此时还没到 duration、尚未告警），不能用它判断「本轮告过警」；
+    # 否则冷却一过会重复告警，且 duration 内回落还会发出空恢复。
+    alerted_in_episode: bool = False
 
 
 class AlertRuleEngine:
@@ -72,16 +118,35 @@ class AlertRuleEngine:
     负责评估告警规则并触发告警。
     """
 
-    def __init__(self, alert_manager: Optional[AlertManager] = None):
+    def __init__(
+        self,
+        alert_manager: Optional[AlertManager] = None,
+        *,
+        metric_stale_after_seconds: int = METRIC_STALE_AFTER_SECONDS,
+        cache: Optional[Any] = None,
+    ):
         """初始化规则引擎
 
         Args:
             alert_manager: 告警管理器
+            metric_stale_after_seconds: 指标多久没有成功读到就判定采集失效
+            cache: 共享去重状态使用的缓存后端；默认取 ``get_cache_backend()``
         """
         self.alert_manager = alert_manager
         self.rules: Dict[str, AlertRuleConfig] = {}
         self.states: Dict[str, RuleState] = {}
         self._metric_providers: Dict[str, Callable] = {}
+        self._metric_stale_after_seconds = max(int(metric_stale_after_seconds), 1)
+        self._cache = cache
+
+        # 指标采集健康度的进程内镜像：最后一次成功读取的时间与值、连续
+        # 提供者异常的首末时间，以及本轮采集失效告警是否已发出。权威状态
+        # 在缓存里；这里只在缓存不可用时兜底，并让单测可以直接观察。
+        self._metric_last_success: Dict[str, datetime] = {}
+        self._metric_last_value: Dict[str, float] = {}
+        self._metric_error_first: Dict[str, datetime] = {}
+        self._metric_error_last: Dict[str, datetime] = {}
+        self._collection_failure_alerted: Dict[str, str] = {}
 
     def register_rule(self, rule: AlertRuleConfig) -> None:
         """注册告警规则
@@ -119,6 +184,321 @@ class AlertRuleEngine:
         """
         self._metric_providers[metric_name] = provider
 
+    # ------------------------------------------------------------------
+    # 共享去重状态
+    #
+    # beat 每 60 秒派发一次告警检查，dev / k8s 的 worker 默认是 prefork 多
+    # 进程：同一个规则可能落到不同子进程。进程内的 ``alerted_in_episode``
+    # 与 ``_last_alert_times`` 无法阻止重复告警，也无法让任意一个子进程在
+    # 恢复时补发恢复。以下状态放进缓存（Redis 优先），用 SET NX / DEL 的
+    # 原子语义保证跨进程「只发一次」；缓存不可用时退回进程内状态。
+    # ------------------------------------------------------------------
+
+    def _cache_backend(self) -> Optional[Any]:
+        if self._cache is not None:
+            return self._cache
+        try:
+            from app.cache.factory import get_cache_backend
+
+            return get_cache_backend()
+        except Exception:
+            logger.warning("获取告警共享状态缓存失败，退回进程内状态", exc_info=True)
+            return None
+
+    async def _cache_op(self, operation: str, *args: Any, **kwargs: Any) -> Any:
+        backend = self._cache_backend()
+        if backend is None:
+            return _CACHE_UNAVAILABLE
+        try:
+            return await getattr(backend, operation)(*args, **kwargs)
+        except Exception:
+            logger.warning(
+                "告警共享状态操作 %s 失败，退回进程内状态", operation, exc_info=True
+            )
+            return _CACHE_UNAVAILABLE
+
+    def _rule_state_key(self, rule_name: str, suffix: str) -> str:
+        return f"{ALERT_STATE_KEY_PREFIX}:rule:{rule_name}:{suffix}"
+
+    def _metric_state_key(self, metric_name: str, suffix: str) -> str:
+        return f"{ALERT_STATE_KEY_PREFIX}:metric:{metric_name}:{suffix}"
+
+    @staticmethod
+    def _episode_ttl(rule: AlertRuleConfig) -> int:
+        return max(rule.duration + rule.cooldown, RULE_EPISODE_TTL_SECONDS)
+
+    async def _acquire_rule_episode(
+        self, rule_name: str, token: str, ttl: int
+    ) -> bool:
+        """用 SET NX 认领本轮告警；只有一个进程能认领成功。"""
+        result = await self._cache_op(
+            "set",
+            self._rule_state_key(rule_name, "episode"),
+            token,
+            ex=ttl,
+            nx=True,
+        )
+        if result is _CACHE_UNAVAILABLE:
+            state = self.states.get(rule_name)
+            if state is None or state.alerted_in_episode:
+                return False
+            state.alerted_in_episode = True
+            return True
+        return bool(result)
+
+    async def _release_rule_episode(self, rule_name: str, token: str) -> bool:
+        """发送失败时仅撤掉自己认领的 episode，让下一轮可以重试。"""
+        result = await self._cache_op(
+            "delete_if_value",
+            self._rule_state_key(rule_name, "episode"),
+            token,
+        )
+        if result is _CACHE_UNAVAILABLE:
+            state = self.states.get(rule_name)
+            was = bool(state and state.alerted_in_episode)
+            if state is not None:
+                state.alerted_in_episode = False
+            return was
+        return bool(result)
+
+    async def _restore_rule_episode(
+        self, rule_name: str, token: str, ttl: int
+    ) -> None:
+        """恢复发送失败时回滚认领；若已有新 episode 则不覆盖。"""
+        result = await self._cache_op(
+            "set",
+            self._rule_state_key(rule_name, "episode"),
+            token,
+            ex=ttl,
+            nx=True,
+        )
+        if result is _CACHE_UNAVAILABLE:
+            state = self.states.get(rule_name)
+            if state is not None:
+                state.alerted_in_episode = True
+
+    async def _recover_rule_episode(self, rule_name: str) -> bool:
+        """原子删除 episode；删除成功的进程负责发恢复事件。
+
+        不能用 ``delete_if_value``：恢复可能由任何一个子进程观察到，它手里
+        没有当初认领时的 token。``DEL`` 本身是原子的，多个进程同时恢复也
+        只有一个返回 True。
+        """
+        result = await self._cache_op(
+            "delete", self._rule_state_key(rule_name, "episode")
+        )
+        if result is _CACHE_UNAVAILABLE:
+            state = self.states.get(rule_name)
+            was = bool(state and state.alerted_in_episode)
+            if state is not None:
+                state.alerted_in_episode = False
+            return was
+        return bool(result)
+
+    async def _refresh_rule_episode(self, rule_name: str, ttl: int) -> None:
+        await self._cache_op(
+            "expire", self._rule_state_key(rule_name, "episode"), ttl
+        )
+
+    async def _rule_cooldown_active(
+        self, rule: AlertRuleConfig, now: datetime
+    ) -> bool:
+        """冷却时间只抑制「新一轮告警」，不能连恢复判定一起短路。
+
+        缓存里存的是告警时间戳而不是单纯的存在标记，这样虚拟时钟测试与
+        跨进程判断使用同一套时间语义；TTL 只负责回收陈旧键。
+        """
+        if rule.cooldown <= 0:
+            return False
+        raw = await self._cache_op(
+            "get", self._rule_state_key(rule.name, "cooldown")
+        )
+        if raw is not _CACHE_UNAVAILABLE and isinstance(raw, dict):
+            triggered_at = _parse_shared_datetime(raw.get("at"))
+            if triggered_at is not None:
+                return now < triggered_at + timedelta(seconds=rule.cooldown)
+            return True
+        state = self.states.get(rule.name)
+        if state is not None and state.last_triggered is not None:
+            return now < state.last_triggered + timedelta(seconds=rule.cooldown)
+        return False
+
+    async def _mark_rule_cooldown(
+        self, rule: AlertRuleConfig, now: datetime
+    ) -> None:
+        if rule.cooldown > 0:
+            await self._cache_op(
+                "set",
+                self._rule_state_key(rule.name, "cooldown"),
+                {"at": now.isoformat()},
+                ex=max(int(rule.cooldown), 1),
+            )
+
+    async def _bump_trigger_count(self, rule_name: str) -> int:
+        result = await self._cache_op(
+            "incr", self._rule_state_key(rule_name, "trigger_count")
+        )
+        state = self.states.get(rule_name)
+        if result is _CACHE_UNAVAILABLE or not isinstance(result, int):
+            if state is None:
+                return 1
+            state.trigger_count += 1
+            return state.trigger_count
+        if state is not None:
+            state.trigger_count = int(result)
+        return int(result)
+
+    async def _record_metric_success(
+        self, metric_name: str, value: float
+    ) -> None:
+        now = utcnow()
+        self._metric_last_success[metric_name] = now
+        self._metric_last_value[metric_name] = value
+        self._metric_error_first.pop(metric_name, None)
+        self._metric_error_last.pop(metric_name, None)
+        await self._cache_op(
+            "set",
+            self._metric_state_key(metric_name, "health"),
+            {"last_success": now.isoformat(), "last_value": value},
+            ex=METRIC_HEALTH_TTL_SECONDS,
+        )
+        # 采集恢复后清掉提供者异常记录，避免旧异常影响下一轮判断。
+        await self._cache_op(
+            "delete", self._metric_state_key(metric_name, "error")
+        )
+
+    async def _record_metric_provider_error(self, metric_name: str) -> None:
+        now = utcnow()
+        raw = await self._cache_op(
+            "get", self._metric_state_key(metric_name, "error")
+        )
+        first: Optional[datetime] = None
+        last: Optional[datetime] = None
+        if raw is not _CACHE_UNAVAILABLE and isinstance(raw, dict):
+            first = _parse_shared_datetime(raw.get("first_error"))
+            last = _parse_shared_datetime(raw.get("last_error"))
+        if first is None or last is None:
+            first = self._metric_error_first.get(metric_name)
+            last = self._metric_error_last.get(metric_name)
+
+        # 两次异常间隔超过两个采集周期就视为新的一段连续异常。
+        if (
+            first is None
+            or last is None
+            or (now - last).total_seconds()
+            > 2 * METRIC_COLLECTION_INTERVAL_SECONDS
+        ):
+            first = now
+        self._metric_error_first[metric_name] = first
+        self._metric_error_last[metric_name] = now
+        await self._cache_op(
+            "set",
+            self._metric_state_key(metric_name, "error"),
+            {
+                "first_error": first.isoformat(),
+                "last_error": now.isoformat(),
+            },
+            ex=METRIC_HEALTH_TTL_SECONDS,
+        )
+
+    async def _read_metric_health(
+        self, metric_name: str
+    ) -> Optional[Tuple[datetime, float]]:
+        raw = await self._cache_op(
+            "get", self._metric_state_key(metric_name, "health")
+        )
+        if raw is not _CACHE_UNAVAILABLE and isinstance(raw, dict):
+            last_success = _parse_shared_datetime(raw.get("last_success"))
+            last_value = raw.get("last_value")
+            if last_success is not None and last_value is not None:
+                return last_success, last_value
+        last_success = self._metric_last_success.get(metric_name)
+        last_value = self._metric_last_value.get(metric_name)
+        if last_success is not None and last_value is not None:
+            return last_success, last_value
+        return None
+
+    async def _read_metric_error(
+        self, metric_name: str
+    ) -> Optional[Tuple[datetime, datetime]]:
+        raw = await self._cache_op(
+            "get", self._metric_state_key(metric_name, "error")
+        )
+        if raw is not _CACHE_UNAVAILABLE and isinstance(raw, dict):
+            first = _parse_shared_datetime(raw.get("first_error"))
+            last = _parse_shared_datetime(raw.get("last_error"))
+            if first is not None and last is not None:
+                return first, last
+        first = self._metric_error_first.get(metric_name)
+        last = self._metric_error_last.get(metric_name)
+        if first is not None and last is not None:
+            return first, last
+        return None
+
+    async def _read_metric_alert_flag(self, metric_name: str) -> Optional[str]:
+        raw = await self._cache_op(
+            "get", self._metric_state_key(metric_name, "alert")
+        )
+        if raw is not _CACHE_UNAVAILABLE and raw is not None:
+            if isinstance(raw, dict):
+                return str(raw.get("reason") or "stale")
+            return "stale"
+        return self._collection_failure_alerted.get(metric_name)
+
+    async def _claim_metric_alert(
+        self, metric_name: str, reason: str, now: datetime
+    ) -> bool:
+        result = await self._cache_op(
+            "set",
+            self._metric_state_key(metric_name, "alert"),
+            {"reason": reason, "alerted_at": now.isoformat()},
+            ex=METRIC_ALERT_FLAG_TTL_SECONDS,
+            nx=True,
+        )
+        if result is _CACHE_UNAVAILABLE:
+            if metric_name in self._collection_failure_alerted:
+                return False
+            self._collection_failure_alerted[metric_name] = reason
+            return True
+        if result:
+            self._collection_failure_alerted[metric_name] = reason
+            return True
+        return False
+
+    async def _clear_metric_alert(self, metric_name: str) -> bool:
+        result = await self._cache_op(
+            "delete", self._metric_state_key(metric_name, "alert")
+        )
+        if result is _CACHE_UNAVAILABLE:
+            was = metric_name in self._collection_failure_alerted
+            self._collection_failure_alerted.pop(metric_name, None)
+            return was
+        if result:
+            self._collection_failure_alerted.pop(metric_name, None)
+            return True
+        return False
+
+    async def _refresh_metric_alert(self, metric_name: str) -> None:
+        await self._cache_op(
+            "expire",
+            self._metric_state_key(metric_name, "alert"),
+            METRIC_ALERT_FLAG_TTL_SECONDS,
+        )
+
+    async def _restore_metric_alert(
+        self, metric_name: str, reason: str, now: datetime
+    ) -> None:
+        """恢复通知发送失败时把告警标记放回去，下一轮重新尝试。"""
+        result = await self._cache_op(
+            "set",
+            self._metric_state_key(metric_name, "alert"),
+            {"reason": reason, "alerted_at": now.isoformat()},
+            ex=METRIC_ALERT_FLAG_TTL_SECONDS,
+            nx=True,
+        )
+        if result is _CACHE_UNAVAILABLE:
+            self._collection_failure_alerted.setdefault(metric_name, reason)
+
     async def get_metric_value(self, metric_name: str) -> Optional[float]:
         """获取指标值
 
@@ -139,6 +519,10 @@ class AlertRuleEngine:
             return provider()
         except Exception as e:
             logger.error(f"Error getting metric {metric_name}: {e}")
+            # 提供者异常与「指标键尚未写入」不同：前者是监控链路真的坏了，
+            # 由采集健康检查按 provider_error 处理；后者在从未成功读取过时
+            # 不告警（Q-31 / #326）。
+            await self._record_metric_provider_error(metric_name)
             return None
 
     def _compare(
@@ -187,6 +571,10 @@ class AlertRuleEngine:
         if value is None:
             return False, None
 
+        # 只有真正读到值才算「采集成功」。读不到（键过期、缓存/DB 异常）
+        # 不刷新时间戳，由 _check_metric_collection_health 单独判定失效。
+        await self._record_metric_success(rule.metric_name, value)
+
         if rule.threshold is None:
             return False, value
 
@@ -209,68 +597,181 @@ class AlertRuleEngine:
         state = self.states[rule_name]
         now = utcnow()
 
-        # 检查冷却时间
-        if state.last_triggered:
-            cooldown_end = state.last_triggered + timedelta(seconds=rule.cooldown)
-            if now < cooldown_end:
-                return None
-
         is_triggered, value = await self.evaluate_rule(rule)
         state.last_value = value
 
+        # 「读不到」不是「已恢复」。指标键过期/被删时 value 为 None，
+        # 必须原样保留 is_firing / alerted_in_episode，不能走下面的恢复
+        # 分支发出 current_value=None 的假恢复。采集失效由独立的
+        # _check_metric_collection_health 告警，混进业务规则状态会掩盖
+        # 真实的业务告警。
         if value is None:
-            # 无数据（provider 缺失、缓存/数据源不可用）：既不触发，也不能当成
-            # 「已恢复」——否则监控瞎了反而会把正在告警的规则静默降级为健康。
-            # 保持 is_firing 原样，等下一次拿到真实读数再判定。
             return None
 
         if is_triggered:
             if not state.is_firing:
                 state.is_firing = True
                 state.firing_since = now
-            else:
-                # 检查持续时间
-                duration = (now - state.firing_since).total_seconds()
-                if duration >= rule.duration:
-                    # 触发告警
-                    state.last_triggered = now
-                    state.trigger_count += 1
+                state.alerted_in_episode = False
+                return None
 
-                    alert_info = {
-                        "rule_name": rule.name,
-                        "description": rule.description,
-                        "severity": rule.severity.value,
-                        "metric_name": rule.metric_name,
-                        "current_value": value,
-                        "threshold": rule.threshold,
-                        "operator": rule.operator.value,
-                        "duration": duration,
-                        "trigger_count": state.trigger_count,
-                        "labels": rule.labels,
-                        "annotations": rule.annotations
-                    }
+            # 检查持续时间
+            duration = (now - state.firing_since).total_seconds()
+            if duration < rule.duration:
+                return None
 
-                    # 发送告警
-                    if self.alert_manager:
-                        await self.alert_manager.send_alert(
-                            alert_type=f"rule:{rule.name}",
-                            severity=rule.severity,
-                            title=f"Alert: {rule.name}",
-                            message=f"{rule.description}. Current value: {value}, threshold: {rule.threshold}",
-                            source="alert_rule_engine",
-                            details=alert_info
-                        )
+            # 同一段持续超阈值只告警一次。本进程已经发过告警时直接短路；
+            # 同时刷新共享 episode 的 TTL，避免长时间 firing 后被误判为新
+            # 一轮而重复告警。
+            if state.alerted_in_episode:
+                await self._refresh_rule_episode(
+                    rule.name, self._episode_ttl(rule)
+                )
+                return None
 
-                    logger.warning(f"Alert triggered: {rule.name}, value={value}, threshold={rule.threshold}")
-                    return alert_info
-        else:
-            # 恢复
-            if state.is_firing:
-                state.is_firing = False
-                state.firing_since = None
-                logger.info(f"Alert resolved: {rule.name}")
+            # 冷却时间只抑制「新一轮告警」，不能连恢复判定一起短路：
+            # 否则恢复会一直卡到冷却结束，is_firing 长时间停留在过期状态。
+            if await self._rule_cooldown_active(rule, now):
+                return None
 
-        return None
+            token = uuid.uuid4().hex
+            episode_ttl = self._episode_ttl(rule)
+            # SET NX：多进程同时达到 duration 时只有一个进程能认领并发送。
+            if not await self._acquire_rule_episode(
+                rule.name, token, episode_ttl
+            ):
+                state.alerted_in_episode = True
+                await self._refresh_rule_episode(rule.name, episode_ttl)
+                return None
+
+            # 先发送，成功后才记账。发送失败时撤掉认领，下一轮仍会重试，
+            # 不会出现「状态已是告警中、实际一条通知都没发出去」（#325）。
+            delivered = await self._notify_alert_manager(
+                title=f"Alert: {rule.name}",
+                message=(
+                    f"{rule.description}. Current value: {value}, "
+                    f"threshold: {rule.threshold}"
+                ),
+                severity=rule.severity,
+                labels=rule.labels,
+                annotations={**rule.annotations, "event": "firing"},
+                dedupe_key=f"rule:{rule.name}",
+                cooldown=rule.cooldown,
+            )
+            if not delivered:
+                await self._release_rule_episode(rule.name, token)
+                state.alerted_in_episode = False
+                return None
+
+            trigger_count = await self._bump_trigger_count(rule.name)
+            await self._mark_rule_cooldown(rule, now)
+            state.last_triggered = now
+            state.alerted_in_episode = True
+            alert_info = {
+                "event": "firing",
+                "rule_name": rule.name,
+                "description": rule.description,
+                "severity": rule.severity.value,
+                "metric_name": rule.metric_name,
+                "current_value": value,
+                "threshold": rule.threshold,
+                "operator": rule.operator.value,
+                "duration": duration,
+                "trigger_count": trigger_count,
+                "labels": rule.labels,
+                "annotations": rule.annotations
+            }
+
+            logger.warning(f"Alert triggered: {rule.name}, value={value}, threshold={rule.threshold}")
+            return alert_info
+
+        # 恢复：本轮确实告过警、现在回落，才发一次恢复事件。
+        # 不再依赖本进程的 ``is_firing`` / ``alerted_in_episode``：多进程下
+        # 恢复可能落到没有保存 firing 状态的子进程，必须用共享 episode 的
+        # 原子删除来判定「谁负责发恢复」。
+        state.is_firing = False
+        state.firing_since = None
+        recovered = await self._recover_rule_episode(rule.name)
+        state.alerted_in_episode = False
+        if not recovered:
+            return None
+
+        recovery_info = {
+            "event": "recovery",
+            "rule_name": rule.name,
+            "description": rule.description,
+            "severity": rule.severity.value,
+            "metric_name": rule.metric_name,
+            "current_value": value,
+            "threshold": rule.threshold,
+            "operator": rule.operator.value,
+            "labels": rule.labels,
+            "annotations": rule.annotations,
+        }
+        delivered = await self._notify_alert_manager(
+            title=f"Resolved: {rule.name}",
+            message=(
+                f"{rule.description}. Current value: {value}, "
+                f"threshold: {rule.threshold}"
+            ),
+            severity=AlertSeverity.INFO,
+            labels=rule.labels,
+            annotations={**rule.annotations, "event": "recovery"},
+            dedupe_key=f"rule:{rule.name}:recovery",
+            cooldown=0,
+        )
+        if not delivered:
+            # 恢复通知没发出去：把 episode 放回去，下一轮还能再试一次。
+            await self._restore_rule_episode(
+                rule.name, uuid.uuid4().hex, self._episode_ttl(rule)
+            )
+            state.alerted_in_episode = True
+            return None
+        logger.info(f"Alert resolved: {rule.name}")
+        return recovery_info
+
+    async def _notify_alert_manager(
+        self,
+        *,
+        title: str,
+        message: str,
+        severity: AlertSeverity,
+        labels: Dict[str, str],
+        annotations: Dict[str, str],
+        dedupe_key: str,
+        cooldown: int,
+    ) -> bool:
+        """发送通知并返回是否成功；失败不得影响规则状态机与其它规则。
+
+        返回值用于「先发送、后记账」：只有 True 才允许写 last_triggered /
+        trigger_count / alerted_in_episode；False 时调用方回滚 episode。
+        """
+        if not self.alert_manager:
+            # 没有配置告警管理器时没有可失败的通道；保留原有的纯事件行为。
+            return True
+        try:
+            await self.alert_manager.send_alert(
+                title=title,
+                message=message,
+                severity=severity,
+                source="alert_rule_engine",
+                labels=labels,
+                annotations=annotations,
+                dedupe_key=dedupe_key,
+                cooldown=cooldown,
+            )
+            return True
+        except Exception:
+            global ALERT_NOTIFY_FAILURE_TOTAL
+            ALERT_NOTIFY_FAILURE_TOTAL += 1
+            logger.exception(
+                "Failed to send alert notification: %s "
+                "(alert_notify_failures_total=%s)",
+                title,
+                ALERT_NOTIFY_FAILURE_TOTAL,
+            )
+            return False
+
 
     async def check_all_rules(self) -> List[Dict[str, Any]]:
         """检查所有规则
@@ -279,11 +780,275 @@ class AlertRuleEngine:
             List[Dict]: 触发的告警列表
         """
         alerts = []
-        for rule_name in self.rules:
-            alert = await self.check_rule(rule_name)
+        # 本轮告警检查自身的运行时间戳：与指标采集任务无关，beat 活着就能判。
+        now = utcnow()
+        for rule_name in list(self.rules):
+            try:
+                alert = await self.check_rule(rule_name)
+            except Exception:
+                # 单条规则/单个指标读取失败不能让其它规则也不跑
+                logger.exception("Alert rule %s failed; continuing", rule_name)
+                continue
             if alert:
                 alerts.append(alert)
+        try:
+            alerts.extend(await self._check_metric_collection_health(now))
+        except Exception:
+            # 采集健康检查自身出错也不能吞掉本轮已经产生的业务告警
+            logger.exception("Metric collection health check failed; continuing")
         return alerts
+
+    async def _check_metric_collection_health(
+        self, now: datetime
+    ) -> List[Dict[str, Any]]:
+        """检查指标采集是否已经停摆，必要时发出独立的采集失效告警。
+
+        共享状态（最后一次成功读取、连续提供者异常、告警是否已发出）放在
+        缓存里，因此 beat 派发到任意 prefork 子进程都能看到同一份判断，不会
+        每个子进程各发一条。失效告警不写入任何 ``RuleState``；恢复只能由
+        「失效之后又读到正常值」触发，读不到永远不算恢复。
+
+        两类失效分开判定（#326）：
+
+        * ``stale``：曾经成功读到过，之后连续超过阈值没有新读数；
+        * ``provider_error``：提供者持续抛异常，即使从未成功读到过也要报，
+          否则监控链路坏了会完全静默。
+
+        「从未观测到数据、提供者也不报错」（例如指标写入方尚未部署）不告警，
+        避免上线后 3 分钟就出现永久 WARNING。
+        """
+        monitored = sorted({
+            rule.metric_name
+            for rule in self.rules.values()
+            if rule.enabled and rule.metric_name in self._metric_providers
+        })
+        alerts: List[Dict[str, Any]] = []
+
+        for metric_name in monitored:
+            health = await self._read_metric_health(metric_name)
+            alert_reason = await self._read_metric_alert_flag(metric_name)
+
+            if health is not None:
+                last_success, last_value = health
+                stale_seconds = max((now - last_success).total_seconds(), 0.0)
+
+                if stale_seconds >= self._metric_stale_after_seconds:
+                    if alert_reason is not None:
+                        await self._refresh_metric_alert(metric_name)
+                        continue
+                    if not await self._claim_metric_alert(
+                        metric_name, "stale", now
+                    ):
+                        continue
+                    alert_info = {
+                        "event": "firing",
+                        "rule_name": (
+                            f"{METRIC_COLLECTION_ALERT_PREFIX}:{metric_name}"
+                        ),
+                        "description": (
+                            "Metric collection has stopped producing values"
+                        ),
+                        "severity": AlertSeverity.WARNING.value,
+                        "metric_name": metric_name,
+                        "failure_reason": "stale",
+                        "current_value": None,
+                        "threshold": self._metric_stale_after_seconds,
+                        "last_success_at": last_success.isoformat(),
+                        "stale_seconds": round(stale_seconds, 3),
+                        "labels": {"category": "monitoring"},
+                        "annotations": {
+                            "runbook": (
+                                "Check the monitoring queue, beat schedule "
+                                "and metric writer"
+                            ),
+                            "event": "firing",
+                        },
+                    }
+                    delivered = await self._notify_alert_manager(
+                        title=(
+                            "Alert: metric collection stale "
+                            f"({metric_name})"
+                        ),
+                        message=(
+                            f"No value for metric {metric_name} for "
+                            f"{stale_seconds:.0f}s "
+                            f"(threshold {self._metric_stale_after_seconds}s)"
+                        ),
+                        severity=AlertSeverity.WARNING,
+                        labels={
+                            "category": "monitoring",
+                            "metric": metric_name,
+                        },
+                        annotations={"event": "firing"},
+                        dedupe_key=f"metric-collection:{metric_name}",
+                        cooldown=0,
+                    )
+                    if not delivered:
+                        await self._clear_metric_alert(metric_name)
+                        continue
+                    logger.warning(
+                        "Metric collection stale for %s: no value for %.0fs "
+                        "(threshold %ss)",
+                        metric_name,
+                        stale_seconds,
+                        self._metric_stale_after_seconds,
+                    )
+                    alerts.append(alert_info)
+                    continue
+
+                # 成功读数落在阈值窗口内。只有此前确实发过失效告警（共享
+                # 标记仍在）才发恢复；否则「首次成功」不是恢复。
+                if alert_reason is None:
+                    continue
+                if not await self._clear_metric_alert(metric_name):
+                    # 另一个进程已经原子删除并负责发恢复。
+                    continue
+                (
+                    recovery_info,
+                    recovery_title,
+                    recovery_message,
+                ) = self._metric_recovery_payload(
+                    metric_name, alert_reason, last_success, last_value
+                )
+                delivered = await self._notify_alert_manager(
+                    title=recovery_title,
+                    message=recovery_message,
+                    severity=AlertSeverity.INFO,
+                    labels={"category": "monitoring", "metric": metric_name},
+                    annotations={"event": "recovery"},
+                    dedupe_key=(
+                        self._metric_recovery_dedupe_key(
+                            metric_name, alert_reason
+                        )
+                    ),
+                    cooldown=0,
+                )
+                if not delivered:
+                    await self._restore_metric_alert(
+                        metric_name, alert_reason, now
+                    )
+                    continue
+                logger.info(
+                    "Metric collection recovered for %s: value=%s",
+                    metric_name,
+                    last_value,
+                )
+                alerts.append(recovery_info)
+                continue
+
+            # 从未成功读取过该指标。
+            if alert_reason is not None:
+                # 没有真实读数不能恢复；保留告警状态并续期，避免失效持续
+                # 超过 TTL 后又发一条重复告警。
+                await self._refresh_metric_alert(metric_name)
+                continue
+
+            error = await self._read_metric_error(metric_name)
+            if error is None:
+                continue
+            first_error, last_error = error
+            # 必须仍处于连续异常中（最近两个周期内还报过错），且连续时间
+            # 达到采集失效阈值。
+            if (
+                (now - last_error).total_seconds()
+                > 2 * METRIC_COLLECTION_INTERVAL_SECONDS
+            ):
+                continue
+            failing_seconds = max((now - first_error).total_seconds(), 0.0)
+            if failing_seconds < self._metric_stale_after_seconds:
+                continue
+            if not await self._claim_metric_alert(
+                metric_name, "provider_error", now
+            ):
+                continue
+            alert_info = {
+                "event": "firing",
+                "rule_name": f"{METRIC_PROVIDER_ERROR_PREFIX}:{metric_name}",
+                "description": "Metric provider keeps raising errors",
+                "severity": AlertSeverity.WARNING.value,
+                "metric_name": metric_name,
+                "failure_reason": "provider_error",
+                "current_value": None,
+                "threshold": self._metric_stale_after_seconds,
+                "last_success_at": None,
+                "stale_seconds": round(failing_seconds, 3),
+                "labels": {"category": "monitoring"},
+                "annotations": {
+                    "runbook": (
+                        "Inspect provider logs; the metric source itself is "
+                        "unavailable"
+                    ),
+                    "event": "firing",
+                },
+            }
+            delivered = await self._notify_alert_manager(
+                title=f"Alert: metric provider error ({metric_name})",
+                message=(
+                    f"Provider for metric {metric_name} has failed for "
+                    f"{failing_seconds:.0f}s "
+                    f"(threshold {self._metric_stale_after_seconds}s)"
+                ),
+                severity=AlertSeverity.WARNING,
+                labels={"category": "monitoring", "metric": metric_name},
+                annotations={"event": "firing"},
+                dedupe_key=f"metric-provider-error:{metric_name}",
+                cooldown=0,
+            )
+            if not delivered:
+                await self._clear_metric_alert(metric_name)
+                continue
+            logger.warning(
+                "Metric provider failing for %s: %.0fs (threshold %ss)",
+                metric_name,
+                failing_seconds,
+                self._metric_stale_after_seconds,
+            )
+            alerts.append(alert_info)
+
+        return alerts
+
+    @staticmethod
+    def _metric_recovery_dedupe_key(metric_name: str, reason: str) -> str:
+        if reason == "provider_error":
+            return f"metric-provider-error:{metric_name}:recovery"
+        return f"metric-collection:{metric_name}:recovery"
+
+    def _metric_recovery_payload(
+        self,
+        metric_name: str,
+        reason: str,
+        last_success: datetime,
+        last_value: float,
+    ) -> Tuple[Dict[str, Any], str, str]:
+        if reason == "provider_error":
+            rule_name = f"{METRIC_PROVIDER_ERROR_PREFIX}:{metric_name}"
+            description = "Metric provider is returning values again"
+            title = f"Resolved: metric provider error ({metric_name})"
+        else:
+            rule_name = f"{METRIC_COLLECTION_ALERT_PREFIX}:{metric_name}"
+            description = "Metric collection is producing values again"
+            title = f"Resolved: metric collection stale ({metric_name})"
+        alert_info = {
+            "event": "recovery",
+            "rule_name": rule_name,
+            "description": description,
+            "severity": AlertSeverity.INFO.value,
+            "metric_name": metric_name,
+            "failure_reason": reason,
+            "current_value": last_value,
+            "threshold": self._metric_stale_after_seconds,
+            "last_success_at": last_success.isoformat(),
+            "stale_seconds": 0.0,
+            "labels": {"category": "monitoring"},
+            "annotations": {
+                "runbook": "No action required",
+                "event": "recovery",
+            },
+        }
+        message = (
+            f"Metric {metric_name} is readable again (value={last_value})"
+        )
+        return alert_info, title, message
 
     def get_rule_states(self) -> Dict[str, Dict[str, Any]]:
         """获取所有规则状态
