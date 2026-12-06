@@ -32,4 +32,13 @@ describe('MdSubmit', () => {
     await vm.handleSubmit()
     expect(api.submitMdTask).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', complexFileId: 'prepared1', ligandFileId: 'lig-file-1' }))
   })
+
+  it('rejects a ligand PDB before it reaches the parameterizer', async () => {
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { handleLigandBeforeUpload: (file: File) => Promise<boolean> }
+    const ret = await vm.handleLigandBeforeUpload(new File(['ATOM\n'], 'ligand.pdb'))
+    expect(ret).toBe(false)
+    expect(api.uploadFile).not.toHaveBeenCalled()
+  })
 })

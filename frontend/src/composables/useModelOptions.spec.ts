@@ -72,4 +72,22 @@ describe('useModelOptions', () => {
     expect(m.options.value.map(o => o.slug)).toEqual(['pocket2mol-pocket-ligand-generation'])
     expect(m.options.value[0]!.name).toBe('Pocket2Mol')
   })
+
+  it('can restrict the family to tools that match the page contract', async () => {
+    vi.mocked(getToolList).mockResolvedValue({
+      data: {
+        items: [
+          tool('builtin-molecular-dynamics', 'molecular_dynamics'),
+          tool('gromacs-md', 'molecular_dynamics'),
+        ],
+      },
+    } as never)
+    const m = useModelOptions('molecular_dynamics', {
+      defaultSlug: 'gromacs-md',
+      toolFilter: item => item.slug === 'gromacs-md',
+    })
+    await m.load()
+    expect(m.options.value.map(option => option.slug)).toEqual(['gromacs-md'])
+    expect(m.selectedSlug.value).toBe('gromacs-md')
+  })
 })

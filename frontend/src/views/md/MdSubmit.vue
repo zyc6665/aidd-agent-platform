@@ -87,7 +87,7 @@
               <a-upload
                 :before-upload="handleLigandBeforeUpload"
                 :show-upload-list="false"
-                accept=".sdf,.mol,.mol2,.pdb"
+                :accept="LIGAND_ACCEPT"
                 :disabled="submitting || uploadingLigand"
               >
                 <a-button :loading="uploadingLigand" :disabled="submitting" data-testid="md-ligand-upload-btn">
@@ -174,6 +174,8 @@
   const { t } = useI18n()
   const router = useRouter()
   const route = useRoute()
+  const LIGAND_ACCEPT = '.sdf,.mol,.mol2'
+  const LIGAND_EXTENSIONS = new Set(['sdf', 'mol', 'mol2'])
   const targetsSequence = useRequestSequence()
   const proteinsSequence = useRequestSequence()
   const structuresSequence = useRequestSequence()
@@ -207,7 +209,8 @@
     load: loadModels
   } = useModelOptions('molecular_dynamics', {
     defaultSlug: MD_TOOL_SLUG,
-    initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined
+    initialSlug: typeof route.query.tool === 'string' ? route.query.tool : undefined,
+    toolFilter: tool => tool.slug === MD_TOOL_SLUG
   })
 
   const form = reactive<{
@@ -424,6 +427,11 @@
   }
 
   async function handleLigandBeforeUpload(file: File): Promise<boolean> {
+    const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+    if (!LIGAND_EXTENSIONS.has(extension)) {
+      message.error(t('md.submit.ligandFormatUnsupported'))
+      return false
+    }
     uploadingLigand.value = true
     try {
       const response = await uploadFile(file)

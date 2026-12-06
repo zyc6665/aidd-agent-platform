@@ -40,7 +40,13 @@ const STORAGE_PREFIX = 'design:model:'
 
 export function useModelOptions(
   family: string,
-  config: { defaultSlug: string; storageKey?: string; includeSlugs?: string[]; initialSlug?: string }
+  config: {
+    defaultSlug: string
+    storageKey?: string
+    includeSlugs?: string[]
+    initialSlug?: string
+    toolFilter?: (tool: Tool) => boolean
+  }
 ): UseModelOptionsResult {
   const storageKey = config.storageKey ?? `${STORAGE_PREFIX}${family}`
   const defaultSlug = config.defaultSlug
@@ -75,7 +81,8 @@ export function useModelOptions(
       const tools: Tool[] = (response.data.items ?? []).filter(
         tool =>
           tool.status === 'published' &&
-          (resolveModelFamily(tool) === family || extraSlugs.has(tool.slug))
+          (resolveModelFamily(tool) === family || extraSlugs.has(tool.slug)) &&
+          (config.toolFilter?.(tool) ?? true)
       )
       const next: ModelOption[] = tools.map(tool => ({
         slug: tool.slug,

@@ -60,7 +60,7 @@ export interface SubmitMdTaskInput {
   params: MdSubmitParams
   /** 已准备好的蛋白结构文件 id（来自 structure 的 file 列表）。 */
   complexFileId: string
-  /** 可选小分子配体文件 id（SDF/MOL/MOL2/PDB），传入时运行复合物 MD 与相互作用分析。 */
+  /** 可选小分子配体文件 id（SDF/MOL/MOL2），传入时运行复合物 MD 与相互作用分析。 */
   ligandFileId?: string | null
   name?: string
 }
