@@ -32,4 +32,11 @@ describe('DockingResultDetail source contract', () => {
     expect(source).toContain('new Set(catalog.value.map(entry => poseMoleculeGroupKey(entry.pose)))')
     expect(source).toContain('v-if="siblingPoses.length > 1"')
   })
+
+  it('hands the selected pose to the MD page as a ligand', () => {
+    expect(source).toContain('data-testid="docking-detail-send-md-pose"')
+    expect(source).toContain('splitSdfRecords(taskSdfText)')
+    expect(source).toContain('ligand_file_id')
+    expect(source).toContain('ligand_name')
+  })
 })

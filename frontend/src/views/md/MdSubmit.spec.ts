@@ -41,4 +41,13 @@ describe('MdSubmit', () => {
     expect(ret).toBe(false)
     expect(api.uploadFile).not.toHaveBeenCalled()
   })
+
+  it('prefills the ligand file handed over from a docking pose', async () => {
+    nav.query = { project_id: 'p1', structure_id: 's1', ligand_file_id: 'pose-file-1', ligand_name: 'pose-3.sdf' }
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { ligandFileId: string | null; ligandFilename: string }
+    expect(vm.ligandFileId).toBe('pose-file-1')
+    expect(vm.ligandFilename).toBe('pose-3.sdf')
+  })
 })

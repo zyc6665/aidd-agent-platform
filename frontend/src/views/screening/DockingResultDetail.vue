@@ -10,6 +10,7 @@ import type { DescriptionSection } from '@/components/common/AppDescriptionList.
 import { getResult } from '@/api/results'
 import { getTaskDetail } from '@/api/tasks'
 import { fetchProtectedFileText } from '@/utils/protected-file-access'
+import { uploadFile } from '@/api/files'
 import { splitSdfRecords } from '@/domain/tasks/sdf-result'
 import type { ProjectResultDetail, ResultOutputArtifact } from '@/types/compounds'
 import type { Task } from '@/types/models'
@@ -49,6 +50,7 @@ let loadSeq = 0
 let loadedTaskId = ''
 let taskSdfBlobUrl = ''
 let taskReceptorBlobUrl = ''
+let taskSdfText = ''
 
 function revokeTaskBlobs(): void {
   if (taskSdfBlobUrl) {
@@ -105,6 +107,30 @@ async function sendReceptorToMd(): Promise<void> {
   if (!query.project_id) { message.error(t('screening.result.mdNoProject')); return }
   if (!query.structure_id) message.warning(t('screening.result.mdPartialContext'))
   await router.push({ path: '/md', query })
+}
+
+const sendingPoseToMd = ref(false)
+
+async function sendPoseToMd(): Promise<void> {
+  const routeProject = typeof route.params.projectId === 'string' ? route.params.projectId : ''
+  const query = resolveMdProvenance(taskDetailRef.value, routeProject)
+  if (!query.project_id) { message.error(t('screening.result.mdNoProject')); return }
+  if (!query.structure_id) message.warning(t('screening.result.mdPartialContext'))
+  const index = sdfRecordIndex.value
+  const record = index === null || index < 0 ? '' : splitSdfRecords(taskSdfText)[index] ?? ''
+  if (!record.trim()) { message.error(t('screening.result.mdPoseMissing')); return }
+  if (sendingPoseToMd.value) return
+  sendingPoseToMd.value = true
+  try {
+    const poseLabel = (poseMeta.value?.pose_id || `pose-${poseRank.value}`).replace(/[^\w.-]+/g, '_')
+    const name = `${poseLabel}.sdf`
+    const uploaded = await uploadFile(new File([record], name, { type: 'chemical/x-mdl-sdfile' }))
+    await router.push({ path: '/md', query: { ...query, ligand_file_id: uploaded.data.id, ligand_name: name } })
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : t('screening.result.mdPoseUploadFailed'))
+  } finally {
+    sendingPoseToMd.value = false
+  }
 }
 
 const scene = computed<VisualizationScene | null>(() => {
@@ -244,6 +270,7 @@ async function load(): Promise<void> {
   if (cached) {
     revokeTaskBlobs()
     catalog.value = cached.catalog
+    taskSdfText = cached.sdfText
     taskSdfBlobUrl = URL.createObjectURL(new Blob([cached.sdfText], { type: 'chemical/x-mdl-sdfile' }))
     poseUrl.value = taskSdfBlobUrl
     if (cached.receptorText !== null && cached.receptorFormat) {
@@ -315,6 +342,7 @@ async function load(): Promise<void> {
       poseUrl.value = taskSdfBlobUrl
     }
     loadedTaskId = currentTask
+    taskSdfText = resolvedSdfText
     applyPoseFromCatalog()
     let receptorText: string | null = null
     let receptorFmt: { format: 'pdb' | 'mmcif' | 'pdbqt'; extension: string } | null = null
@@ -470,6 +498,14 @@ const poseSections = computed<DescriptionSection[]>(() => {
           </router-link>
           <a-button v-if="taskDetailRef" data-testid="docking-detail-send-md" @click="sendReceptorToMd">
             {{ t('screening.result.useReceptorMd') }}
+          </a-button>
+          <a-button
+            v-if="taskDetailRef && poseMeta"
+            data-testid="docking-detail-send-md-pose"
+            :loading="sendingPoseToMd"
+            @click="sendPoseToMd"
+          >
+            {{ t('screening.result.usePoseMd') }}
           </a-button>
           <router-link :to="`/tasks/${taskId}/screening`">
             <a-button data-testid="docking-detail-back">{{ t('screening.detail.back') }}</a-button>

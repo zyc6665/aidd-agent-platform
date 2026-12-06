@@ -162,6 +162,7 @@
   import { openTaskEventStream } from '@/api/task-events'
   import { fetchProtectedFileText, triggerProtectedFileDownload } from '@/utils/protected-file-access'
   import { buildAnalysisRows, buildContactRows, buildRmsfRows, downsampleSeries, findOutputByStandardType } from './analysis'
+  import { describeLigandResidue, describeSimulationType } from './simulation-type'
   import type { DescriptionSection } from '@/components/common/AppDescriptionList.vue'
   import type { ArtifactVersionFile, TypedArtifact } from '@/types/artifacts'
   import type { MdAnalysisRow, MdContactRow, MdInteractionSummary, MdResultDetail, MdTrajectoryMetadata, MdTrajectoryRole, RmsfRow } from '@/types/md'
@@ -395,6 +396,7 @@
   const overviewSections = computed<DescriptionSection[]>(() => [{ key: 'overview', fields: [
     { key: 'status', label: t('md.result.taskStatus'), value: result.value?.status ?? '-', tagColor: statusColor.value },
     { key: 'forceField', label: t('md.result.forceField'), value: metadata.value.force_field ?? '-' },
+    { key: 'simulationType', label: t('md.result.simulationType'), value: describeSimulationType(metadata.value, t), hint: describeLigandResidue(metadata.value, t) },
     { key: 'totalFrames', label: t('md.result.totalFrames'), value: totalFrames.value != null ? String(totalFrames.value) : '-' },
     { key: 'duration', label: t('md.result.duration'), value: metadata.value.duration_ns != null ? `${metadata.value.duration_ns} ns` : '-', hint: t('md.result.hints.duration') },
     { key: 'temperature', label: t('md.result.temperature'), value: metadata.value.temperature_k != null ? `${metadata.value.temperature_k} K` : '-', hint: t('md.result.hints.temperature') },

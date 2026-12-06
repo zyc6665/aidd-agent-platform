@@ -374,6 +374,7 @@
     applyingPrefillProject = true
     form.projectId = query.project
     applyingPrefillProject = false
+    applyLigandPrefill()
     await loadTargets(query.project)
     if (!current()) return
     let targetId = query.target
@@ -419,11 +420,21 @@
     } else if (targetId) warn()
   }
 
-  watch(() => [route.query.project_id, route.query.target_id, route.query.protein_id, route.query.structure_id], () => void applyQueryPrefill())
+  watch(
+    () => [route.query.project_id, route.query.target_id, route.query.protein_id, route.query.structure_id, route.query.ligand_file_id],
+    () => void applyQueryPrefill()
+  )
 
   function clearLigand(): void {
     ligandFileId.value = null
     ligandFilename.value = ''
+  }
+
+  function applyLigandPrefill(): void {
+    const fileId = queryValue('ligand_file_id')
+    if (!fileId || ligandFileId.value === fileId) return
+    ligandFileId.value = fileId
+    ligandFilename.value = queryValue('ligand_name') ?? t('md.submit.ligandFromDocking')
   }
 
   async function handleLigandBeforeUpload(file: File): Promise<boolean> {
