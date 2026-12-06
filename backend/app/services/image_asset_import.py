@@ -1,13 +1,16 @@
 """校验 Docker/OCI 镜像归档并导入内部 Registry。"""
 
+import asyncio
+import functools
 import hashlib
 import gzip
 import json
+import logging
 import re
 import shutil
 import tarfile
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 from app.common.archive_limits import (
     MAX_ARCHIVE_ENTRIES,
@@ -15,6 +18,9 @@ from app.common.archive_limits import (
 )
 from app.config import settings
 from app.registry.client import RegistryClient
+
+
+logger = logging.getLogger(__name__)
 
 
 class ImageArchiveError(ValueError):
@@ -25,6 +31,64 @@ _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TAG_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$")
 _MAX_ARCHIVE_MEMBERS = MAX_ARCHIVE_ENTRIES
 _MAX_METADATA_BLOB_BYTES = 16 * 1024 * 1024
+
+
+async def _run_blocking(func, /, *args, **kwargs):
+    """在线程池里跑同步重活；被取消时先等线程真正结束再传播取消。
+
+    ``asyncio.to_thread`` 的协程被取消后线程仍在跑。若此时 ``finally`` 删掉
+    线程正在写入的临时目录，线程会抛 ``FileNotFoundError``（且异常无人接收）。
+    所以取消路径必须等到线程退出，再由调用方的 ``finally`` 清理暂存目录。
+
+    取消可能发生多次（例如编排层重复 cancel）：进入等待后再被取消会中断
+    ``await`` 本身，因此内层也用 ``shield`` 循环。循环是否继续必须看
+    ``future.done()`` 而不是靠 ``continue`` 兜底——``done()`` 的终态包括成功、
+    异常和**被取消**；底层 future 自己被取消（例如事件循环收尾时
+    ``shutdown(cancel_futures=True)``）时，``await shield(future)`` 会立刻重抛
+    ``CancelledError``，只有检查 ``done()`` 才能退出，否则就是纯 CPU 空转。
+    future 结束即退出循环；进程被强杀时整个线程池一起终止。
+    """
+    try:
+        future = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(func, *args, **kwargs)
+        )
+    except RuntimeError:
+        # 默认执行器已关闭（事件循环/进程收尾，例如 shutdown 之后再进
+        # finally）：排不进线程池就退化为同步执行，至少保证清理不被跳过。
+        # 这里只会在收尾阶段发生，不会把正常请求的重活拉回事件循环。
+        return func(*args, **kwargs)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                # 外层 task 再次 cancel：future 未完成就继续等，别提前放
+                # finally 去删目录；若取消的是 future 自身，done() 已为真，
+                # 下一轮循环条件会正常退出。
+                continue
+            except Exception:  # noqa: BLE001 - 线程失败不改变取消语义
+                break
+        raise
+
+
+def _serialize_manifest(manifest: dict) -> bytes:
+    return json.dumps(manifest, separators=(",", ":")).encode()
+
+
+def _remove_tree(work_dir: Path) -> None:
+    """删除暂存目录；失败由调用方记录路径与原因，不静默吞掉。
+
+    不用 ``ignore_errors=True``：Windows 上 rmtree 常见「内容删完、目录句柄
+    仍被占用」的半成功（杀毒/索引服务短暂占用），静默吞掉会留下空目录。
+    换到 Linux 验证通过不能证明 Windows 无此问题；删不掉必须留痕。
+    """
+    shutil.rmtree(work_dir)
+
+
+def _sha256_hex(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _consume_budget(budget: list[int], size: int) -> None:
@@ -45,6 +109,39 @@ def _digest_file(path: Path) -> tuple[str, int]:
             digest.update(chunk)
             size += len(chunk)
     return digest.hexdigest(), size
+
+
+def _list_archive_files(archive_path: Path) -> set[str]:
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        return {member.name for member in archive.getmembers() if member.isfile()}
+
+
+def _read_json_file(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def _describe_layers(
+    item: dict, files: dict[str, Path], *, is_oci: bool
+) -> list[dict]:
+    """逐层计算 digest/size（最坏情况要读完整个 16GB 归档）。"""
+    media_type = (
+        "application/vnd.oci.image.layer.v1.tar+gzip"
+        if is_oci
+        else "application/vnd.docker.image.rootfs.diff.tar"
+    )
+    layers = []
+    for layer_name in item["Layers"]:
+        layer_path = files[layer_name]
+        digest, size = _digest_file(layer_path)
+        layers.append(
+            {
+                "mediaType": media_type,
+                "size": size,
+                "digest": f"sha256:{digest}",
+                "path": layer_path,
+            }
+        )
+    return layers
 
 
 def _safe_member(member: tarfile.TarInfo, *, allow_directory: bool = False) -> None:
@@ -312,49 +409,46 @@ async def import_image_archive(
     if archive_size_bytes > settings.IMAGE_IMPORT_MAX_SIZE_MB * 1024 * 1024:
         raise ImageArchiveError("镜像归档超过平台大小限制")
 
-    with TemporaryDirectory(prefix="aidd-image-import-") as temporary:
-        work_dir = Path(temporary)
-        seekable_archive = _prepare_archive_for_random_access(archive_path, work_dir)
+    # 不用 TemporaryDirectory：它的 __exit__ 会在事件循环线程上同步 rmtree
+    # （16GB 归档解出来的层文件实测 186ms）。mkdtemp 本身只是一次 syscall，
+    # 保持同步调用——若丢进线程池，取消窗口里「目录已建、返回值没赋给调用方」
+    # 会让 finally 无从清理，只能泄漏一个暂存目录。清理才放线程池。
+    work_dir = Path(mkdtemp(prefix="aidd-image-import-"))
+    try:
+        # 解压、列目录、读 JSON、逐层 sha256 都是同步 CPU/IO 重活（归档上限
+        # 16GB），全部丢到线程池，避免导入期间把 API 事件循环钉死、健康检查
+        # 和其它请求一起排队。_run_blocking 在取消时会先等线程退出。
+        seekable_archive = await _run_blocking(
+            _prepare_archive_for_random_access, archive_path, work_dir
+        )
         try:
-            with tarfile.open(seekable_archive, mode="r:*") as archive:
-                names = {member.name for member in archive.getmembers() if member.isfile()}
+            names = await _run_blocking(_list_archive_files, seekable_archive)
         except (tarfile.TarError, OSError) as exc:
             raise ImageArchiveError("无法读取镜像归档") from exc
 
         if "index.json" in names and "oci-layout" in names:
-            item, files, source_manifest, manifest_media_type = _load_oci_archive(
-                seekable_archive, work_dir
+            item, files, source_manifest, manifest_media_type = await _run_blocking(
+                _load_oci_archive, seekable_archive, work_dir
             )
             is_oci = True
         else:
-            item, files = _load_archive(seekable_archive, work_dir)
+            item, files = await _run_blocking(
+                _load_archive, seekable_archive, work_dir
+            )
             source_manifest = None
             manifest_media_type = "application/vnd.docker.distribution.manifest.v2+json"
             is_oci = False
 
         config_path = files[item["Config"]]
-        config_digest, config_size = _digest_file(config_path)
-        config = json.loads(config_path.read_text())
+        config_digest, config_size = await _run_blocking(_digest_file, config_path)
+        config = await _run_blocking(_read_json_file, config_path)
         platform = f"{config.get('os', 'linux')}/{config.get('architecture', 'amd64')}"
         if platform != "linux/amd64":
             raise ImageArchiveError("当前只支持 linux/amd64 镜像")
 
-        layers = []
-        for layer_name in item["Layers"]:
-            layer_path = files[layer_name]
-            digest, size = _digest_file(layer_path)
-            layers.append(
-                {
-                    "mediaType": (
-                        "application/vnd.oci.image.layer.v1.tar+gzip"
-                        if is_oci
-                        else "application/vnd.docker.image.rootfs.diff.tar"
-                    ),
-                    "size": size,
-                    "digest": f"sha256:{digest}",
-                    "path": layer_path,
-                }
-            )
+        layers = await _run_blocking(
+            _describe_layers, item, files, is_oci=is_oci
+        )
 
         manifest = {
             "schemaVersion": 2,
@@ -377,14 +471,17 @@ async def import_image_archive(
         await client.ensure_blob(repository, manifest["config"]["digest"], config_path)
         for layer in layers:
             await client.ensure_blob(repository, layer["digest"], layer["path"])
-        manifest_bytes = source_manifest or json.dumps(manifest, separators=(",", ":")).encode()
+        # 序列化和 sha256 也离开事件循环（大 manifest 同样是纯 CPU 工作）。
+        manifest_bytes = source_manifest or await _run_blocking(
+            _serialize_manifest, manifest
+        )
         if is_oci:
             returned_digest = await client.put_manifest(
                 repository, tag, manifest_bytes, manifest_media_type
             )
         else:
             returned_digest = await client.put_manifest(repository, tag, manifest_bytes)
-        local_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        local_digest = await _run_blocking(_sha256_hex, manifest_bytes)
         digest = returned_digest if _DIGEST_RE.fullmatch(returned_digest) else f"sha256:{local_digest}"
         return {
             "repository": repository,
@@ -395,6 +492,31 @@ async def import_image_archive(
             "platform": platform,
             "image_reference": _build_image_reference(repository, tag, digest),
         }
+    finally:
+        # 所有线程调用都已结束（取消路径也等过线程），这里删除不会和写文件的
+        # 线程竞争；rmtree 仍放线程池，避免大目录清理阻塞事件循环。
+        # 删失败不静默：记录路径与原因，磁盘水位有限，泄漏要可查。
+        try:
+            await _run_blocking(_remove_tree, work_dir)
+        except FileNotFoundError:
+            pass  # 已被清掉（例如重复收尾），不是泄漏。
+        except OSError as exc:
+            logger.warning(
+                "镜像导入暂存目录清理失败，需人工清理: %s (%s)", work_dir, exc
+            )
+        except asyncio.CancelledError:
+            # 清理调用自身的 future 已排队后被 shutdown(cancel_futures=True)
+            # 取消：执行器可能已关闭，不能再经线程池；同步兜底清理，删失败
+            # 留痕（路径 + 原因），最后必须重抛取消，不能吞掉调用方的取消语义。
+            try:
+                _remove_tree(work_dir)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning(
+                    "镜像导入暂存目录清理失败，需人工清理: %s (%s)", work_dir, exc
+                )
+            raise
 
 
 async def import_docker_save(*args, **kwargs) -> dict:

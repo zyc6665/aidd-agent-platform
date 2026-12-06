@@ -2,6 +2,7 @@
 """文件管理API（本地存储版本）"""
 
 import hashlib
+import logging
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, File, Q
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, case, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from typing import Optional, List
 from datetime import timedelta
@@ -17,7 +19,8 @@ from app.common.time import utcnow
 from app.database.session import get_db
 from app.models.users import User
 from app.models.files import File as FileModel, FileSourceType
-from app.models.projects import Project, ProjectMember
+from app.models.projects import ProjectMember
+from app.models.statistics import FileStatistics
 from app.auth.dependencies import get_current_user, get_current_user_optional
 from app.schemas.files import (
     FileResponse as FileSchema,
@@ -26,6 +29,7 @@ from app.schemas.files import (
 )
 from app.common.responses import paginated_response, success_response
 from app.common.exceptions import (
+    ConflictException,
     ForbiddenException,
     NotFoundException,
     PayloadTooLargeException,
@@ -47,12 +51,15 @@ from app.files.file_records import (
     is_file_usable,
     open_stored_stream,
 )
+from app.files.lifecycle_manager import collect_file_reference_sources
 from app.files.upload_staging import stream_upload, validate_upload_content
 from app.files.writer import store_file_bytes, store_file_path
 from app.services.artifact_file_list import list_user_artifact_files
+from app.services.rbac import require_project_write
 from app.storage.factory import get_storage_backend
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _audit_file_download(
@@ -115,17 +122,21 @@ async def upload_file(
     """上传文件"""
     normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
     if normalized_project_id is not None:
-        project_exists = await db.get(Project, normalized_project_id) is not None
-        if current_user.role == "admin":
-            if not project_exists:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="项目不存在")
-        elif not project_exists or not await _project_member_exists(
-            db, normalized_project_id, current_user.id
-        ):
+        # 项目写权限走统一 RBAC（editor/owner，admin 旁路）。非成员与项目不存在
+        # 对外统一为 403，避免泄露项目是否存在；admin 仍按 404 区分。
+        try:
+            await require_project_write(
+                db, project_id=normalized_project_id, user=current_user
+            )
+        except HTTPException as exc:
+            if current_user.role == "admin":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="项目不存在"
+                ) from exc
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="无权向该项目上传文件",
-            )
+            ) from exc
     max_size = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     filename = Path(file.filename or "upload").name
     staged_path, file_size, sha256, header = await stream_upload(
@@ -410,7 +421,8 @@ async def _user_can_manage_file_record(
 
     - 匿名不可管理（即使是公开文件）。
     - admin：始终可管理。
-    - 项目文件：仅项目成员（任意角色）可管理；owner 但已非成员的不能删除。
+    - 项目文件：仅项目写角色（editor/owner）可管理；viewer 只读，owner 但已非
+      成员的不能删除。
     - 非项目文件：保持 owner / admin 语义。
     """
     if user is None:
@@ -418,7 +430,13 @@ async def _user_can_manage_file_record(
     if user.role == "admin":
         return True
     if file.project_id:
-        return await _project_member_exists(db, file.project_id, user.id)
+        try:
+            await require_project_write(
+                db, project_id=file.project_id, user=user
+            )
+        except HTTPException:
+            return False
+        return True
     return file.owner_id == user.id
 
 
@@ -533,7 +551,6 @@ async def download_file(
 
     # 更新下载计数（通过statistics表）
     if not file.statistics:
-        from app.models.statistics import FileStatistics
         file.statistics = FileStatistics(file_id=file.id)
         db.add(file.statistics)
     # 处理None值
@@ -591,6 +608,173 @@ async def get_download_url(
     )
 
 
+# 引用判定会对每个 file_id 生成一个 ``OR ... LIKE``，id 越多 SQL 越长、绑定参数
+# 越多；单次批删也按同样粒度封顶，避免超长语句。
+MAX_BATCH_DELETE_FILES = 500
+
+
+async def _referenced_sources(
+    db: AsyncSession, files: List[FileModel]
+) -> dict[str, List[str]]:
+    """批量查询文件仍被哪些产物/任务引用（按 500 条分批，避免超长 SQL）。"""
+    if not files:
+        return {}
+    file_ids = [str(file.id) for file in files]
+    sources: dict[str, List[str]] = {}
+    for start in range(0, len(file_ids), MAX_BATCH_DELETE_FILES):
+        chunk = file_ids[start : start + MAX_BATCH_DELETE_FILES]
+        chunk_sources = await collect_file_reference_sources(db, chunk)
+        sources.update(
+            {
+                file_id: labels
+                for file_id, labels in chunk_sources.items()
+                if labels
+            }
+        )
+    return sources
+
+
+async def _delete_statistics_row(db: AsyncSession, file: FileModel) -> None:
+    """先删 FileStatistics 再删 files 行。
+
+    ``File.statistics`` 关系没有 ``cascade``，而 ``FileStatistics.file_id`` 既是
+    主键又是外键；直接 ``db.delete(file)`` 会让 SQLAlchemy 尝试把子行外键置
+    NULL，主键不允许为空而抛 AssertionError。这里显式删掉子行并 flush（让子行
+    删除先落到数据库，便于调试时看清执行顺序），再卸载父对象上可能已加载的
+    ``statistics`` 关系——反向验证表明 ``expire`` 必不可少：父行删除时会重新
+    查询关系，只有卸载后才会发现已无子行可置空。
+    （根治的 cascade 改动在 models/，属红区 Q-01b。）
+    """
+    statistics = await db.get(FileStatistics, file.id)
+    if statistics is not None:
+        await db.delete(statistics)
+        await db.flush()
+    db.expire(file, ["statistics"])
+
+
+def _reference_conflict(file_id: str, labels: List[str], *, phase: str) -> ConflictException:
+    """构造引用守卫的 409： ``phase`` 区分首次检查后并发写入的引用来源。"""
+    return ConflictException(
+        "文件仍被产物或任务引用，无法删除",
+        detail={
+            "file_id": file_id,
+            "reference_sources": labels,
+            "detected_at": phase,
+        },
+    )
+
+
+async def _lock_file_row(
+    db: AsyncSession, file_id: str, *, soft_deleted_only: bool = False
+) -> Optional[FileModel]:
+    """在同一事务里锁定 ``files`` 行，返回最新对象。
+
+    ``FOR UPDATE`` 在 PostgreSQL 上会阻塞针对本行的 ``FOR KEY SHARE``（新增
+    ``ArtifactVersionFile`` 外键时自动获取），因此从复查到删除提交之间不会再
+    插入新的外键引用。SQLite 不支持行级锁，会忽略该子句；调用方的复查仍然生效。
+    """
+    statement = select(FileModel).where(FileModel.id == file_id)
+    if soft_deleted_only:
+        statement = statement.where(FileModel.deleted_at.is_not(None))
+    result = await db.execute(statement.with_for_update())
+    return result.scalar_one_or_none()
+
+
+async def _lock_soft_deleted_file(
+    db: AsyncSession, file_id: str
+) -> Optional[FileModel]:
+    """锁定已软删的 ``files`` 行（硬删阶段的入口）。"""
+    return await _lock_file_row(db, file_id, soft_deleted_only=True)
+
+
+async def _purge_soft_deleted_file(db: AsyncSession, file_id: str) -> str:
+    """在行锁内复查引用，再清对象并硬删单个已软删文件。
+
+    顺序固定为 **加锁 → 复查 → 删对象 → 删行**：复查命中时对象字节尚未动过，
+    返回 409 与「文件仍被引用」的事实一致；一旦开始删对象就不可恢复，因此不会
+    在删对象之后再复查并抛错。行锁一直持有到硬删提交，阻塞新增外键引用。
+
+    返回 ``deleted`` / ``missing`` / ``storage_failed`` / ``row_failed``；
+    引用在初检之后才出现时抛 :class:`ConflictException`，由调用方按场景处理。
+    无论哪条失败路径，之前已提交的 ``deleted_at`` 都会保留，生命周期任务可重试。
+    """
+    file_record = await _lock_soft_deleted_file(db, file_id)
+    if file_record is None:
+        await db.rollback()
+        return "missing"
+
+    sources = await _referenced_sources(db, [file_record])
+    labels = sources.get(str(file_record.id)) or []
+    if labels:
+        await db.rollback()
+        raise _reference_conflict(file_id, labels, phase="before_object_delete")
+
+    try:
+        await delete_stored_content(file_record)
+    except Exception as exc:  # noqa: BLE001 - 对象清理失败不阻塞用户删除
+        await db.rollback()
+        logger.error(
+            "删除文件对象失败，保留软删记录待生命周期任务重试: file_id=%s 错误=%s",
+            file_id,
+            exc,
+        )
+        return "storage_failed"
+
+    try:
+        await _delete_statistics_row(db, file_record)
+        await db.delete(file_record)
+        await db.commit()
+    except IntegrityError as exc:
+        # 复查之后仍可能被外键引用抢先插入；此时绝不能把 500 或悬空引用抛给用户。
+        # 回滚只丢掉本事务的硬删尝试，先前提交的软删状态原样保留。
+        await db.rollback()
+        logger.warning(
+            "硬删文件遇到外键约束，保留软删记录: file_id=%s 错误=%s", file_id, exc
+        )
+        raise ConflictException(
+            "文件在删除过程中被引用，已保留软删状态",
+            detail={"file_id": file_id, "reason": "foreign_key_reference"},
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - 行删除失败时对象已清，保留软删待重试
+        await db.rollback()
+        logger.error(
+            "删除文件行失败，保留软删记录: file_id=%s 错误=%s", file_id, exc
+        )
+        return "row_failed"
+
+    return "deleted"
+
+
+async def _purge_file_record(db: AsyncSession, file: FileModel) -> None:
+    """按「加锁复查 → 软删落库 → 清对象 → 硬删行」的顺序删除单个文件。
+
+    复查必须在软删提交之前：列表/下载都过滤 ``deleted_at IS NULL``，若先提交
+    软删再返回 409，用户会看到「无法删除」但文件已不可见。这里在行锁内复查，
+    命中时直接 rollback，``deleted_at`` 保持 NULL，零状态变更。
+
+    复查通过后才提交软删（对象字节一旦删掉就不可恢复，软删必须先落库）。
+    随后的硬删阶段复用 :func:`_purge_soft_deleted_file`：重新加锁、复查，
+    并只在确认无人引用时清对象、删行。对象清理或行删除失败只记日志并保留
+    软删行，接口仍按成功返回。
+    """
+    file_id = str(file.id)
+    locked = await _lock_file_row(db, file_id)
+    if locked is None:
+        await db.rollback()
+        raise NotFoundException("文件不存在")
+
+    sources = await _referenced_sources(db, [locked])
+    labels = sources.get(file_id) or []
+    if labels:
+        await db.rollback()
+        raise _reference_conflict(file_id, labels, phase="before_soft_delete")
+
+    locked.deleted_at = utcnow()
+    await db.commit()
+
+    await _purge_soft_deleted_file(db, file_id)
+
+
 @router.delete("/{file_id}", response_model=dict)
 async def delete_file(
     file_id: str,
@@ -599,7 +783,10 @@ async def delete_file(
 ):
     """删除文件"""
     result = await db.execute(
-        select(FileModel).where(FileModel.id == file_id)
+        select(FileModel).where(
+            FileModel.id == file_id,
+            FileModel.deleted_at.is_(None),
+        )
     )
     file = result.scalar_one_or_none()
 
@@ -610,11 +797,19 @@ async def delete_file(
     if not await _user_can_manage_file_record(db, file, current_user):
         raise ForbiddenException("无权删除此文件")
 
-    await delete_stored_content(file)
+    # 引用守卫：仍被产物版本或任务输入/输出引用的文件不能物理删除，
+    # 否则产物/任务会指向一个已经不存在的 blob。
+    sources = await _referenced_sources(db, [file])
+    if sources.get(str(file.id)):
+        raise ConflictException(
+            "文件仍被产物或任务引用，无法删除",
+            detail={
+                "file_id": str(file.id),
+                "reference_sources": sources[str(file.id)],
+            },
+        )
 
-    # 删除数据库记录
-    await db.delete(file)
-    await db.commit()
+    await _purge_file_record(db, file)
 
     return success_response(message="文件删除成功")
 
@@ -627,29 +822,86 @@ async def batch_delete_files(
 ):
     """批量删除文件"""
     deleted_count = 0
-    failed_ids = []
+    failed_ids: List[str] = []
 
-    for file_id in file_ids:
-        result = await db.execute(
-            select(FileModel).where(FileModel.id == file_id)
+    # 上限按请求体原始条数判断：先去重再校验会让「501 个相同 ID」去重成 1 条
+    # 绕过限制。超长 SQL / 过多绑定参数的风险来自请求规模，不是去重后的规模。
+    if len(file_ids) > MAX_BATCH_DELETE_FILES:
+        raise ValidationException(
+            f"一次最多删除 {MAX_BATCH_DELETE_FILES} 个文件",
+            detail={"max_batch_size": MAX_BATCH_DELETE_FILES},
         )
-        file = result.scalar_one_or_none()
 
-        if not file:
+    unique_ids = list(dict.fromkeys(file_ids))
+    if not unique_ids:
+        return success_response(
+            data={"deleted_count": 0, "failed_ids": []},
+            message="成功删除 0 个文件",
+        )
+
+    result = await db.execute(
+        select(FileModel).where(
+            FileModel.id.in_(unique_ids),
+            FileModel.deleted_at.is_(None),
+        )
+    )
+    files = list(result.scalars().all())
+    files_by_id = {str(file.id): file for file in files}
+
+    eligible: List[FileModel] = []
+    for file_id in unique_ids:
+        file = files_by_id.get(file_id)
+        if file is None:
             failed_ids.append(file_id)
             continue
-
         # 权限检查：项目文件需要项目成员（或 admin）才可删除。
         if not await _user_can_manage_file_record(db, file, current_user):
             failed_ids.append(file_id)
             continue
+        eligible.append(file)
 
-        await delete_stored_content(file)
+    # 被引用的文件不删，其余照常；被引用者记入 failed_ids，绝不留悬空对象。
+    referenced = await _referenced_sources(db, eligible)
+    deletable: List[FileModel] = []
+    for file in eligible:
+        if referenced.get(str(file.id)):
+            failed_ids.append(str(file.id))
+            continue
+        deletable.append(file)
 
-        await db.delete(file)
-        deleted_count += 1
+    # 先把整批软删标记一次性落库，再逐条在行锁内复查引用并清对象。
+    # 初检之后才出现的引用会让该条记入 failed_ids，但软删状态保留，绝不悬空。
+    for file in deletable:
+        file.deleted_at = utcnow()
+    if deletable:
+        await db.commit()
 
-    await db.commit()
+    # 逐条独立提交：某一条失败（引用、统计行、外键等）只进 failed_ids，不能把
+    # 其它已经清掉对象的行一起回滚，否则整批只剩软删、对象却已丢失。
+    deletable_ids = [str(file.id) for file in deletable]
+    deleted_count = 0
+    for file_id in deletable_ids:
+        try:
+            outcome = await _purge_soft_deleted_file(db, file_id)
+        except ConflictException as exc:
+            failed_ids.append(file_id)
+            logger.warning(
+                "批量删除时文件被并发引用，保留软删: file_id=%s 错误=%s",
+                file_id,
+                exc,
+            )
+            continue
+        except Exception as exc:  # noqa: BLE001 - 单条失败隔离，不整批回滚
+            await db.rollback()
+            failed_ids.append(file_id)
+            logger.error("批量删除文件行失败: file_id=%s 错误=%s", file_id, exc)
+            continue
+
+        if outcome in {"deleted", "missing"}:
+            # ``missing``：并发请求已删掉该行，对象已清或本就不在，按成功计。
+            deleted_count += 1
+        else:
+            failed_ids.append(file_id)
 
     return success_response(
         data={

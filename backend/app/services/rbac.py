@@ -74,3 +74,23 @@ async def require_project_action(
     if not role_allows(membership.role if membership else None, action):
         raise HTTPException(status_code=403, detail="没有执行此项目操作的权限")
     return project, membership
+
+
+async def require_project_write(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    user: User,
+) -> tuple[Project, ProjectMember | None]:
+    """项目内写权限的唯一入口（上传、分片上传、删除项目文件共用）。
+
+    冻结 ``PROJECT_ACTIONS["write"]``（editor/owner）这一口径，避免各路由再各自
+    维护一份允许角色列表——历史 bug 就是 ``files.py`` 只校验「是成员」，
+    把 viewer 也放进了写路径。
+    """
+    return await require_project_action(
+        db,
+        project_id=project_id,
+        user=user,
+        action="write",
+    )

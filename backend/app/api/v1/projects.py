@@ -14,6 +14,7 @@ from app.common.responses import success_response
 from app.common.time import utcnow
 from app.database.session import get_db
 from app.files.file_records import delete_stored_content
+from app.files.lifecycle_manager import collect_file_reference_sources
 from app.feature_flags import require_feature_flag
 from app.logging.audit import AuditAction, ResourceType
 from app.models.artifacts import (
@@ -520,20 +521,18 @@ async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> Non
     project_file_ids = [file_record.id for file_record in project_files]
     # 上传去重按 sha256 + owner 查（files.py 的上传路径不带 project 过滤），同一个
     # File 行可能被同一 owner 的多个项目共用，后续项目只是没有 project_id。只要它
-    # 仍被任何 ArtifactVersionFile 引用（artifact_version_files.file_id 是非空外键、
-    # 无 ondelete），删 File 行在 PG 上就会 ForeignKeyViolation 并回滚整个删除事务。
-    # 这里用 SQL 先取被引用的 file_id 集合，再只删没有被引用的行。
+    # 仍被任何产物版本外键或任务输入/输出/快照引用，删 File 行在 PG 上就会
+    # ForeignKeyViolation（JSON/裸列则留下悬挂引用）并破坏其它项目。
+    # 引用判定统一走 lifecycle_manager 的 collect_file_reference_sources，避免
+    # 项目删除与单文件删除各维护一套表清单。
     referenced_file_ids: set[str] = set()
     if project_file_ids:
-        referenced_file_ids = set(
-            (
-                await db.execute(
-                    select(ArtifactVersionFile.file_id)
-                    .where(ArtifactVersionFile.file_id.in_(project_file_ids))
-                    .distinct()
-                )
-            ).scalars()
+        reference_sources = await collect_file_reference_sources(
+            db, project_file_ids
         )
+        referenced_file_ids = {
+            file_id for file_id, labels in reference_sources.items() if labels
+        }
     deletable_files = [
         file_record
         for file_record in project_files
@@ -541,7 +540,10 @@ async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> Non
     ]
     for file_record in project_files:
         if file_record.id in referenced_file_ids:
-            logger.info("文件仍被产物版本引用，跳过删除: file_id=%s", file_record.id)
+            logger.info(
+                "文件仍被其它项目产物或任务引用，跳过删除: file_id=%s",
+                file_record.id,
+            )
     if deletable_files:
         deletable_file_ids = [file_record.id for file_record in deletable_files]
         # file_access_logs 同样没有 ondelete，且批量 delete 不会触发 ORM 的

@@ -30,6 +30,7 @@ from app.models.artifacts import Artifact, ArtifactVersion, ArtifactVersionFile
 from app.models.files import File, FileSourceType
 from app.models.projects import Organization, Project
 from app.models.tasks import TaskInput
+from app.models.traceability import TaskInputSnapshot
 from app.models.users import User, UserRole, UserStatus
 
 
@@ -138,6 +139,34 @@ async def test_expired_file_referenced_by_task_input_is_kept(db: AsyncSession) -
     db.add(expired)
     await db.flush()
     db.add(TaskInput(task_id="task-1", params={}, file_ids=[expired.id]))
+    await db.commit()
+    expired_id = expired.id
+
+    result = await FileLifecycleManager(db).cleanup_expired_files()
+
+    assert result.skipped_referenced == 1
+    assert result.soft_deleted == 0
+    refreshed = await db.get(File, expired_id)
+    assert refreshed is not None
+    assert refreshed.deleted_at is None
+
+
+@pytest.mark.asyncio
+async def test_expired_file_referenced_by_task_input_snapshot_is_kept(
+    db: AsyncSession,
+) -> None:
+    """②b 只被 ``TaskInputSnapshot.file_id``（无外键）引用的文件也不软删。"""
+    expired = _file("task-snapshot.bin")
+    db.add(expired)
+    await db.flush()
+    db.add(
+        TaskInputSnapshot(
+            task_id="snapshot-task",
+            input_role="FILE",
+            ordinal=0,
+            file_id=expired.id,
+        )
+    )
     await db.commit()
     expired_id = expired.id
 

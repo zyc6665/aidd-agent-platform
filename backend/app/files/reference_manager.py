@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.time import utcnow
 from app.files.file_records import delete_stored_content
+from app.files.lifecycle_manager import collect_file_reference_sources
 from app.models.files import File, FileAccessLog
 
 logger = logging.getLogger(__name__)
@@ -213,6 +214,19 @@ class FileReferenceManager:
 
         # 引用计数不为0不清理
         if (file.reference_count or 0) > 0:
+            return False
+
+        # ``reference_count`` 是独立计数器，不保证与产物/任务引用同步；真正删除
+        # 对象前统一复查一次，避免计数漏加时误删仍被版本或任务使用的文件。
+        sources = (await collect_file_reference_sources(
+            self.db, [str(file.id)]
+        )).get(str(file.id)) or []
+        if sources:
+            logger.info(
+                "跳过仍被引用的文件早期清理: file_id=%s 引用来源=%s",
+                file.id,
+                ",".join(sources),
+            )
             return False
 
         now = utcnow()

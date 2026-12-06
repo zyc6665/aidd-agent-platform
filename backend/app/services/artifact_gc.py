@@ -34,6 +34,7 @@ from app.files.file_records import delete_stored_content
 from app.models.artifacts import ArtifactVersionFile
 from app.models.files import File, FileSourceType
 from app.models.tasks import TaskInput, TaskOutput
+from app.models.traceability import TaskInputSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +45,12 @@ DEFAULT_GC_BATCH_SIZE = 200
 
 
 async def _referenced_file_ids(db: AsyncSession, file_ids: list[str]) -> set[str]:
-    """返回这批 File 中「仍被任务输入/输出引用」的 id 集合。
+    """返回这批 File 中「仍被任务输入/输出/输入快照引用」的 id 集合。
 
     ``TaskInput.file_ids`` / ``TaskOutput.file_ids`` 是 JSON 数组，没有外键，
     数据库层拦不住 File 被删。用 ``CAST(json AS TEXT) LIKE '%"<id>"%'`` 而不是
-    ``json_each``，SQLite 与 PostgreSQL 都能跑。
+    ``json_each``，SQLite 与 PostgreSQL 都能跑。``TaskInputSnapshot.file_id``
+    是只追加的溯源列，也没有外键，必须单独做等值查询。
 
     这里刻意做成「整批一次查」而不是「每个文件两次查」：原实现每删一个文件都要
     发 2 条前导通配全表扫，一轮 200 个文件就是 400 次全表扫；改成每张表一次
@@ -72,6 +74,13 @@ async def _referenced_file_ids(db: AsyncSession, file_ids: list[str]) -> set[str
                 continue
             if f'"{file_id}"' in haystack:
                 referenced.add(file_id)
+
+    snapshot_rows = await db.execute(
+        select(TaskInputSnapshot.file_id).where(
+            TaskInputSnapshot.file_id.in_(wanted)
+        )
+    )
+    referenced.update(str(file_id) for (file_id,) in snapshot_rows.all())
     return referenced
 
 

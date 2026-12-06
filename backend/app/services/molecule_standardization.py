@@ -545,6 +545,7 @@ async def _persist_standard_artifact(
             )
         else:
             # Content dedup reused an existing version; drop the blobs we just wrote.
+            # 这些 File 行是本次刚创建、未被 attach 到任何版本的冗余副本，删除安全。
             for _, file_record, _ in stored:
                 await delete_stored_content(file_record)
                 await db.delete(file_record)
@@ -557,6 +558,7 @@ async def _persist_standard_artifact(
         )
         return str(artifact.id), str(version.id)
     except Exception:
+        # 异常路径未提交任何版本/引用；清理本次新写入的对象字节即可。
         for _, file_record, _ in stored:
             await delete_stored_content(file_record)
         raise

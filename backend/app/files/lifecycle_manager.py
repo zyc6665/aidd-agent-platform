@@ -18,6 +18,7 @@ from app.common.time import utcnow
 from app.models.artifacts import ArtifactVersionFile
 from app.models.files import File, FileAccessLog
 from app.models.tasks import TaskInput, TaskOutput
+from app.models.traceability import TaskInputSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,64 @@ def _as_id_list(value: Any) -> List[str]:
     if not isinstance(value, (list, tuple)):
         return []
     return [str(item) for item in value]
+
+
+async def collect_file_reference_sources(
+    db: AsyncSession, file_ids: List[str]
+) -> Dict[str, List[str]]:
+    """返回每个 ``file_id`` 仍被哪些表引用。
+
+    覆盖四张表：``ArtifactVersionFile``、``TaskInput.file_ids``、
+    ``TaskOutput.file_ids`` 与 ``TaskInputSnapshot.file_id``。后三者无外键
+    （JSON 数组或裸 ``String(36)``），数据库拦不住删除。JSON 列先用
+    ``CAST(json AS TEXT) LIKE`` 预筛，再在 Python 里按数组成员精确判定，避免
+    ``file-1`` 误命中 ``file-10`` 之类的子串；快照列则直接按列等值查询。
+
+    每张表只发一条 SQL（O(1) 往返），不随文件数量线性增长。软删清理与显式
+    删除共用同一份引用判定，避免两处规则漂移。
+    """
+    sources: Dict[str, List[str]] = {file_id: [] for file_id in file_ids}
+    if not file_ids:
+        return sources
+
+    rows = await db.execute(
+        select(ArtifactVersionFile.file_id).where(
+            ArtifactVersionFile.file_id.in_(file_ids)
+        )
+    )
+    for (file_id,) in rows.all():
+        key = str(file_id)
+        if key in sources and "ArtifactVersionFile" not in sources[key]:
+            sources[key].append("ArtifactVersionFile")
+
+    for model, label in ((TaskInput, "TaskInput"), (TaskOutput, "TaskOutput")):
+        predicates = [
+            cast(model.file_ids, Text).like(f'%"{file_id}"%')
+            for file_id in file_ids
+        ]
+        rows = await db.execute(
+            select(model.file_ids).where(or_(*predicates))
+        )
+        blobs = [_as_id_list(row[0]) for row in rows.all()]
+        for file_id in file_ids:
+            if label in sources[file_id]:
+                continue
+            if any(file_id in blob for blob in blobs):
+                sources[file_id].append(label)
+
+    # 快照是只追加的溯源记录，``file_id`` 为无外键的裸字符串；漏掉它会让
+    # 「任务已结束」的文件被删后仍留下指向空对象的快照。
+    snapshot_rows = await db.execute(
+        select(TaskInputSnapshot.file_id).where(
+            TaskInputSnapshot.file_id.in_(file_ids)
+        )
+    )
+    for (file_id,) in snapshot_rows.all():
+        key = str(file_id)
+        if key in sources and "TaskInputSnapshot" not in sources[key]:
+            sources[key].append("TaskInputSnapshot")
+
+    return sources
 
 
 @dataclass
@@ -417,45 +476,8 @@ class FileLifecycleManager:
     async def _collect_reference_sources(
         self, file_ids: List[str]
     ) -> Dict[str, List[str]]:
-        """返回每个 ``file_id`` 仍被哪些表引用。
-
-        覆盖三张表：``ArtifactVersionFile``、``TaskInput.file_ids``、
-        ``TaskOutput.file_ids``。后两者是 JSON 数组且无外键，数据库拦不住删除，
-        因此用 ``CAST(json AS TEXT) LIKE`` 预筛后，再在 Python 里按数组成员精确
-        判定，避免 ``file-1`` 误命中 ``file-10`` 之类的子串。
-
-        每张表只发一条 SQL（O(1) 往返），不随文件数量线性增长。
-        """
-        sources: Dict[str, List[str]] = {file_id: [] for file_id in file_ids}
-        if not file_ids:
-            return sources
-
-        rows = await self.db.execute(
-            select(ArtifactVersionFile.file_id).where(
-                ArtifactVersionFile.file_id.in_(file_ids)
-            )
-        )
-        for (file_id,) in rows.all():
-            key = str(file_id)
-            if key in sources and "ArtifactVersionFile" not in sources[key]:
-                sources[key].append("ArtifactVersionFile")
-
-        for model, label in ((TaskInput, "TaskInput"), (TaskOutput, "TaskOutput")):
-            predicates = [
-                cast(model.file_ids, Text).like(f'%"{file_id}"%')
-                for file_id in file_ids
-            ]
-            rows = await self.db.execute(
-                select(model.file_ids).where(or_(*predicates))
-            )
-            blobs = [_as_id_list(row[0]) for row in rows.all()]
-            for file_id in file_ids:
-                if label in sources[file_id]:
-                    continue
-                if any(file_id in blob for blob in blobs):
-                    sources[file_id].append(label)
-
-        return sources
+        """兼容旧调用：委托给模块级函数。"""
+        return await collect_file_reference_sources(self.db, file_ids)
 
     async def get_file_statistics(self) -> FileStatistics:
         """获取文件统计信息
@@ -638,6 +660,13 @@ class FileLifecycleManager:
         """
         cutoff = utcnow() - timedelta(days=older_than_days)
 
+        # TODO(Q-01c): 本方法当前没有调用方（死代码），且只删数据库行：不删对象
+        # 字节、不删 FileStatistics、也不复查引用。直接启用会留下孤儿 blob，并让
+        # TaskInput/TaskOutput/TaskInputSnapshot 指向已不存在的文件行。
+        # 启用前必须接入与 ``api/v1/files.py::_purge_soft_deleted_file`` 相同的守卫：
+        # 1) 对每个 files 行 ``SELECT ... FOR UPDATE``；
+        # 2) 在同一事务内用 ``collect_file_reference_sources`` 复查，命中则跳过；
+        # 3) 复查通过后再 delete_stored_content、删 statistics 行、删 files 行。
         result = await self.db.execute(
             select(File).where(
                 File.deleted_at != None,

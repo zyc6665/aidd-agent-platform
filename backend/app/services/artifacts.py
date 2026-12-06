@@ -143,6 +143,8 @@ async def create_artifact(
             except Exception:
                 await db.rollback()
                 if file_record is not None:
+                    # 本事务刚写入、尚未提交的 File 行随 rollback 消失，只可能被
+                    # 同一事务内的版本引用；回滚后已无任何引用，清对象安全。
                     await delete_stored_content(file_record)
                 raise
         return artifact
@@ -195,6 +197,7 @@ async def create_artifact(
         else:
             # Content-dedup hit: the version already points at a stored blob, so the
             # bytes we just wrote are redundant. Drop both the object and its row.
+            # 这个 File 行只在本事务创建、从未被任何版本/任务引用，删除安全。
             await delete_stored_content(file_record)
             await db.delete(file_record)
         setattr(artifact, "deduplicated", not created)
@@ -203,6 +206,7 @@ async def create_artifact(
     except Exception:
         await db.rollback()
         if file_record is not None:
+            # 回滚后本事务的 File 行/引用关系都不存在，仅剩可清理的对象字节。
             await delete_stored_content(file_record)
         raise
 
@@ -246,6 +250,7 @@ async def create_artifact_version(
                 except Exception:
                     await db.rollback()
                     if file_record is not None:
+                        # 仅清理本事务刚写入、回滚后无人引用的对象。
                         await delete_stored_content(file_record)
                     raise
             return artifact
@@ -284,6 +289,7 @@ async def create_artifact_version(
             )
         else:
             # Content-dedup hit: drop the redundant object and row.
+            # 本事务新写入、未被任何版本引用的冗余 File 行，删除安全。
             await delete_stored_content(file_record)
             await db.delete(file_record)
         setattr(artifact, "deduplicated", not created)
@@ -292,6 +298,7 @@ async def create_artifact_version(
     except Exception:
         await db.rollback()
         if file_record is not None:
+            # 同 upload 路径：回滚后只剩本事务创建的对象字节需要清理。
             await delete_stored_content(file_record)
         raise
 

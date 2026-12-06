@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional, List
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
@@ -34,31 +35,44 @@ logger = logging.getLogger(__name__)
 # 探针去抖状态：服务名 → 连续失败次数。
 # 进程内状态足够——健康检查本来就是「这个进程看到的最近几次结果」，
 # 多副本各自去抖没有一致性问题（每副本都会独立发现真故障）。
+#
+# /health 与 /ready 各用一份：编排层每 10~30 秒轮询 /ready，如果两者共享
+# 计数，ready 的成功会清掉 health 刚积累的失败、或 ready 的失败推进 health
+# 的计数，管理页看到的 degraded 演进就被探针请求本身带偏了。
 _probe_failure_streaks: dict[str, int] = {}
+_readiness_probe_failure_streaks: dict[str, int] = {}
 
 
-def _probe_failed(service: str) -> None:
+def _probe_state(state: dict[str, int] | None) -> dict[str, int]:
+    return _probe_failure_streaks if state is None else state
+
+
+def _probe_failed(service: str, state: dict[str, int] | None = None) -> None:
     """记录一次探活失败；调用方据返回值决定要不要对外报异常。"""
-    _probe_failure_streaks[service] = _probe_failure_streaks.get(service, 0) + 1
+    streaks = _probe_state(state)
+    streaks[service] = streaks.get(service, 0) + 1
 
 
-def _probe_succeeded(service: str) -> None:
-    _probe_failure_streaks.pop(service, None)
+def _probe_succeeded(service: str, state: dict[str, int] | None = None) -> None:
+    _probe_state(state).pop(service, None)
 
 
-def _probe_streak(service: str) -> int:
-    return _probe_failure_streaks.get(service, 0)
+def _probe_streak(service: str, state: dict[str, int] | None = None) -> int:
+    return _probe_state(state).get(service, 0)
 
 
-def _is_beyond_threshold(service: str) -> bool:
+def _is_beyond_threshold(
+    service: str, state: dict[str, int] | None = None
+) -> bool:
     """连续失败次数是否已达到「可以对外报异常」的门槛。"""
     threshold = max(1, int(getattr(settings, "HEALTH_CHECK_FAILURE_THRESHOLD", 1) or 1))
-    return _probe_streak(service) >= threshold
+    return _probe_streak(service, state) >= threshold
 
 
 def reset_health_probe_state_for_tests() -> None:
     """清空探针去抖状态（测试用）。"""
     _probe_failure_streaks.clear()
+    _readiness_probe_failure_streaks.clear()
 
 
 def _optional_float(value: object) -> float | None:
@@ -235,8 +249,13 @@ _PUBLIC_SERVICE_MESSAGES = {
 
 async def _collect_health_status(
     db: AsyncSession,
+    probe_state: dict[str, int] | None = None,
 ) -> tuple[str, List[ServiceStatus]]:
-    """运行内部健康检查，返回总体状态与含详细 message 的服务列表。"""
+    """运行内部健康检查，返回总体状态与含详细 message 的服务列表。
+
+    ``probe_state`` 指定去抖计数用的字典：``/health`` 传默认（模块级 health
+    计数），``/ready`` 传自己的计数，两类请求互不影响。
+    """
     services: List[ServiceStatus] = []
     overall_status = "healthy"
 
@@ -252,7 +271,7 @@ async def _collect_health_status(
         overall_status = "unhealthy"
 
     # 2. 检查缓存
-    cache_status = await _check_cache()
+    cache_status = await _check_cache(probe_state)
     services.append(cache_status)
     if cache_status.status != "healthy" and overall_status == "healthy":
         overall_status = "degraded"
@@ -331,6 +350,44 @@ async def health_check(db: AsyncSession = Depends(get_db)):
     )
 
 
+@router.get("/ready", summary="就绪探针")
+async def readiness_check(db: AsyncSession = Depends(get_db)):
+    """K8s readiness 探针：核心服务不可用时返回 503。
+
+    与 ``/health`` 的分工刻意分开：``/health`` 始终返回 200，供管理页展示
+    ``degraded``/``unhealthy`` 的明细；``/ready`` 只给编排层判定是否摘流量，
+    因此响应体仅含 ``status``，``unhealthy`` 时用 HTTP 503 表达。
+
+    复用同一份 ``_collect_health_status``，避免两套判定口径漂移；但去抖状态
+    用 ``_readiness_probe_failure_streaks`` 独立一份——编排层高频轮询本端点，
+    不能让 ready 的成功/失败改变 ``/health`` 的 degraded 演进。
+    探针清单改指向本端点属于 deploy/ 红区改动，需单独 PR。
+    """
+    overall_status, _services = await _collect_health_status(
+        db, _readiness_probe_failure_streaks
+    )
+    # 刻意让 degraded 也返回 200，这是**有代价的取舍**，必须写清楚：
+    #
+    # 实际映射（见 _collect_health_status）：db / schema 异常 → unhealthy（503）；
+    # cache、storage、tool_package、executor_gateway、celery 任一异常 → degraded（**仍 200**）。
+    # 也就是说 celery 无 worker 或 executor gateway 不可用时，Pod 仍被判为 Ready 并接流量，
+    # 此时用户提交的任务**必然失败**——这是已知窗口，不是"非核心依赖"那么简单。
+    #
+    # 为什么仍然返回 200：这三类依赖在部署初期/滚动更新时抖动频繁，一旦 503 会被编排层
+    # 反复摘流量与重启 Pod，把"局部依赖抖动"放大成"整服务不可用"。当前选择是把判据交给
+    # /health（管理页可见）与告警链路（Q-23/Q-27），而不是交给 kubelet 重启。
+    #
+    # 若要改成"核心依赖不可用即 503"，把 celery / executor_gateway 的分支从 degraded
+    # 改为 unhealthy 即可（一行判断），但需同步调整部署就绪探针与滚动更新策略。
+    http_status = 200 if overall_status in {"healthy", "degraded"} else 503
+    if http_status == 503:
+        logger.warning("就绪检查失败: status=%s", overall_status)
+    return JSONResponse(
+        status_code=http_status,
+        content={"status": overall_status},
+    )
+
+
 async def _check_database(db: AsyncSession) -> ServiceStatus:
     """检查数据库连接"""
     start = utcnow()
@@ -386,7 +443,7 @@ async def _check_database_schema(db: AsyncSession) -> ServiceStatus:
         )
 
 
-async def _check_cache() -> ServiceStatus:
+async def _check_cache(probe_state: dict[str, int] | None = None) -> ServiceStatus:
     """检查缓存服务
 
     单次超时不判异常：Redis 偶发抖动（连接复用、网络瞬时拥塞）会让探测失败一次，
@@ -409,30 +466,30 @@ async def _check_cache() -> ServiceStatus:
         latency = (utcnow() - start).total_seconds() * 1000
 
         if result == test_value:
-            _probe_succeeded("cache")
+            _probe_succeeded("cache", probe_state)
             return ServiceStatus(
                 name="cache",
                 status="healthy",
                 latency_ms=round(latency, 2),
                 message=f"缓存服务正常 ({settings.CACHE_BACKEND})",
             )
-        _probe_failed("cache")
-        if not _is_beyond_threshold("cache"):
+        _probe_failed("cache", probe_state)
+        if not _is_beyond_threshold("cache", probe_state):
             return ServiceStatus(
                 name="cache",
                 status="healthy",
                 latency_ms=round(latency, 2),
                 message=(
                     "缓存读写不一致（连续 "
-                    f"{_probe_streak('cache')} 次，未达判定阈值）"
+                    f"{_probe_streak('cache', probe_state)} 次，未达判定阈值）"
                 ),
             )
         return ServiceStatus(
             name="cache", status="unhealthy", message="缓存读写不一致"
         )
     except Exception as e:
-        _probe_failed("cache")
-        if _is_beyond_threshold("cache"):
+        _probe_failed("cache", probe_state)
+        if _is_beyond_threshold("cache", probe_state):
             return ServiceStatus(
                 name="cache", status="unhealthy", message=f"缓存服务异常: {str(e)}"
             )
@@ -440,7 +497,7 @@ async def _check_cache() -> ServiceStatus:
             name="cache",
             status="healthy",
             message=(
-                f"缓存最近一次探活失败（连续 {_probe_streak('cache')} 次），"
+                f"缓存最近一次探活失败（连续 {_probe_streak('cache', probe_state)} 次），"
                 f"未达判定阈值: {str(e)}"
             ),
         )
