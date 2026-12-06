@@ -23,7 +23,10 @@ import logging
 
 from app.common.time import utcnow
 from app.models.tasks import TaskStatus
-from app.tasks.attempts import clear_task_execution_control
+from app.tasks.attempts import (
+    clear_task_execution_control,
+    get_execution_attempt_id,
+)
 
 if TYPE_CHECKING:
     from app.models.tasks import Task
@@ -527,16 +530,68 @@ class TaskStateMachine:
         cls.transition(task, TaskStatus.CANCELED)
 
     @classmethod
-    def start(cls, task: "Task", progress_message: Optional[str] = None) -> None:
-        """开始执行任务
+    def start(
+        cls,
+        task: "Task",
+        progress_message: Optional[str] = None,
+        *,
+        attempt_id: Optional[str] = None,
+    ) -> None:
+        """开始执行任务；同一 attempt 的重复投递按「续接」处理。
+
+        Celery 开了 ``acks_late`` + ``reject_on_worker_lost``：worker 被
+        OOM/驱逐后同一条消息会被重投。此时任务在库里已经是 RUNNING、消息
+        携带的 attempt 也没变，若直接走转换表会被 ``RUNNING -> RUNNING``
+        拒绝；异常发生在执行主体之前，任务就永远停在「运行中」，排队巡检
+        （只捞 QUEUED）和记录对账（跳过任务仍 RUNNING 的行）都不会接手。
+
+        因此这里做前置判断：
+
+        - 已是 RUNNING 且 attempt 相同（或双方都没有 attempt，兼容旧任务）
+          → 视为续接，不改状态直接返回，让执行主体继续跑；
+        - 已是 RUNNING 但 attempt 不同（包括「任务有 attempt、消息没有」）
+          → 这条消息属于过期 attempt，调用方本应在 ``_is_current_attempt``
+          处丢弃；万一漏到这里就抛错，不能悄悄续接。``attempt_id is None``
+          绝不能无条件放行：那等于「不带 attempt 的迟到消息可以续接任何
+          RUNNING 任务」，并会在结尾无条件提交、覆盖新 attempt 的产物。
+
+        注意：这里只做前置判断，不把 ``RUNNING -> RUNNING`` 加进
+        ``TRANSITIONS``——那会让任何调用方都能绕过 attempt 校验原地重启。
 
         Args:
             task: 任务对象
             progress_message: 进度消息
+            attempt_id: 当前消息携带的执行 attempt；None 表示旧调用方
 
         Raises:
-            TaskStateError: 当任务无法开始执行时抛出
+            TaskStateError: 当任务无法开始执行、或 attempt 已过期时抛出
         """
+        current_status = (
+            TaskStatus(task.status) if isinstance(task.status, str) else task.status
+        )
+        if current_status == TaskStatus.RUNNING:
+            current_attempt = get_execution_attempt_id(task)
+            # 只有「双方都带 attempt 且相同」或「双方都没有 attempt（旧任务）」才算
+            # 同一尝试。绝不短路 ``attempt_id is None``：任务已有 attempt 时，不带
+            # attempt 的消息是过期消息，必须在这里失败（fail closed），否则它会
+            # 原地续接被新 attempt 接管的 RUNNING 任务。
+            attempt_matches = (
+                attempt_id == current_attempt
+                or (attempt_id is None and current_attempt is None)
+            )
+            if not attempt_matches:
+                raise TaskStateError(
+                    current_status,
+                    TaskStatus.RUNNING,
+                    task.id,
+                )
+            logger.debug(
+                "Task %s redelivered for the same attempt %s; resuming without "
+                "a RUNNING->RUNNING transition",
+                getattr(task, "id", None),
+                attempt_id or current_attempt or "<legacy>",
+            )
+            return
         cls.transition(task, TaskStatus.RUNNING, progress_message=progress_message)
 
     @classmethod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,14 @@ async def test_store_file_bytes_writes_storage_before_database_flush(
     class FakeSession:
         def __init__(self):
             self.records = []
+
+        @property
+        def no_autoflush(self):
+            return nullcontext()
+
+        async def get(self, model, ident):
+            # 显式 file_id 的 upsert 会先查一次；这里模拟「行还不存在」。
+            return None
 
         def add(self, record):
             self.records.append(record)
@@ -54,6 +63,13 @@ async def test_store_file_bytes_removes_storage_file_when_flush_fails(
     monkeypatch.setattr("app.files.storage_path.STORAGE_PATH", tmp_path / "storage")
 
     class FakeSession:
+        @property
+        def no_autoflush(self):
+            return nullcontext()
+
+        async def get(self, model, ident):
+            return None
+
         def add(self, record):
             self.record = record
 

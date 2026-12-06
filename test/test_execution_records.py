@@ -404,6 +404,107 @@ async def test_reconcile_running_execution_records_keeps_long_running_task():
 
 
 @pytest.mark.asyncio
+async def test_reconcile_running_execution_records_closes_expired_attempt():
+    """Q-06：任务已被新 attempt 接管，旧 attempt 的 running 记录必须收口。"""
+    from app.execution.records import reconcile_running_execution_records
+
+    now = datetime(2026, 9, 20, 12, 0, 0)
+    record = SimpleNamespace(
+        status="running",
+        request_snapshot={"task_id": "retried-task", "attempt_id": "attempt-old"},
+        error_message=None,
+        finished_at=None,
+        started_at=now - timedelta(days=30),
+    )
+
+    class FakeResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [record]
+
+    class FakeSession:
+        async def execute(self, statement):
+            return FakeResult()
+
+        async def get(self, model, task_id):
+            return SimpleNamespace(
+                status="RUNNING",
+                extra_data={"execution_attempt_id": "attempt-new"},
+                error_message=None,
+                finished_at=None,
+            )
+
+        async def flush(self):
+            return None
+
+    reconciled = await reconcile_running_execution_records(
+        FakeSession(),
+        now=now,
+        stale_after=timedelta(days=1),
+    )
+
+    assert reconciled == 1
+    assert record.status == "failed"
+    assert "过期" in (record.error_message or "")
+    assert record.finished_at == now
+
+
+@pytest.mark.asyncio
+async def test_start_task_execution_record_reuses_same_attempt_record():
+    """重复投递不新建第二条执行记录（产物/记录都按 attempt 幂等）。"""
+    from app.execution.records import (
+        start_task_execution_record,
+        task_execution_record_id,
+    )
+
+    existing = SimpleNamespace(id="record-existing")
+
+    class FakeSession:
+        def __init__(self):
+            self.added = []
+
+        async def execute(self, statement):
+            class FakeResult:
+                def scalar_one_or_none(self):
+                    return "package-version-1"
+
+            return FakeResult()
+
+        async def scalar(self, statement):
+            return existing
+
+        def add(self, record):
+            self.added.append(record)
+
+        async def flush(self):
+            return None
+
+    task = SimpleNamespace(
+        id="task-1",
+        tool_id="tool-1",
+        user_id="user-1",
+        extra_data={"project_id": "project-1"},
+    )
+    session = FakeSession()
+
+    record = await start_task_execution_record(
+        session,
+        task=task,
+        tool_slug="remote-tool",
+        tool_version_id="tool-version-1",
+        tool_version="1.0.0",
+        tool_type="k8s_job",
+        attempt_id="attempt-1",
+    )
+
+    assert record is existing
+    assert session.added == []
+    assert task_execution_record_id(task) == "record-existing"
+
+
+@pytest.mark.asyncio
 async def test_reconcile_running_execution_records_skips_locked_rows():
     from app.execution.records import reconcile_running_execution_records
 
@@ -435,30 +536,111 @@ async def test_reconcile_running_execution_records_skips_locked_rows():
 
 @pytest.mark.asyncio
 async def test_reconcile_query_filters_healthy_running_tasks_before_batch_limit():
-    from sqlalchemy.dialects import sqlite
+    """健康长任务不能把 batch 限额吃光，否则 attempt 孤儿永远轮不到。
 
+    这里不再断言 SQL 文本，而是造真实行跑一遍巡检：两条 attempt 一致的
+    健康 RUNNING 记录比孤儿更早开始（`started_at` 升序会先选中它们），
+    batch_size=2 时如果不把「attempt 不一致」下推到 WHERE，孤儿一条都不会
+    被收口。断言孤儿收口、健康记录原样保留。
+    """
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import StaticPool
+
+    import app.models  # noqa: F401  注册全部表，保证 FK 目标存在
+    from app.database.base import Base
     from app.execution.records import reconcile_running_execution_records
+    from app.models.executions import ExecutionRecord
+    from app.models.tasks import Task
 
-    statement = None
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
 
-    class FakeResult:
-        def scalars(self):
-            return self
+    now = datetime(2026, 9, 20, 12, 0, 0)
 
-        def all(self):
-            return []
+    async with session_factory() as db:
+        db.add_all(
+            [
+                Task(
+                    id="healthy-task-1",
+                    user_id="user-1",
+                    tool_id="tool-1",
+                    tool_version_id="version-1",
+                    status="RUNNING",
+                    extra_data={"execution_attempt_id": "attempt-1"},
+                ),
+                Task(
+                    id="healthy-task-2",
+                    user_id="user-1",
+                    tool_id="tool-1",
+                    tool_version_id="version-1",
+                    status="RUNNING",
+                    extra_data={"execution_attempt_id": "attempt-2"},
+                ),
+                Task(
+                    id="retried-task",
+                    user_id="user-1",
+                    tool_id="tool-1",
+                    tool_version_id="version-1",
+                    status="RUNNING",
+                    extra_data={"execution_attempt_id": "attempt-new"},
+                ),
+            ]
+        )
+        for index, (record_id, task_id, attempt_id, started_at) in enumerate(
+            [
+                ("record-healthy-1", "healthy-task-1", "attempt-1", now - timedelta(days=3)),
+                ("record-healthy-2", "healthy-task-2", "attempt-2", now - timedelta(days=2)),
+                ("record-orphan", "retried-task", "attempt-old", now - timedelta(hours=1)),
+            ]
+        ):
+            db.add(
+                ExecutionRecord(
+                    id=record_id,
+                    project_id="project-1",
+                    requested_by="user-1",
+                    task_id=task_id,
+                    tool_package_version_id="package-version-1",
+                    adapter_type="k8s_job",
+                    idempotency_key=f"task:{task_id}:attempt:{attempt_id}",
+                    status="running",
+                    request_snapshot={"task_id": task_id, "attempt_id": attempt_id},
+                    started_at=started_at,
+                )
+            )
+        await db.commit()
 
-    class FakeSession:
-        async def execute(self, candidate):
-            nonlocal statement
-            statement = candidate
-            return FakeResult()
+    async with session_factory() as db:
+        reconciled = await reconcile_running_execution_records(
+            db,
+            now=now,
+            stale_after=timedelta(days=1),
+            batch_size=2,
+        )
+        await db.commit()
 
-    await reconcile_running_execution_records(FakeSession(), batch_size=10)
+    assert reconciled == 1
 
-    sql = str(statement.compile(dialect=sqlite.dialect()))
-    assert "LEFT OUTER JOIN tasks" in sql
-    assert "tasks.status !=" in sql
+    async with session_factory() as db:
+        records = {
+            record.id: record
+            for record in (await db.scalars(select(ExecutionRecord))).all()
+        }
+
+    assert records["record-orphan"].status == "failed"
+    assert "过期" in (records["record-orphan"].error_message or "")
+    assert records["record-healthy-1"].status == "running"
+    assert records["record-healthy-2"].status == "running"
+
+    await engine.dispose()
 
 
 def test_running_records_query_locks_only_the_execution_record_table():

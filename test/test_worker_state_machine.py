@@ -130,6 +130,61 @@ class TestStateMachineTransitions:
         with pytest.raises(TaskStateError):
             TaskStateMachine.start(task)
 
+    def test_running_same_attempt_redelivery_resumes_without_transition(self):
+        """Q-06：worker 崩溃后消息重投，同 attempt 的 RUNNING 任务是续接。"""
+        task = _make_task(TaskStatus.RUNNING)
+        task.started_at = datetime(2024, 1, 1, 12, 0, 0)
+        task.extra_data = {"execution_attempt_id": "attempt-1"}
+
+        TaskStateMachine.start(task, attempt_id="attempt-1")
+
+        assert task.status == TaskStatus.RUNNING.value
+        # 续接不改写开始时间，也不产生终态
+        assert task.started_at == datetime(2024, 1, 1, 12, 0, 0)
+        assert task.finished_at is None
+        # 转换表本身仍不允许 RUNNING -> RUNNING，避免任何调用方绕过 attempt 校验
+        assert TaskStatus.RUNNING not in TaskStateMachine.TRANSITIONS[TaskStatus.RUNNING]
+
+    def test_running_task_with_attempt_rejects_message_without_attempt(self):
+        """任务已有 attempt-2，投来一条 attempt=None 的 RUNNING 消息必须被拒绝。
+
+        ``attempt_id is None`` 不是「跳过校验」的同义词：任务被新 attempt 接管后，
+        不带 attempt 的迟到消息若被放行，会原地续接并在结尾无条件提交、覆盖新
+        attempt 的产物。反向验证：把实现改回 ``attempt_id is None or ...`` 时本用例
+        必须变红（不再抛 TaskStateError）。
+        """
+        task = _make_task(TaskStatus.RUNNING)
+        task.extra_data = {"execution_attempt_id": "attempt-2"}
+
+        with pytest.raises(TaskStateError):
+            TaskStateMachine.start(task, attempt_id=None)
+
+        # 状态没有被这条消息改动
+        assert task.status == TaskStatus.RUNNING.value
+
+    def test_running_task_without_attempt_rejects_message_with_attempt(self):
+        """任务没有 attempt、消息却带 attempt：来源不一致，同样拒绝。
+
+        新消息只可能由 ``dispatch_tool_task`` 产生，而它在入队前一定已把 attempt
+        写进任务行；任务行没有 attempt 说明是旧任务/异常数据，不能凭一条带
+        attempt 的消息就续接。
+        """
+        task = _make_task(TaskStatus.RUNNING)
+        task.extra_data = {}
+
+        with pytest.raises(TaskStateError):
+            TaskStateMachine.start(task, attempt_id="attempt-1")
+
+        assert task.status == TaskStatus.RUNNING.value
+
+    def test_running_foreign_attempt_is_rejected(self):
+        """任务已被新 attempt 接管时，旧 attempt 的迟到消息必须被拒绝。"""
+        task = _make_task(TaskStatus.RUNNING)
+        task.extra_data = {"execution_attempt_id": "attempt-new"}
+
+        with pytest.raises(TaskStateError):
+            TaskStateMachine.start(task, attempt_id="attempt-old")
+
     def test_update_progress_only_when_running(self):
         task = _make_task(TaskStatus.RUNNING)
         TaskStateMachine.update_progress(task, 50.0, "halfway")

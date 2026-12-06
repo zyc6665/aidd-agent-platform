@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import logging
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.task_context import task_extra_data, task_project_id
@@ -265,18 +265,51 @@ async def touch_task_execution_record_best_effort(
         )
 
 
-def running_records_query(*, batch_size: int = 100):
-    """巡检要认领的「执行记录仍在 running，但任务已经不是 RUNNING」的行。
+def _task_attempt_expression():
+    """Task 侧当前执行 attempt（JSON 字段，可能为 NULL：旧任务没有）。"""
+    from app.tasks.attempts import EXECUTION_ATTEMPT_KEY
 
-    单独抽成函数是为了让测试能把语句编译到 PostgreSQL 方言上——这条语句只有在
-    PG 上才会暴露 `FOR UPDATE` 与外连接的问题，SQLite 一律忽略 `FOR UPDATE`。
+    return Task.extra_data[EXECUTION_ATTEMPT_KEY].as_string()
+
+
+def _record_attempt_expression():
+    """执行记录侧创建时写入的 attempt（旧记录可能没有）。"""
+    return ExecutionRecord.request_snapshot["attempt_id"].as_string()
+
+
+def running_records_query(*, batch_size: int = 100):
+    """巡检要认领的「执行记录仍在 running、但关联任务已不该由它代表」的行。
+
+    两类行：
+
+    1. 关联任务已不是 RUNNING（或任务已不存在）——原有口径；
+    2. 关联任务仍是 RUNNING，但记录的 attempt 与任务当前的
+       ``execution_attempt_id`` 不一致。这说明任务已被一次显式重试接管，
+       旧 attempt 的 running 记录是孤儿，必须收口，否则永远停在 running。
+       两边任一 attempt 缺失时按「健康长任务」处理（老数据没有 attempt，
+       不能凭年龄/缺失就判死）。
+
+    筛选放在 SQL 里而不是 Python 里：否则一批健康的长任务会把 batch 限额
+    吃完，孤儿行永远轮不到。单独抽成函数是为了让测试能把语句编译到
+    PostgreSQL 方言上——这条语句只有在 PG 上才会暴露 `FOR UPDATE` 与外连接
+    的问题，SQLite 一律忽略 `FOR UPDATE`。
     """
+    task_attempt = _task_attempt_expression()
+    record_attempt = _record_attempt_expression()
     return (
         select(ExecutionRecord)
         .outerjoin(Task, Task.id == ExecutionRecord.task_id)
         .where(
             ExecutionRecord.status == "running",
-            or_(Task.id.is_(None), Task.status != "RUNNING"),
+            or_(
+                Task.id.is_(None),
+                Task.status != "RUNNING",
+                and_(
+                    task_attempt.is_not(None),
+                    record_attempt.is_not(None),
+                    task_attempt != record_attempt,
+                ),
+            ),
         )
         .order_by(ExecutionRecord.started_at.asc())
         # `of=ExecutionRecord` 不是可选项：这里带 LEFT OUTER JOIN，
@@ -346,7 +379,16 @@ async def reconcile_running_execution_records(
             continue
 
         if str(getattr(task.status, "value", task.status)) == "RUNNING":
-            # 没有心跳字段时不能仅凭年龄否定正常长任务。
+            # 没有心跳字段时不能仅凭年龄否定正常长任务；但 attempt 已被
+            # 新一次执行接管时，这条记录确定是孤儿，直接收口。
+            if _record_attempt_expired(record, task):
+                _finish_reconciled_record(
+                    record,
+                    status="failed",
+                    error_message="执行尝试已过期：任务已由新的 attempt 接管",
+                    finished_at=current_time,
+                )
+                reconciled_count += 1
             continue
 
         record_started_at = getattr(record, "started_at", None) or getattr(
@@ -366,6 +408,29 @@ async def reconcile_running_execution_records(
     if reconciled_count:
         await db.flush()
     return reconciled_count
+
+
+def _record_attempt_expired(record: Any, task: Any) -> bool:
+    """记录属于旧 attempt、且任务已被新 attempt 接管时返回 True。
+
+    两边任一 side 没有 attempt 时返回 False：旧数据不能仅凭缺失就判死，
+    正常长任务必须继续留着。
+    """
+    from app.tasks.attempts import EXECUTION_ATTEMPT_KEY
+
+    snapshot = getattr(record, "request_snapshot", None)
+    record_attempt = (
+        snapshot.get("attempt_id") if isinstance(snapshot, Mapping) else None
+    )
+    extra_data = getattr(task, "extra_data", None)
+    task_attempt = (
+        extra_data.get(EXECUTION_ATTEMPT_KEY)
+        if isinstance(extra_data, Mapping)
+        else None
+    )
+    if not record_attempt or not task_attempt:
+        return False
+    return str(record_attempt) != str(task_attempt)
 
 
 def _record_task_id(record: Any) -> str | None:

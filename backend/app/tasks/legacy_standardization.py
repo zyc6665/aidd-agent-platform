@@ -17,6 +17,7 @@ from app.execution.standard_contracts import RESULT_VERSION, is_supported_result
 from app.files.content import read_file_bytes
 from app.files.writer import store_file_bytes
 from app.models.files import File as FileModel, FileSourceType
+from app.tasks.attempts import attempt_output_file_id
 from app.tool_packages.config_resolver import tool_package_manifest_data
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ async def append_legacy_standard_result(
             output_file_ids=output_file_ids,
             source_task_id=source_task_id,
             tool_version_config=tool_version_config,
+            task=task,
         )
     elif _declares_standard_output(tool_version_config, "affinity", "molecule_table@1"):
         standard_result = await _legacy_msign_result(
@@ -55,6 +57,7 @@ async def append_legacy_standard_result(
             output_result=output_result,
             output_file_ids=output_file_ids,
             source_task_id=source_task_id,
+            task=task,
         )
     if standard_result is None:
         return output_result
@@ -244,6 +247,7 @@ async def _legacy_molp_pc_result(
     output_file_ids: list[str],
     source_task_id: str,
     tool_version_config: dict[str, Any],
+    task: Any | None = None,
 ) -> dict[str, Any] | None:
     legacy = output_result.get("result")
     if not isinstance(legacy, dict):
@@ -273,6 +277,7 @@ async def _legacy_molp_pc_result(
     metadata.update(scientific_metadata)
     metadata_ref = await _persist_generated_output_file(
         db,
+        task=task,
         output_file_ids=output_file_ids,
         seed_records=file_records,
         relative_path="artifacts/properties/metadata.json",
@@ -289,6 +294,7 @@ async def _legacy_molp_pc_result(
     )
     report_ref = await _persist_generated_output_file(
         db,
+        task=task,
         output_file_ids=output_file_ids,
         seed_records=file_records,
         relative_path="reports/report.json",
@@ -412,6 +418,7 @@ async def _legacy_msign_result(
     output_result: dict[str, Any],
     output_file_ids: list[str],
     source_task_id: str,
+    task: Any | None = None,
 ) -> dict[str, Any] | None:
     legacy = output_result.get("result")
     if not isinstance(legacy, dict):
@@ -428,6 +435,7 @@ async def _legacy_msign_result(
     table_content = _affinity_csv_content(row)
     table_ref = await _persist_generated_output_file(
         db,
+        task=task,
         output_file_ids=output_file_ids,
         seed_records=file_records,
         relative_path="artifacts/affinity/msign_affinity.csv",
@@ -447,6 +455,7 @@ async def _legacy_msign_result(
     }
     metadata_ref = await _persist_generated_output_file(
         db,
+        task=task,
         output_file_ids=output_file_ids,
         seed_records=file_records,
         relative_path="artifacts/affinity/metadata.json",
@@ -550,6 +559,7 @@ def _lookup_file_record(file_records: dict[str, FileModel], relative_path: str) 
 async def _persist_generated_output_file(
     db: AsyncSession,
     *,
+    task: Any | None,
     output_file_ids: list[str],
     seed_records: dict[str, FileModel],
     relative_path: str,
@@ -563,6 +573,9 @@ async def _persist_generated_output_file(
     filename = relative_path.replace("/", "__")
     record = await store_file_bytes(
         db,
+        # 与执行器产物同一派生规则：同 attempt 重投时覆盖同一存储对象，
+        # 不额外留下第二份物理文件（issue #315）。
+        file_id=attempt_output_file_id(task, relative_path),
         content=content,
         filename=filename,
         content_type=content_type,

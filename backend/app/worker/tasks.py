@@ -187,7 +187,16 @@ def _stale_task_result(task) -> Dict[str, Any]:
 
 
 def _is_current_attempt(task, attempt_id: str | None) -> bool:
-    return attempt_id is None or get_execution_attempt_id(task) == attempt_id
+    """判断消息携带的 attempt 是否仍是任务的当前 attempt。
+
+    ``attempt_id is None`` 不能无条件放行：只有任务本身也没有 attempt 的旧任务
+    才允许执行。任务已有 attempt 时，不带 attempt 的迟到消息属于过期消息，
+    必须按 stale 丢弃，否则它会原地覆盖新 attempt 的产物。
+    """
+    current_attempt = get_execution_attempt_id(task)
+    return attempt_id == current_attempt or (
+        attempt_id is None and current_attempt is None
+    )
 
 
 async def _reschedule_after_resource_wait(
@@ -409,11 +418,16 @@ async def _execute_tool_task_impl_inner(
             raise ValueError(f"任务不存在: {task_id}")
 
         if not _is_current_attempt(task, attempt_id):
-            await release_task_resource_reservation(
-                task,
-                reason="stale_attempt",
-                attempt_id=attempt_id,
-            )
+            # 不带 attempt 的消息没有属于自己的 reservation（dispatch 始终按
+            # ``{task_id}:{attempt_id}`` 申请租约）。此时若按 attempt_id=None
+            # 调用释放，会误放当前 attempt 的租约，因此只对带 attempt 的过期
+            # 消息做释放。
+            if attempt_id is not None:
+                await release_task_resource_reservation(
+                    task,
+                    reason="stale_attempt",
+                    attempt_id=attempt_id,
+                )
             logger.info("任务 %s 的 attempt 已过期，跳过执行", task_id)
             return _stale_task_result(task)
 
@@ -427,9 +441,15 @@ async def _execute_tool_task_impl_inner(
             logger.info("任务 %s 已取消，跳过排队消息", task_id)
             return _canceled_task_result()
 
-        # 更新状态为运行中（QUEUED/PENDING 均可开始执行）
+        # 更新状态为运行中（QUEUED/PENDING 均可开始执行）。
+        # 传入 attempt_id 让状态机区分「同一 attempt 的重复投递（worker 崩溃后
+        # 消息重投）→ 续接」与「过期 attempt 的迟到消息 → 拒绝」。
         previous_status = task.status
-        TaskStateMachine.start(task, progress_message="任务开始执行")
+        TaskStateMachine.start(
+            task,
+            progress_message="任务开始执行",
+            attempt_id=attempt_id,
+        )
 
         # 添加日志
         log = TaskLog(

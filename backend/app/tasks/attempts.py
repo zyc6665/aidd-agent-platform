@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,9 +23,29 @@ def new_execution_attempt_id() -> str:
 
 
 def get_execution_attempt_id(task: Any) -> str | None:
-    extra_data = task.extra_data if isinstance(task.extra_data, dict) else {}
+    extra_data = getattr(task, "extra_data", None)
+    if not isinstance(extra_data, dict):
+        return None
     value = extra_data.get(EXECUTION_ATTEMPT_KEY)
     return value if isinstance(value, str) and value else None
+
+
+def attempt_output_file_id(task: Any, relative_path: str, occurrence: int = 0) -> str:
+    """派生「当前任务 + 当前 attempt」下某个产物的确定性 File id。
+
+    worker 可能在执行器写完文件、任务事务提交前丢失，随后同一条 Celery 消息
+    重投、同一 attempt 从 RUNNING 续接并再次执行。随机 id 会让第二次执行再写
+    一份内容相同的物理文件（库中仍只有一条记录），重投因此不幂等。把 id 绑定到
+    ``(task_id, attempt_id, relative_path, occurrence)`` 后，重投会覆盖同一个
+    存储对象；不同 attempt 仍然各自独立。
+
+    执行器产物与后处理产物（分子评分、legacy 标准化）必须共用这一套派生规则，
+    否则同一类产物会在两条路径上得出不同的 id。
+    """
+    task_id = str(getattr(task, "id", "") or "unknown-task")
+    attempt_id = get_execution_attempt_id(task) or "no-attempt"
+    seed = f"{task_id}:{attempt_id}:{relative_path}:{occurrence}"
+    return str(uuid5(NAMESPACE_URL, seed))
 
 
 def set_execution_attempt_id(task: Any, attempt_id: str) -> None:
@@ -120,11 +140,12 @@ async def commit_current_attempt(
     attempt_id: str | None,
     expected_status: TaskStatus | str,
 ) -> bool:
-    """仅在当前执行 attempt 仍有效时提交任务变更。"""
-    if attempt_id is None:
-        await db.commit()
-        return True
+    """仅在当前执行 attempt 仍有效时提交任务变更。
 
+    ``attempt_id is None`` 不再是无条件直通：旧任务（任务本身也没有 attempt）
+    仍可提交，但一旦任务已被新 attempt 接管，不带 attempt 的迟到消息必须在
+    WHERE 里被挡下（rowcount=0），否则它会原地覆盖新 attempt 的产物。
+    """
     expected_status_value = (
         expected_status.value
         if isinstance(expected_status, TaskStatus)
@@ -145,13 +166,20 @@ async def commit_current_attempt(
         "extra_data": task.extra_data,
     }
 
+    current_attempt_expression = Task.extra_data[EXECUTION_ATTEMPT_KEY].as_string()
+    attempt_guard = (
+        current_attempt_expression.is_(None)
+        if attempt_id is None
+        else current_attempt_expression == attempt_id
+    )
+
     with db.no_autoflush:
         result = await db.execute(
             update(Task)
             .where(
                 Task.id == task.id,
                 Task.status == expected_status_value,
-                Task.extra_data[EXECUTION_ATTEMPT_KEY].as_string() == attempt_id,
+                attempt_guard,
             )
             .values(**task_values)
             .execution_options(synchronize_session=False)

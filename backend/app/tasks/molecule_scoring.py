@@ -29,6 +29,7 @@ from app.files.content import ensure_local_file, read_file_bytes
 from app.models.files import File as FileModel, FileSourceType
 from app.models.tasks import Task, TaskInput
 from app.models.tools import Tool, ToolVersion
+from app.tasks.attempts import attempt_output_file_id
 from app.files.writer import store_file_bytes
 
 logger = logging.getLogger(__name__)
@@ -515,6 +516,9 @@ async def _store_artifact(
 
     return await store_file_bytes(
         db,
+        # 与执行器产物同一派生规则：同 attempt 重投时覆盖同一存储对象，
+        # 不额外留下第二份物理文件（issue #315）。
+        file_id=attempt_output_file_id(task, relative_path),
         content=content,
         filename=filename,
         content_type=content_type,
