@@ -2312,6 +2312,7 @@ export default {
       viewTask: '查看任务',
       saveToSet: '保存至候选集合',
       loadFailed: '结果加载失败，请稍后重试',
+      loadFailedHint: '任务可能已被删除、不存在，或当前账号无权访问；也可能是服务暂时不可用。',
       statusLabel: '任务状态',
       taskFailed: '任务执行失败',
       inlinePreview: {

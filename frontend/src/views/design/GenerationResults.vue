@@ -23,10 +23,11 @@
       type="error"
       show-icon
       :message="t('design.results.loadFailed')"
+      :description="t('design.results.loadFailedHint')"
       data-testid="results-load-error"
     />
 
-    <section v-if="!isTerminal" class="results-progress" data-testid="results-progress">
+    <section v-if="!isTerminal && !loadError" class="results-progress" data-testid="results-progress">
       <a-progress :percent="progressPercent" status="active" />
       <p class="results-progress__text">
         {{ t('design.results.statusLabel') }}：{{ statusText }}
@@ -741,6 +742,7 @@
 <script setup lang="ts">
   import { copyToClipboard } from '@/utils/clipboard'
   import { formatNumber } from '@/domain/common/format'
+  import { isAxiosError } from 'axios'
   import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
   import { useRoute, useRouter } from 'vue-router'
   import { message } from 'ant-design-vue'
@@ -898,6 +900,25 @@
 
   let stream: TaskEventStreamHandle | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
+
+  /** 任务详情轮询连续失败上限：5s 一次，连续 6 次（约 30s）拿不到状态就停止追踪。 */
+  const POLL_MAX_CONSECUTIVE_FAILURES = 6
+  /** 结果接口连续失败上限：初次请求 + 6 次重试，共 7 次后进入错误态并停止请求。 */
+  const RESULT_MAX_CONSECUTIVE_FAILURES = 7
+  // 两个预算必须分开：任务终态只代表「状态可查」，不代表「结果可取」。任务详情
+  // 轮询成功会重置 pollFailureCount，但结果接口的失败预算不能因此清零，否则
+  // 「任务已终结 + 结果接口持续 500」会在每次轮询命中终态时重新获得重试次数。
+  let pollFailureCount = 0
+  let resultFailureCount = 0
+
+  /** 404/403 是终态：任务不存在/被删或当前账号无权访问，重试和轮询都不会恢复。 */
+  function isTerminalHttpError(error: unknown): boolean {
+    if (!isAxiosError(error)) {
+      return false
+    }
+    const status = error.response?.status
+    return status === 403 || status === 404
+  }
 
   const isTerminal = computed(() => (status.value ? isTaskTerminalStatus(status.value) : false))
   // `timeout` 属于 failureStatuses；`rejected` 是「没让跑」的终态，同样不能当作成功展示或允许保存。
@@ -1807,6 +1828,8 @@
         getDesignGenerationResult(taskId.value),
         getTaskDetail(taskId.value).catch(() => null),
       ])
+      // 只有结果确实取回才清零重试预算；任务终态不代表结果可加载。
+      resultFailureCount = 0
       detail.value = result
       if (taskResponse) {
         taskDetail.value = taskResponse.data
@@ -1821,8 +1844,21 @@
       if (result.status === 'success') {
         await Promise.all([loadTable(result), taskResponse ? Promise.resolve() : loadViewerTask()])
       }
-    } catch {
-      // 结果尚未生成时后端可能返回 404，转为追踪任务状态。
+    } catch (error) {
+      // 404/403 是终态（任务被删或无权访问），继续轮询只会留下无限进度条；
+      // 其余按瞬时错误处理，继续追踪任务状态。
+      if (isTerminalHttpError(error)) {
+        loadError.value = true
+        stopTracking()
+        return
+      }
+      // 结果接口自身的失败预算：达到上限就停，不能再借「任务终态 → 重启轮询」无限重试。
+      resultFailureCount += 1
+      if (resultFailureCount >= RESULT_MAX_CONSECUTIVE_FAILURES) {
+        loadError.value = true
+        stopTracking()
+        return
+      }
       void loadViewerTask()
       startTracking()
     }
@@ -1882,6 +1918,8 @@
     if (stream || pollTimer) {
       return
     }
+    // 只重置任务详情轮询预算；结果加载预算由 resultFailureCount 独立管理。
+    pollFailureCount = 0
     stream = openTaskEventStream(taskId.value, {
       onSnapshot: applyProgress,
       onStatus: applyProgress,
@@ -1903,6 +1941,7 @@
     pollTimer = setInterval(async () => {
       try {
         const response = await getTaskDetail(taskId.value)
+        pollFailureCount = 0
         taskDetail.value = response.data
         progressPercent.value = Math.max(0, Math.min(100, Math.round(response.data.progress ?? 0)))
         progressMessage.value = response.data.progress_message ?? null
@@ -1911,8 +1950,18 @@
           stopTracking()
           await loadResult()
         }
-      } catch {
-        // 轮询失败时继续等待下一次。
+      } catch (error) {
+        // 任务被删/无权限时立即停止；网络或 5xx 抖动允许重试，但连续失败达到上限后停止追踪。
+        if (isTerminalHttpError(error)) {
+          loadError.value = true
+          stopTracking()
+          return
+        }
+        pollFailureCount += 1
+        if (pollFailureCount >= POLL_MAX_CONSECUTIVE_FAILURES) {
+          loadError.value = true
+          stopTracking()
+        }
       }
     }, 5000)
   }

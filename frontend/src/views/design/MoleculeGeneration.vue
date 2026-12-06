@@ -728,8 +728,8 @@
       if (!fragmentSequence.isCurrent(seq)) return false
       const prepared = await parseAndNormalizeLigandUpload(file, text, { convertNonSdfToSdf: false })
       if (!fragmentSequence.isCurrent(seq)) return false
-      if (!prepared || (!prepared.molecule && /V3000/i.test(text))) {
-        fragmentError.value = /V3000/i.test(text)
+      if (!prepared || (!prepared.molecule && /\bV3000\b/i.test(text))) {
+        fragmentError.value = /\bV3000\b/i.test(text)
           ? 'design.molecule.fragmentV3000Unsupported'
           : 'design.molecule.fragmentUnreadable'
         return false

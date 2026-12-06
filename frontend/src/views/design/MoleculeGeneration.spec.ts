@@ -281,6 +281,23 @@ describe('MoleculeGeneration', () => {
     }))
   })
 
+  it('reports unsupported V3000 fragments with a dedicated hint, while V2000 keeps working', async () => {
+    await selectModel(LDDM)
+    await get('molecule-mode-fragment').trigger('click')
+    // 缺原子块的 V3000 结构：片段编辑器解析不了，应提示「V3000 不支持」而不是静默放行。
+    const v3000 = structureFile('ligand-v3000.sdf', [
+      'V3000 fragment', '  Test', '', '  0  0  0     0  0            999 V3000',
+      'M  V30 BEGIN CTAB', 'M  V30 COUNTS 3 2 0 0 0', 'M  V30 END CTAB', 'M  END', '$$$$'
+    ].join('\r\n'))
+    await chooseFragment(v3000)
+    expect(get('molecule-fragment-required').text()).toBe('design.molecule.fragmentV3000Unsupported')
+
+    // V2000 不含 V3000 标记，必须继续走正常解析路径。
+    await chooseFragment(structureFile('ligand-v2000.sdf', `${molBlock}\r\n$$$$\r\n`))
+    expect(get('molecule-fragment-preview').text()).toBe('design.molecule.fragmentAtomCount:2:1')
+    expect(hidden('molecule-fragment-required')).toBe(true)
+  })
+
   it('wraps MOL as SDF in fragment mode cleanly', async () => {
     await selectModel(LDDM)
     await get('molecule-mode-fragment').trigger('click')

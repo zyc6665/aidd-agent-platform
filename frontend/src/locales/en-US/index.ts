@@ -2333,6 +2333,7 @@ export default {
       viewTask: 'View task',
       saveToSet: 'Save to candidate set',
       loadFailed: 'Failed to load results. Please try again later.',
+      loadFailedHint: 'The task may have been deleted, does not exist, or your account has no access; the service may also be temporarily unavailable.',
       statusLabel: 'Task status',
       taskFailed: 'Task execution failed',
       inlinePreview: {
