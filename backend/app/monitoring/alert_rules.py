@@ -1319,21 +1319,40 @@ async def check_task_failure_rate() -> float:
         return failed / total
 
 
-async def check_gpu_temperature() -> float:
-    """检查GPU最高温度
+async def check_gpu_temperature() -> Optional[float]:
+    """检查 GPU 最高温度。
 
     Returns:
-        float: 最高温度
+        ``float``：各卡最高温度；**无 GPU 或取不到读数时返回 ``None``**。
+
+    为什么返回 ``None`` 而不是 ``0.0``：``0.0`` 是"假 0"——它会让
+    ``gpu_temperature`` 规则拿到一个"看起来很凉快"的读数，既掩盖了
+    "没有 GPU 可读"这个事实，又会让采集健康度把它记成一次成功读取。
+    ``None`` 表示"无数据"，由 ``check_rule`` 的 ``value is None`` 分支
+    跳过即可（不告警也不误报恢复）。
+
+    另注：``GPUDetector.get_all_gpu_stats()`` 是**同步方法**（``get_gpu_stats``
+    还要显式传 ``gpu_index``），原实现 ``await detector.get_gpu_stats()``
+    会必然抛 ``TypeError`` 并被 ``get_metric_value`` 吞成 provider_error，
+    导致所有部署在接入周期巡检后永久报 ``metric_provider_error``。
     """
     from app.gpu.detector import get_gpu_detector
 
     detector = get_gpu_detector()
-    stats = await detector.get_gpu_stats()
+    stats = await asyncio.to_thread(detector.get_all_gpu_stats)
 
     if not stats:
-        return 0.0
+        return None
 
-    return max(s.temperature for s in stats)
+    temperatures = [
+        float(stat.temperature_celsius)
+        for stat in stats
+        if getattr(stat, "temperature_celsius", None) is not None
+    ]
+    if not temperatures:
+        return None
+
+    return max(temperatures)
 
 
 def _disk_usage_path() -> str:
