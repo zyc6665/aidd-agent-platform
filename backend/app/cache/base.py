@@ -2,6 +2,7 @@
 """缓存后端抽象基类"""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Optional, Any, List
 import json
 
@@ -42,6 +43,21 @@ class CacheBackend(ABC):
 
         Returns:
             是否成功
+        """
+        pass
+
+    @abstractmethod
+    async def set_many(
+        self,
+        values: Mapping[str, Any],
+        *,
+        ex: Optional[int] = None,
+    ) -> bool:
+        """原子地写入一批键，**全成功或全不生效**。
+
+        批量写入（例如同一轮采样的一组指标）必须用这个接口，不要循环调用
+        ``set``：中途连接中断会留下「一部分新值 + 一部分旧值/缺失」的半成品
+        快照，读侧无法判断哪一轮的数据是完整的。
         """
         pass
 

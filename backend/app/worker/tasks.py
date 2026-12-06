@@ -1299,6 +1299,21 @@ async def _reconcile_execution_records_impl() -> int:
         return reconciled_count
 
 
+@shared_task(name="app.worker.tasks.collect_celery_queue_lengths")
+def collect_celery_queue_lengths():
+    """把各 Celery 队列的 LLEN 写入缓存，供队列积压告警读取（Q-11b）。
+
+    broker/Redis 不可用时 `collect_and_record_queue_lengths` 返回空 dict，
+    一个键都不写——读取侧据此得到「无数据」，而不是被伪造的 0。
+    """
+    from app.worker.queue_metrics import collect_and_record_queue_lengths
+
+    written = run_coro_sync(collect_and_record_queue_lengths())
+    logger.debug("Celery 队列长度写入完成: %s", written)
+    return {"written": written}
+
+
+
 @shared_task(name="app.worker.tasks.collect_gpu_stats")
 def collect_gpu_stats():
     """

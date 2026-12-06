@@ -5,6 +5,7 @@ import asyncio
 import json
 import threading
 import weakref
+from collections.abc import Mapping
 from typing import Optional, Any, List
 
 from app.cache.base import CacheBackend
@@ -112,6 +113,32 @@ class RedisCacheBackend(CacheBackend):
             nx=nx,
         )
         return bool(result)
+
+    async def set_many(
+        self,
+        values: Mapping[str, Any],
+        *,
+        ex: Optional[int] = None,
+    ) -> bool:
+        """用 MULTI/EXEC 事务把一批键原子写入（要么整批生效，要么整批不生效）。"""
+        if not values:
+            return True
+        ttl = max(int(ex), 1) if ex else None
+        serialized = {
+            self._make_key(key): (
+                json.dumps(value, ensure_ascii=False)
+                if isinstance(value, (dict, list))
+                else value
+            )
+            for key, value in values.items()
+        }
+        # transaction=True 会把命令包进 MULTI/EXEC；连接在中途断开时 Redis
+        # 不会执行任何一条命令，不会留下「部分键已写」的残缺快照。
+        async with self._redis.pipeline(transaction=True) as pipe:
+            for key, value in serialized.items():
+                pipe.set(key, value, ex=ttl)
+            await pipe.execute()
+        return True
 
     async def delete_if_value(self, key: str, value: Any) -> bool:
         """仅当 Redis 中的缓存值匹配时原子删除。"""
