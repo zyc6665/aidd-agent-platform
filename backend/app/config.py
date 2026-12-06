@@ -539,8 +539,14 @@ class Settings(BaseSettings):
     WORKFLOW_RECONCILE_INTERVAL_SECONDS: int = 5
     WORKFLOW_RECONCILE_BATCH_SIZE: int = 20
     WORKFLOW_RECONCILE_LOCK_TTL_SECONDS: int = 60
-    # 单个工作流 run 的最长存活时间（默认 12 小时）；超过即由巡检置为 failure。
+    # 单个工作流 run 的**兜底**最长存活时间（默认 12 小时）。
+    # 实际预算按画布关键路径推导（含 gromacs-md 的图会到 72h 以上）：
+    #   effective = max(WORKFLOW_RUN_TIMEOUT_SECONDS, 关键路径工具时限 × BUFFER_RATIO)
+    # 本值只作为下限，避免「没有工具节点」的图被立刻判超时。
     WORKFLOW_RUN_TIMEOUT_SECONDS: int = 12 * 60 * 60
+    # 关键路径推导结果的余量系数。1.2 给调度开销 / 排队 / 产物回填留 20% 余量。
+    # 运维想放宽可调大；不要低于 1.0（否则推导预算会早于工具自身时限）。
+    WORKFLOW_RUN_TIMEOUT_BUFFER_RATIO: float = 1.2
     EXECUTION_RECORD_RECONCILE_INTERVAL_SECONDS: int = 60
     EXECUTION_RECORD_RECONCILE_BATCH_SIZE: int = 100
     EXECUTION_RECORD_STALE_AFTER_SECONDS: int = 86400
