@@ -18,6 +18,19 @@ logger = logging.getLogger(__name__)
 
 
 def is_workflow_node_task(task: Any) -> bool:
+    """Whether ``task`` was scheduled as a workflow node.
+
+    归属以 ``tasks.workflow_run_id`` / ``workflow_node_id`` 两列为准（Q-08）：
+    这两列只有服务端的工作流上下文会写，客户端 params 无法伪造。仅当两列都
+    为空时才回退读 ``TaskInput.params``——那是迁移 ``20261030_06`` 之前的
+    历史行（回填只覆盖每组一条，重复行仍是 NULL）以及轻量测试对象。
+    风险：回退分支仍信任 params，但只用于「是不是工作流任务」这个布尔判断，
+    不参与认领/归属；旧驼峰键与服务端规范键都在回填前可能存在。
+    """
+    run_id = getattr(task, "workflow_run_id", None)
+    node_id = getattr(task, "workflow_node_id", None)
+    if run_id and node_id:
+        return True
     params = (task.inputs.params or {}) if getattr(task, "inputs", None) else {}
     return bool(params.get("workflow_run_id") and params.get("workflow_node_id"))
 

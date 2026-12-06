@@ -69,6 +69,7 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
         )
 
     async def fake_find(db, **kwargs):
+        captured["find"] = kwargs
         return None
 
     captured: dict = {}
@@ -95,7 +96,7 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
         id="run-1",
         name="Snapshot Run",
         workflow_definition_id="workflow-1",
-        project_id=None,
+        project_id="project-1",
         input_files={},
     )
 
@@ -110,6 +111,10 @@ async def test_schedule_workflow_node_uses_pinned_tool_version(monkeypatch):
     )
 
     assert created is True
+    # 五元组里的 project/tool_version 必须从调度器透传到查询层（Q-08b），
+    # 否则只按 run/node/attempt 认领会把别人的任务当成自己的。
+    assert captured["find"]["project_id"] == "project-1"
+    assert captured["find"]["tool_version_id"] == "version-1"
     assert captured["task_data"].tool_version_id == "version-1"
     assert captured["prepare_tool_version"] is pinned
     assert node_states["score"]["tool_version_id"] == "version-1"
@@ -141,6 +146,7 @@ async def test_schedule_workflow_node_records_actually_loaded_version(monkeypatc
         )
 
     async def fake_find(db, **kwargs):
+        captured["find"] = kwargs
         return None
 
     captured: dict = {}
@@ -162,7 +168,7 @@ async def test_schedule_workflow_node_records_actually_loaded_version(monkeypatc
             id="run-1",
             name="Legacy Snapshot Run",
             workflow_definition_id="workflow-1",
-            project_id=None,
+            project_id="project-1",
             input_files={},
         ),
         node_id="score",
@@ -172,6 +178,8 @@ async def test_schedule_workflow_node_records_actually_loaded_version(monkeypatc
     )
 
     assert created is True
+    assert captured["find"]["project_id"] == "project-1"
+    assert captured["find"]["tool_version_id"] == "version-1"
     # The legacy id carried no label; the state must show the version that was
     # actually loaded and validated, not a null label.
     assert node_states["score"]["tool_version_id"] == "version-1"
@@ -210,6 +218,7 @@ async def test_schedule_loop_node_uses_pinned_tool_version(monkeypatch):
         return SimpleNamespace(id=resolved_version_id, version="1.0.0", config={})
 
     async def fake_find(db, **kwargs):
+        captured["find"] = kwargs
         return None
 
     captured: dict = {}
@@ -243,7 +252,7 @@ async def test_schedule_loop_node_uses_pinned_tool_version(monkeypatch):
         id="run-loop",
         name="Loop Run",
         workflow_definition_id="workflow-1",
-        project_id=None,
+        project_id="project-1",
         input_files={},
     )
 
@@ -258,6 +267,8 @@ async def test_schedule_loop_node_uses_pinned_tool_version(monkeypatch):
     )
 
     assert created is True
+    assert captured["find"]["project_id"] == "project-1"
+    assert captured["find"]["tool_version_id"] == "version-1"
     assert captured["task_data"].tool_version_id == "version-1"
 
 
@@ -278,12 +289,14 @@ async def test_schedule_map_node_uses_pinned_tool_version(monkeypatch):
         return SimpleNamespace(id=resolved_version_id, version="1.0.0", config={})
 
     async def fake_find(db, **kwargs):
+        captured_find["kwargs"] = kwargs
         return None
 
     async def fake_resolve_items(db, **kwargs):
         return [{"ligand": "a"}]
 
     captured: list = []
+    captured_find: dict = {}
 
     async def fake_schedule_task(**kwargs):
         captured.append(kwargs["task_data"])
@@ -310,7 +323,7 @@ async def test_schedule_map_node_uses_pinned_tool_version(monkeypatch):
         id="run-map",
         name="Map Run",
         workflow_definition_id="workflow-1",
-        project_id=None,
+        project_id="project-1",
         input_files={"items": ["a"]},
     )
 
@@ -325,4 +338,6 @@ async def test_schedule_map_node_uses_pinned_tool_version(monkeypatch):
     )
 
     assert created is True
+    assert captured_find["kwargs"]["project_id"] == "project-1"
+    assert captured_find["kwargs"]["tool_version_id"] == "version-1"
     assert captured[0].tool_version_id == "version-1"

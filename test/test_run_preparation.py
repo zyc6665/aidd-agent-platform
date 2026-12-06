@@ -44,8 +44,10 @@ from app.models.users import UserRole, UserStatus  # noqa: E402
 from app.services.run_preparation import (  # noqa: E402
     RunContext,
     RunPreparationInput,
+    is_reserved_workflow_param,
     prepare_workflow_node_run,
     prepare_run,
+    strip_client_workflow_attribution_params,
 )
 
 
@@ -1560,3 +1562,25 @@ async def test_prepare_workflow_node_run_projects_upstream_prepared_role_to_lega
     assert prepared.file_ids == [prepared_file.id]
     assert prepared.params["input_files"] == {"protein_pdb": "input/prepared.pdb"}
     assert prepared.binding_decisions["protein"]["selected_role"] == "prepared_pdb"
+
+
+def test_strip_client_workflow_attribution_params_drops_reserved_namespace() -> None:
+    """``workflow_`` 前缀整体保留：连 schema 里自留的同前缀键也不能落库。
+
+    Q-08b：只剥五键名单会留下「工具 schema 声明了 workflow_custom 就被持久化」
+    的旁路。保留命名空间在工具契约层声明，实现按前缀剥除，两边口径一致。
+    """
+    params = {
+        "workflow_run_id": "forged-run",
+        "workflow_node_attempt": 2,
+        "workflow_custom": "declared-by-tool-schema",
+        "map_item": "ligand-a",
+        "regular": 1,
+    }
+
+    assert is_reserved_workflow_param("workflow_custom")
+    assert not is_reserved_workflow_param("map_item")
+    assert strip_client_workflow_attribution_params(params) == {
+        "map_item": "ligand-a",
+        "regular": 1,
+    }

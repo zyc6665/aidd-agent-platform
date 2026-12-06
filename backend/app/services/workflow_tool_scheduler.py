@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.task_context import WorkflowTaskContext, workflow_task_context
 from app.common.time import utcnow_iso
 from app.models.users import User
 from app.models.workflows import WorkflowRun
@@ -99,6 +100,8 @@ async def schedule_workflow_node(
         run_id=str(run.id),
         node_id=str(node_id),
         attempt=attempt,
+        project_id=str(run.project_id) if run.project_id else None,
+        tool_version_id=actual_version_id,
     )
     if existing_task:
         state.update(
@@ -121,20 +124,37 @@ async def schedule_workflow_node(
         node_states[node_id] = state
         return False
 
-    task = await schedule_task_fn(
-        db=db,
-        current_user=current_user,
-        task_data=TaskCreate(
-            name=f"Workflow {run.name} - {node_id}",
-            project_id=run.project_id,
-            tool_id=tool.id,
+    # 归属只从这份服务端上下文进入建任务服务（Q-08）：params 里的
+    # workflow_* 键只是工具输入的一部分，不能决定任务落到哪个 run/node。
+    with workflow_task_context(
+        WorkflowTaskContext(
+            run_id=str(run.id),
+            node_id=str(node_id),
+            attempt=attempt,
+            project_id=str(run.project_id) if run.project_id else None,
+            definition_id=(
+                str(run.workflow_definition_id)
+                if run.workflow_definition_id
+                else None
+            ),
+            node_type=str(node.get("kind") or node.get("type") or "tool"),
             tool_version_id=actual_version_id,
-            params=node_params,
-            file_ids=input_file_ids,
-            input_bindings=task_input_bindings,
-            standard_input_uploads=prepared.standard_input_uploads,
-        ),
-    )
+        )
+    ):
+        task = await schedule_task_fn(
+            db=db,
+            current_user=current_user,
+            task_data=TaskCreate(
+                name=f"Workflow {run.name} - {node_id}",
+                project_id=run.project_id,
+                tool_id=tool.id,
+                tool_version_id=actual_version_id,
+                params=node_params,
+                file_ids=input_file_ids,
+                input_bindings=task_input_bindings,
+                standard_input_uploads=prepared.standard_input_uploads,
+            ),
+        )
 
     state = dict(node_states.get(node_id) or {})
     state.update(

@@ -19,7 +19,14 @@ from app.tools.capabilities import resolve_model_family
 
 TOOL_CONTRACT_VERSION = "1.0"
 
+# 平台保留的参数命名空间（Q-08b）。``workflow_*`` 键只由服务端的工作流归属
+# 上下文写入；``run_preparation.strip_client_workflow_attribution_params`` 会
+# 在落库前剥除客户端提交的同名值（即使工具 ``parameters_schema`` 声明了它们）。
+# 工具契约不得把该前缀下的名字当作普通用户参数：声明了也不会被持久化。
+RESERVED_WORKFLOW_PARAM_NAMESPACE = "workflow_"
+
 __all__ = [
+    "RESERVED_WORKFLOW_PARAM_NAMESPACE",
     "TOOL_CONTRACT_VERSION",
     "build_tool_contract",
     "collect_tool_contract_config_validation_errors",

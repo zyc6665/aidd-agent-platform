@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,7 @@ from app.services.workflow_loop_scheduler import schedule_loop_node
 from app.services.workflow_map_scheduler import schedule_map_node
 from app.services.workflow_run_failures import mark_workflow_node_failed
 from app.services.workflow_skip import skip_dependents_of_failed_nodes
+from app.services.workflow_task_lookup import WorkflowTaskAttributionConflict
 from app.services.workflow_tool_scheduler import schedule_workflow_node
 from app.services.workflow_validation import (
     is_condition_node,
@@ -24,6 +26,8 @@ from app.services.workflow_validation import (
     is_tool_node,
     nodes_by_id,
 )
+
+logger = logging.getLogger(__name__)
 
 
 ScheduleTaskFn = Callable[..., Awaitable[Any]]
@@ -113,6 +117,19 @@ async def start_ready_workflow_nodes(
                     schedule_task_fn=schedule_task_fn,
                 ):
                     scheduled_count += 1
+        except WorkflowTaskAttributionConflict as exc:
+            # 幂等键被另一条任务占着且归属失配（Q-08 返修 P1）。这不是可重试的
+            # 暂时性错误：同一 (run, node, attempt) 在唯一索引下永远建不出新行，
+            # 每轮 reconcile 重复尝试只会刷 500。把节点标记失败并留下占用者与
+            # 失配维度，run 才能收敛；用户重试节点会走递增后的 attempt 重新调度。
+            _record_workflow_attribution_conflict(exc.mismatched_dimensions)
+            mark_workflow_node_failed(
+                run,
+                node_states=node_states,
+                node_id=current_node_id,
+                state=dict(node_states.get(current_node_id) or state),
+                error_message=exc.message,
+            )
         except ValidationException as exc:
             # An invalid node contract (missing tool, bad params, foreign
             # pinned version) is deterministic.  Fail this node and keep
@@ -191,6 +208,22 @@ async def start_ready_workflow_nodes(
     await db.commit()
     await db.refresh(run)
     return scheduled_count
+
+
+def _record_workflow_attribution_conflict(dimensions: tuple[str, ...]) -> None:
+    """Count attribution conflicts without letting metrics break scheduling.
+
+    Prometheus 未安装时 ``get_metrics().enabled`` 为 False，方法内部直接返回；
+    万一指标模块本身出问题，也不能把一次本可受控失败的调度变成 500。
+    """
+    try:
+        from app.monitoring.prometheus_metrics import get_metrics
+
+        get_metrics().record_workflow_attribution_conflict(
+            ",".join(dimensions) or "unknown"
+        )
+    except Exception:  # pragma: no cover - metrics must never be fatal
+        logger.debug("failed to record workflow attribution conflict metric", exc_info=True)
 
 
 def _map_has_pending_items(state: dict[str, Any], node: dict[str, Any]) -> bool:

@@ -27,8 +27,20 @@ from app.services.project_migration import ensure_migration_project_for_owner
 from app.services.project_quotas import check_submission_allowed
 from app.services.rbac import require_project_action
 from app.services.run_input_normalization import normalize_string_mapping
-from app.services.workflow_task_lookup import find_existing_workflow_node_task
-from app.services.run_preparation import PreparedRun, RunContext, RunPreparationInput, prepare_run
+from app.services.workflow_task_lookup import (
+    MISMATCH_OCCUPANCY,
+    WorkflowTaskAttributionConflict,
+    _claim_mismatches,
+    find_existing_workflow_node_task,
+    find_task_occupying_workflow_node,
+)
+from app.services.run_preparation import (
+    PreparedRun,
+    RunContext,
+    RunPreparationInput,
+    prepare_run,
+    strip_client_workflow_attribution_params,
+)
 from app.services.tool_contracts import (
     build_tool_contract,
     contract_emits_standard_artifacts,
@@ -48,7 +60,12 @@ from app.tasks.attempts import (
     set_execution_attempt_id,
 )
 from app.tasks.commands import TaskCommand
-from app.common.task_context import set_task_project_id, task_project_id
+from app.common.task_context import (
+    WorkflowTaskContext,
+    current_workflow_task_context,
+    set_task_project_id,
+    task_project_id,
+)
 from app.tasks.direct_runner import direct_task_runner as default_direct_task_runner
 from app.tasks.naming import (
     resolve_task_display_name,
@@ -607,6 +624,7 @@ async def _record_quota_rejection(
     exc: QuotaExceededException,
     command: TaskCommand,
     tool: Tool,
+    task_input: dict[str, object],
 ) -> None:
     """把一次被配额拦下的提交落成 ``REJECTED`` 终态行（docs/03 §3.4）。
 
@@ -636,7 +654,7 @@ async def _record_quota_rejection(
     """
     try:
         workflow_run_id, workflow_node_id, workflow_node_attempt = _workflow_node_key(
-            command.task_input["params"]
+            current_workflow_task_context()
         )
         task = Task(
             user_id=command.user_id,
@@ -659,7 +677,6 @@ async def _record_quota_rejection(
             created_at=task.created_at,
             task_id=task.id,
         )
-        task_input = command.task_input
         db.add(
             TaskInput(
                 task_id=task.id,
@@ -716,24 +733,23 @@ def _snapshot_gpu_required(extra_data: dict[str, object]) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _workflow_node_key(params: dict[str, object]) -> tuple[str | None, str | None, int | None]:
-    """Extract the workflow idempotency key from a prepared task's params.
+def _workflow_node_key(
+    context: WorkflowTaskContext | None,
+) -> tuple[str | None, str | None, int | None]:
+    """Return the workflow idempotency key from server-side context only.
 
-    ``workflow_run_id``/``workflow_node_id`` are written by the workflow
-    schedulers into every node task's params. Non-workflow tasks leave them
-    absent, so the returned key is all ``None`` and the DB unique index does
-    not apply (NULLs are distinct in a unique index).
+    ``workflow_run_id``/``workflow_node_id`` used to be read out of
+    ``TaskInput.params``.  That let any ordinary submission claim a workflow
+    node by putting the keys in its params (Q-08).  Attribution now comes from
+    ``WorkflowTaskContext``, which only the workflow schedulers install around
+    the ``schedule_task_fn`` call; non-workflow callers get all ``None`` and
+    the DB unique index does not apply (NULLs are distinct in a unique index).
     """
-    run_id = params.get("workflow_run_id")
-    node_id = params.get("workflow_node_id")
-    if not run_id or not node_id:
+    if context is None:
         return None, None, None
-    raw_attempt = params.get("workflow_node_attempt", 1)
-    try:
-        attempt = int(raw_attempt)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        attempt = 1
-    return str(run_id), str(node_id), attempt
+    if not context.run_id or not context.node_id:
+        return None, None, None
+    return str(context.run_id), str(context.node_id), max(int(context.attempt or 1), 1)
 
 
 async def create_and_schedule_tool_task(
@@ -789,6 +805,18 @@ async def create_and_schedule_tool_task(
         requested_input_bindings=task_data.input_bindings,
         extra_data=extra_data,
     )
+    # 归属只看服务端上下文；普通提交里的同名参数不能决定工作流归属（Q-08）。
+    # Q-08b：剥除必须在配额校验前算一次，拒绝行与正常行共用同一份 params，
+    # 否则 429 落库的 REJECTED 行会保留客户端伪造的 workflow_* 键。
+    workflow_context = current_workflow_task_context()
+    task_input = command.task_input
+    if workflow_context is None:
+        # 非工作流任务：把客户端伪造的 routing 键从落库 params 里清掉，
+        # 否则调度器的历史数据回退查询可能把这条普通任务误认领进别人的 run。
+        task_input = {
+            **task_input,
+            "params": strip_client_workflow_attribution_params(task_input["params"]),
+        }
     try:
         await _enforce_project_quota(
             db,
@@ -799,11 +827,16 @@ async def create_and_schedule_tool_task(
     except QuotaExceededException as exc:
         # 配额被拒 → 先落一条 REJECTED 终态行（docs/03 §3.4 ``CREATED --> REJECTED``），
         # 再把原异常抛出去保持 429 契约不变（docs/05 §9 的 42902 / 40303 口径）。
-        await _record_quota_rejection(db, exc=exc, command=command, tool=tool)
+        await _record_quota_rejection(
+            db,
+            exc=exc,
+            command=command,
+            tool=tool,
+            task_input=task_input,
+        )
         raise
-    task_input = command.task_input
     workflow_run_id, workflow_node_id, workflow_node_attempt = _workflow_node_key(
-        task_input["params"]
+        workflow_context
     )
 
     task = Task(
@@ -858,14 +891,52 @@ async def create_and_schedule_tool_task(
             raise
         # 并发/重复调度同一工作流节点：唯一约束已拒绝第二条插入，回查先落库
         # 的那条并原样返回（幂等语义），不让它冒成 500。
+        claim_project_id = (
+            workflow_context.project_id
+            if workflow_context is not None
+            else task_project_id(task)
+        )
+        claim_tool_version_id = (
+            workflow_context.tool_version_id
+            if workflow_context is not None
+            else command.tool_version_id
+        )
+        # 精确命中但归属失配时，lookup 会抛 ``WorkflowTaskAttributionConflict``；
+        # 那条行仍占着唯一键，不能回退成「没找到 → 再建一次」。
         existing = await find_existing_workflow_node_task(
             db,
             run_id=workflow_run_id,
             node_id=workflow_node_id,
             attempt=workflow_node_attempt or 1,
+            project_id=claim_project_id,
+            tool_version_id=claim_tool_version_id,
         )
         if existing is None:
-            raise
+            # 唯一索引不区分状态：占用者可能是已终态行，精确查询（只认 ACTIVE）
+            # 看不到它。补一次全量查询，把可识别的占用变成受控冲突；真查不到
+            # 才保留原始 IntegrityError。
+            occupant = await find_task_occupying_workflow_node(
+                db,
+                run_id=workflow_run_id,
+                node_id=workflow_node_id,
+                attempt=workflow_node_attempt or 1,
+            )
+            if occupant is None:
+                raise
+            raise WorkflowTaskAttributionConflict(
+                run_id=workflow_run_id,
+                node_id=workflow_node_id,
+                attempt=workflow_node_attempt or 1,
+                occupied_task_id=occupant.id,
+                mismatched_dimensions=tuple(
+                    _claim_mismatches(
+                        occupant,
+                        project_id=claim_project_id,
+                        tool_version_id=claim_tool_version_id,
+                    )
+                    or [MISMATCH_OCCUPANCY]
+                ),
+            ) from None
         logger.info(
             "工作流节点任务已存在，返回既有任务: run_id=%s node_id=%s task_id=%s",
             workflow_run_id,

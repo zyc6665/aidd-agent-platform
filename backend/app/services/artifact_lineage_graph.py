@@ -193,28 +193,25 @@ def _add_task_nodes_and_edges(
             "updated_at": task.updated_at,
         },
     )
-    params = _task_workflow_params(task)
-    run_id = params.get("workflow_run_id")
-    node_id = params.get("workflow_node_id")
+    run_id, node_id = _task_workflow_attribution(task)
     if not run_id or not node_id:
         return
+    metadata = _task_workflow_metadata(task)
     workflow_node_id = f"workflow-node:{run_id}:{node_id}"
     _add_graph_node(
         nodes,
         {
             "id": workflow_node_id,
             "kind": "workflow_node",
-            "workflow_run_id": str(run_id),
+            "workflow_run_id": run_id,
             "workflow_definition_id": (
-                str(params["workflow_definition_id"])
-                if params.get("workflow_definition_id")
+                str(metadata["workflow_definition_id"])
+                if metadata.get("workflow_definition_id")
                 else None
             ),
-            "workflow_node_id": str(node_id),
-            "workflow_node_type": str(
-                params.get("workflow_node_type") or "tool"
-            ),
-            "label": str(node_id),
+            "workflow_node_id": node_id,
+            "workflow_node_type": str(metadata.get("workflow_node_type") or "tool"),
+            "label": node_id,
             "task_id": task_id,
         },
     )
@@ -273,6 +270,34 @@ def _add_graph_edge(
     edges[key] = edge
 
 
-def _task_workflow_params(task: Any) -> dict[str, Any]:
+def _task_workflow_attribution(task: Any) -> tuple[str | None, str | None]:
+    """Return the authoritative ``(workflow_run_id, workflow_node_id)``.
+
+    归属必须读 ``tasks.workflow_*`` 真列：它们由服务端的工作流上下文写入，
+    而 ``TaskInput.params`` 可被客户端伪造（Q-08）。只有两列为空时才回退到
+    params——迁移 ``20261030_06`` 只回填了每组 ``(run, node)`` 的一条历史行，
+    同组重复行与轻量测试对象仍可能只有 params。回退值仅用于谱系图展示，
+    不参与调度认领。
+    """
+    run_id = getattr(task, "workflow_run_id", None)
+    node_id = getattr(task, "workflow_node_id", None)
+    if run_id and node_id:
+        return str(run_id), str(node_id)
+    params = _task_workflow_metadata(task)
+    fallback_run_id = params.get("workflow_run_id") or run_id
+    fallback_node_id = params.get("workflow_node_id") or node_id
+    return (
+        str(fallback_run_id) if fallback_run_id else None,
+        str(fallback_node_id) if fallback_node_id else None,
+    )
+
+
+def _task_workflow_metadata(task: Any) -> dict[str, Any]:
+    """Return non-attribution workflow metadata stored only in params.
+
+    ``workflow_definition_id`` / ``workflow_node_type`` 没有落成 ``tasks`` 列，
+    只存在于调度器写入的 params 里。它们不决定归属（归属是 run/node），
+    仅用于谱系图节点的展示字段，因此这里可以继续读 params。
+    """
     params = task.inputs.params if task.inputs else {}
     return params if isinstance(params, dict) else {}

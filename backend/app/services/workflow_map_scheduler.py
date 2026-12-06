@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.common.exceptions import QuotaExceededException, ValidationException
+from app.common.task_context import WorkflowTaskContext, workflow_task_context
 from app.common.time import utcnow_iso
 from app.models.tasks import Task, TaskStatus
 from app.models.users import User
@@ -175,6 +176,8 @@ async def schedule_map_node(
             run_id=str(run.id),
             node_id=str(sub_node_id),
             attempt=attempt,
+            project_id=str(run.project_id) if run.project_id else None,
+            tool_version_id=resolved_version_id,
         )
 
         if existing_task is None:
@@ -196,20 +199,37 @@ async def schedule_map_node(
             break
 
         try:
-            task = await schedule_task_fn(
-                db=db,
-                current_user=current_user,
-                task_data=TaskCreate(
-                    name=f"Workflow {run.name} - {sub_node_id}",
-                    project_id=run.project_id,
-                    tool_id=tool.id,
+            with workflow_task_context(
+                WorkflowTaskContext(
+                    run_id=str(run.id),
+                    node_id=str(sub_node_id),
+                    attempt=attempt,
+                    project_id=(
+                        str(run.project_id) if run.project_id else None
+                    ),
+                    definition_id=(
+                        str(run.workflow_definition_id)
+                        if run.workflow_definition_id
+                        else None
+                    ),
+                    node_type="map",
                     tool_version_id=resolved_version_id,
-                    params=node_params,
-                    file_ids=list(input_file_ids),
-                    input_bindings=task_input_bindings,
-                    standard_input_uploads=standard_input_uploads,
-                ),
-            )
+                )
+            ):
+                task = await schedule_task_fn(
+                    db=db,
+                    current_user=current_user,
+                    task_data=TaskCreate(
+                        name=f"Workflow {run.name} - {sub_node_id}",
+                        project_id=run.project_id,
+                        tool_id=tool.id,
+                        tool_version_id=resolved_version_id,
+                        params=node_params,
+                        file_ids=list(input_file_ids),
+                        input_bindings=task_input_bindings,
+                        standard_input_uploads=standard_input_uploads,
+                    ),
+                )
         except QuotaExceededException as exc:
             # Capacity rejection can arrive after an earlier item was already
             # submitted.  Failing the node now would leave that live task out

@@ -140,7 +140,9 @@ async def test_schedule_loop_node_submits_each_body_node_with_its_own_tool(
 
     lookups: list[tuple[str, int]] = []
 
-    async def fake_find_existing(db, *, run_id, node_id, attempt):
+    async def fake_find_existing(
+        db, *, run_id, node_id, attempt, project_id=None, tool_version_id=None
+    ):
         lookups.append((node_id, attempt))
         return None
 
@@ -226,7 +228,9 @@ async def test_schedule_loop_node_keeps_partial_batch_on_quota_rejection(
             binding_decisions={},
         )
 
-    async def fake_find_existing(db, *, run_id, node_id, attempt):
+    async def fake_find_existing(
+        db, *, run_id, node_id, attempt, project_id=None, tool_version_id=None
+    ):
         return None
 
     submitted = []

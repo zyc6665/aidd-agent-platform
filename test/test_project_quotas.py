@@ -52,7 +52,7 @@ from app.main import app
 from app.models.projects import Organization, Project, ProjectMember
 from app.models.quotas import ProjectQuota
 from app.models.targets import Protein, Target
-from app.models.tasks import Task, TaskStatus
+from app.models.tasks import Task, TaskInput, TaskStatus
 from app.models.tools import Tool, ToolStatus, ToolVersion
 from app.models.users import User, UserRole, UserStatus
 from app.schemas.tasks import TaskCreate
@@ -1324,7 +1324,12 @@ async def test_create_task_blocked_by_quota_records_rejected_task_row(
             "tool_id": tool.id,
             "project_id": project.id,
             "name": "blocked by quota",
-            "params": {},
+            # Q-08b：伪造的 routing 键即使被配额拒绝，也不能随 REJECTED 行落库。
+            "params": {
+                "workflow_run_id": "forged-run",
+                "workflow_node_id": "forged-node",
+                "workflow_node_attempt": 2,
+            },
         },
     )
     assert response.status_code == 429
@@ -1354,6 +1359,18 @@ async def test_create_task_blocked_by_quota_records_rejected_task_row(
     assert rejected.execution_time_sec is None
     assert rejected.finished_at is not None
     assert rejected.progress == 0.0
+
+    rejected_input = (
+        await db_session.execute(
+            select(TaskInput).where(TaskInput.task_id == rejected.id)
+        )
+    ).scalar_one()
+    assert rejected_input.params == {}
+    # 被配额拒绝的提交不是工作流任务：归属三列必须全 NULL，否则伪造的
+    # routing 键会以另一种形式落库（Q-08b）。
+    assert rejected.workflow_run_id is None
+    assert rejected.workflow_node_id is None
+    assert rejected.workflow_node_attempt is None
 
     # 关键：不允许留下 PENDING 空壳。
     pending = (

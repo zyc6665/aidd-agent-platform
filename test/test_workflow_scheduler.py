@@ -31,8 +31,11 @@ from app.models.artifacts import Artifact as ArtifactModel  # noqa: E402
 from app.models.artifacts import ArtifactVersion as ArtifactVersionModel  # noqa: E402
 from app.models.artifacts import ArtifactVersionFile as ArtifactVersionFileModel  # noqa: E402
 from app.models.tools import Tool, ToolProviderType, ToolStatus, ToolVersion  # noqa: E402
+from app.models.tasks import Task, TaskStatus  # noqa: E402
+from app.models.workflows import WorkflowDefinition, WorkflowRun  # noqa: E402
 from app.services.workflow_loop_scheduler import schedule_loop_node  # noqa: E402
 from app.services.workflow_map_scheduler import schedule_map_node  # noqa: E402
+from app.services.workflow_scheduler import start_ready_workflow_nodes  # noqa: E402
 from app.services.workflow_tool_scheduler import schedule_workflow_node  # noqa: E402
 from app.services.workflow_tool_lookup import load_available_workflow_tool  # noqa: E402
 from app.models.users import User, UserRole, UserStatus  # noqa: E402
@@ -1143,3 +1146,96 @@ async def test_role_aware_artifact_input_schedules_selected_prepared_role_only(
     assert node_states["prepared_required"]["binding_decisions"]["protein"]["selected_role"] == (
         "prepared_pdb"
     )
+
+
+@pytest.mark.asyncio
+async def test_attribution_conflict_fails_node_and_stops_retrying(
+    db_session: AsyncSession,
+    owner: User,
+) -> None:
+    """幂等键被另一项目的任务占着：节点受控失败，后续 reconcile 不再重复报错。
+
+    Q-08 返修 P1 的回归用例：唯一索引是全量唯一，占位行不会自己消失。
+    旧实现查不到匹配行就继续建任务 → 撞唯一的 IntegrityError → 回查仍失配 →
+    裸 raise，节点在每轮 reconcile 都冒 500、永不推进。现在调度器捕获
+    受控冲突并把节点标记失败（带占位 task_id 与失配维度），run 收敛。
+    """
+    tool = await _create_tool(
+        db_session,
+        owner,
+        slug="builtin-attribution-conflict",
+        provider_type=ToolProviderType.PLATFORM.value,
+        executor_type="builtin",
+    )
+    definition_row = WorkflowDefinition(
+        id="definition-attribution",
+        user_id=owner.id,
+        name="attribution workflow",
+        canvas_preset_id="empty",
+        nodes=[],
+        edges=[],
+    )
+    db_session.add(definition_row)
+    await db_session.flush()
+
+    definition = {
+        "nodes": [{"id": "node-a", "kind": "tool", "tool_id": tool.id, "params": {}}],
+        "edges": [],
+    }
+    run = WorkflowRun(
+        id="run-attribution",
+        owner_id=owner.id,
+        workflow_definition_id=definition_row.id,
+        project_id="project-1",
+        name="attribution run",
+        status="pending",
+        definition=definition,
+        input_files={},
+        execution_order=["node-a"],
+        node_states={"node-a": {"status": "pending"}},
+        artifact_lineage={},
+    )
+    occupant = Task(
+        id="occupant-other-project",
+        user_id=owner.id,
+        tool_id=tool.id,
+        tool_version_id=tool.current_version_id,
+        project_id="project-other",
+        name="occupying task",
+        status=TaskStatus.RUNNING.value,
+        workflow_run_id=run.id,
+        workflow_node_id="node-a",
+        workflow_node_attempt=1,
+    )
+    db_session.add_all([run, occupant])
+    await db_session.commit()
+
+    async def fail_schedule_task(**kwargs):
+        raise AssertionError("attribution conflict must not reach task creation")
+
+    scheduled = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=fail_schedule_task,
+    )
+
+    assert scheduled == 0
+    state = run.node_states["node-a"]
+    assert state["status"] == "failure"
+    assert occupant.id in state["error_message"]
+    assert "project_id" in state["error_message"]
+    assert run.status == "failure"
+    assert run.error_message == state["error_message"]
+
+    # 第二次 reconcile：节点已终态，不再尝试建任务，也不重复报错。
+    again = await start_ready_workflow_nodes(
+        db_session,
+        current_user=owner,
+        run=run,
+        schedule_task_fn=fail_schedule_task,
+    )
+
+    assert again == 0
+    assert run.node_states["node-a"]["status"] == "failure"
+    assert occupant.id in run.node_states["node-a"]["error_message"]

@@ -183,7 +183,9 @@ async def test_schedule_map_node_adopts_pending_tasks_against_parallelism(
 
     lookups: list[tuple[str, int]] = []
 
-    async def fake_find_existing(db, *, run_id, node_id, attempt):
+    async def fake_find_existing(
+        db, *, run_id, node_id, attempt, project_id=None, tool_version_id=None
+    ):
         lookups.append((node_id, attempt))
         if node_id == "map[0]":
             return SimpleNamespace(id="existing-task", status="pending")
@@ -278,7 +280,9 @@ async def test_schedule_map_node_keeps_partial_batch_on_quota_rejection(
     def fake_validate(version, params):
         return None
 
-    async def fake_find_existing(db, *, run_id, node_id, attempt):
+    async def fake_find_existing(
+        db, *, run_id, node_id, attempt, project_id=None, tool_version_id=None
+    ):
         return None
 
     submitted = []
@@ -374,7 +378,9 @@ async def test_schedule_map_node_reraises_quota_rejection_without_progress(
             binding_decisions={},
         )
 
-    async def fake_find_existing(db, *, run_id, node_id, attempt):
+    async def fake_find_existing(
+        db, *, run_id, node_id, attempt, project_id=None, tool_version_id=None
+    ):
         return None
 
     async def fake_schedule(**kwargs):

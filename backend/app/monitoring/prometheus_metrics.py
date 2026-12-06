@@ -94,6 +94,16 @@ class PrometheusMetrics:
             ["queue"]
         )
 
+        # 工作流节点归属冲突：幂等键被另一条任务占着、且 project/tool_version
+        # 失配。调度器会受控地把节点标记失败；这个计数用来看升级后地雷行
+        # （历史上被误写归属的任务行）还有多少、以及是否仍有新的旁路写入。
+        self.workflow_attribution_conflicts_total = Counter(
+            f"{namespace}_workflow_attribution_conflicts_total",
+            "Workflow node scheduling conflicts caused by an idempotency key "
+            "held by another task",
+            ["dimension"]
+        )
+
         # GPU指标
         self.gpu_utilization = Gauge(
             f"{namespace}_gpu_utilization_percent",
@@ -214,6 +224,20 @@ class PrometheusMetrics:
         self.tasks_total.labels(
             status=status,
             tool_slug=tool_slug
+        ).inc()
+
+    def record_workflow_attribution_conflict(self, dimension: str) -> None:
+        """记录一次工作流节点归属冲突。
+
+        Args:
+            dimension: 失配维度（``project_id`` / ``tool_version_id`` /
+                ``occupancy``，多个时逗号拼接）。
+        """
+        if not self.enabled:
+            return
+
+        self.workflow_attribution_conflicts_total.labels(
+            dimension=dimension or "unknown"
         ).inc()
 
     def set_active_tasks(self, queue: str, count: int) -> None:
