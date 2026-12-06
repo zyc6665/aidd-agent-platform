@@ -65,4 +65,41 @@ describe('hasApplicableToolExample', () => {
       false
     )
   })
+
+  it('handles missing input files from legacy example responses', () => {
+    expect(
+      hasApplicableToolExample({
+        example: makeExample({ input_files: null }),
+        flattenedSchema: schema
+      })
+    ).toBe(false)
+  })
+
+  it('compares object values independently of property order', () => {
+    const objectSchema: ToolSchema = {
+      type: 'object',
+      properties: {
+        center: {
+          type: 'object',
+          default: { x: 1, y: 2 }
+        }
+      },
+      required: []
+    }
+    expect(
+      hasApplicableToolExample({
+        example: makeExample({ params: { center: { y: 2, x: 1 } }, input_files: [] }),
+        flattenedSchema: objectSchema
+      })
+    ).toBe(false)
+  })
+
+  it('treats schema-typed scalar strings as their numeric form', () => {
+    expect(
+      hasApplicableToolExample({
+        example: makeExample({ params: { ph: '7.4' }, input_files: [] }),
+        flattenedSchema: schema
+      })
+    ).toBe(false)
+  })
 })

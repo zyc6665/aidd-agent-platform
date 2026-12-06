@@ -1,4 +1,4 @@
-import type { ToolExample, ToolSchema } from '@/types/models'
+import type { SchemaProperty, ToolExample, ToolSchema } from '@/types/models'
 import { flattenExampleParams } from './detail-schema'
 import { buildToolRunFormState } from './tool-run-form-state'
 import type { StandardArtifactInputSlot } from './standard-artifact-inputs'
@@ -18,7 +18,7 @@ export function hasApplicableToolExample(input: ToolExampleApplicabilityInput): 
     return false
   }
 
-  if (input.example.input_files.length > 0) {
+  if ((input.example.input_files ?? []).length > 0) {
     return true
   }
 
@@ -31,13 +31,14 @@ export function hasApplicableToolExample(input: ToolExampleApplicabilityInput): 
     standardInputSlots: input.standardInputSlots ?? []
   }).formState
   const exampleValues = flattenExampleParams(input.flattenedSchema, input.example.params)
+  const properties = input.flattenedSchema.properties
 
   return Object.entries(exampleValues).some(([key, value]) => {
-    return !valuesEqual(value, defaultFormState[key])
+    return !valuesEqual(value, defaultFormState[key], properties[key])
   })
 }
 
-function valuesEqual(left: unknown, right: unknown): boolean {
+function valuesEqual(left: unknown, right: unknown, property?: SchemaProperty): boolean {
   if (Object.is(left, right)) {
     return true
   }
@@ -46,9 +47,67 @@ function valuesEqual(left: unknown, right: unknown): boolean {
     return false
   }
 
-  if (typeof left === 'object' || typeof right === 'object') {
-    return JSON.stringify(left) === JSON.stringify(right)
+  if (typeof left === 'object' && typeof right === 'object') {
+    if (Array.isArray(left) || Array.isArray(right)) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+        return false
+      }
+      return left.every((item, index) => valuesEqual(item, right[index]))
+    }
+    const leftRecord = left as Record<string, unknown>
+    const rightRecord = right as Record<string, unknown>
+    const leftKeys = Object.keys(leftRecord)
+    const rightKeys = Object.keys(rightRecord)
+    return (
+      leftKeys.length === rightKeys.length &&
+      leftKeys.every(
+        key => Object.prototype.hasOwnProperty.call(rightRecord, key) && valuesEqual(leftRecord[key], rightRecord[key])
+      )
+    )
   }
 
-  return false
+  return Object.is(normalizeScalar(left, property), normalizeScalar(right, property))
+}
+
+function normalizeScalar(value: unknown, property?: SchemaProperty): unknown {
+  if (!property || value === null || value === undefined || typeof value === 'object') {
+    return value
+  }
+
+  const type = Array.isArray(property.type)
+    ? property.type.find(candidate => candidate !== 'null')
+    : property.type
+
+  if (type === 'number' || type === 'integer') {
+    if (typeof value === 'number') {
+      return value
+    }
+    if (typeof value === 'string' && value.trim() !== '') {
+      const parsed = Number(value)
+      return Number.isFinite(parsed) ? parsed : value
+    }
+    return value
+  }
+
+  if (type === 'boolean') {
+    if (typeof value === 'boolean') {
+      return value
+    }
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase()
+      if (normalized === 'true' || normalized === '1') {
+        return true
+      }
+      if (normalized === 'false' || normalized === '0') {
+        return false
+      }
+    }
+    return value
+  }
+
+  if (type === 'string' && (typeof value === 'number' || typeof value === 'boolean')) {
+    return String(value)
+  }
+
+  return value
 }

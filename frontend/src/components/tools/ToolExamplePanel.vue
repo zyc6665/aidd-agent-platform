@@ -9,7 +9,7 @@
         </span>
       </div>
       <a-space wrap>
-        <a-button v-if="example.input_files.length" @click="expanded = !expanded">
+        <a-button v-if="(example.input_files ?? []).length" @click="expanded = !expanded">
           <EyeOutlined />
           {{ expanded ? t('tools.hideExample') : t('tools.viewExample') }}
         </a-button>
@@ -20,12 +20,12 @@
       </a-space>
     </div>
 
-    <div v-if="expanded && example.input_files.length" class="example-panel-body">
+    <div v-if="expanded && (example.input_files ?? []).length" class="example-panel-body">
       <div class="example-files">
         <span class="example-section-label">{{ t('tools.exampleFiles') }}</span>
         <div class="example-file-list">
           <button
-            v-for="file in example.input_files"
+            v-for="file in example.input_files ?? []"
             :key="file.field"
             type="button"
             class="example-file-item"

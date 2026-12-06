@@ -467,7 +467,7 @@ export interface ToolExample {
   name: string
   description?: string
   params: Record<string, unknown>
-  input_files: ToolExampleFile[]
+  input_files?: ToolExampleFile[] | null
 }
 
 export interface ToolExampleApplyResult {
