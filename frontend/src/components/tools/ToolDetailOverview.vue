@@ -21,15 +21,15 @@
     <div class="tool-stats">
       <span class="stat-item">
         <PlayCircleOutlined />
-        {{ t('tools.usageCount') }}: {{ formatNumber(tool.statistics?.usage_count) }}
+        {{ t('tools.usageCount') }}: {{ formatToolStatCount(tool.statistics?.usage_count) }}
       </span>
       <span class="stat-item">
         <EyeOutlined />
-        {{ t('tools.viewCount') }}: {{ formatNumber(tool.statistics?.view_count) }}
+        {{ t('tools.viewCount') }}: {{ formatToolStatCount(tool.statistics?.view_count) }}
       </span>
       <span class="stat-item">
         <HeartOutlined />
-        {{ t('tools.favoriteCount') }}: {{ formatNumber(tool.statistics?.favorite_count) }}
+        {{ t('tools.favoriteCount') }}: {{ formatToolStatCount(tool.statistics?.favorite_count) }}
       </span>
       <span v-if="tool.current_version" class="stat-item">
         <TagOutlined />
@@ -54,7 +54,7 @@
     ToolOutlined,
   } from '@ant-design/icons-vue'
   import type { Tool } from '@/types/models'
-  import { formatToolMetricCount as formatNumber } from '@/domain/tools'
+  import { formatToolStatCount } from '@/domain/tools'
   import { modelFamilyLabelKey } from '@/domain/tools/model-families'
 
   defineProps<{

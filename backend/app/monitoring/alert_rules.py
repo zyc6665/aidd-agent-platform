@@ -11,8 +11,10 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import asyncio
 import logging
+import os
 
 from app.common.time import utcnow
+from app.config import settings
 from app.monitoring.alert_manager import AlertManager, AlertSeverity, get_alert_manager
 
 logger = logging.getLogger(__name__)
@@ -105,13 +107,15 @@ class AlertRuleEngine:
     def register_metric_provider(
         self,
         metric_name: str,
-        provider: Callable[[], float]
+        provider: Callable[[], Optional[float]]
     ) -> None:
         """注册指标提供者
 
         Args:
             metric_name: 指标名称
-            provider: 指标获取函数
+            provider: 指标获取函数；返回 ``None`` 表示「无数据」（指标键缺失、
+                数据源不可用等），与读数 ``0`` 是两回事，规则引擎不得把前者
+                当成健康值。
         """
         self._metric_providers[metric_name] = provider
 
@@ -213,6 +217,12 @@ class AlertRuleEngine:
 
         is_triggered, value = await self.evaluate_rule(rule)
         state.last_value = value
+
+        if value is None:
+            # 无数据（provider 缺失、缓存/数据源不可用）：既不触发，也不能当成
+            # 「已恢复」——否则监控瞎了反而会把正在告警的规则静默降级为健康。
+            # 保持 is_firing 原样，等下一次拿到真实读数再判定。
+            return None
 
         if is_triggered:
             if not state.is_firing:
@@ -561,26 +571,50 @@ async def check_gpu_temperature() -> float:
     return max(s.temperature for s in stats)
 
 
-async def check_disk_usage() -> float:
-    """检查磁盘使用率
+def _disk_usage_path() -> str:
+    """磁盘检查的挂载点，默认 ``/``，可用 ``DISK_USAGE_CHECK_PATH`` 覆盖。
 
-    Returns:
-        float: 使用率百分比
+    离线交付的数据盘（MinIO / PostgreSQL 卷）常挂在独立挂载点，写满风险不在
+    根分区上，因此需要能改。优先读 ``settings``（若契约层后续把该配置项正式
+    登记到 ``app.config``），其次读同名环境变量；默认值保持 ``/``，既有部署
+    行为不变。
+    """
+    configured = getattr(settings, "DISK_USAGE_CHECK_PATH", None)
+    if not configured:
+        configured = os.getenv("DISK_USAGE_CHECK_PATH")
+    return str(configured or "/")
+
+
+async def check_disk_usage() -> Optional[float]:
+    """检查磁盘使用率（百分比，0~100）。
+
+    返回 ``None`` 表示「无数据」（挂载点不存在、权限不足、总容量为 0 等）。
+    规则引擎收到 ``None`` 时既不触发、也不会把正在告警的规则标记为已恢复——
+    磁盘写满或挂载丢失恰恰是最该响的时刻，不能把它折算成「用了 0%」而谎报健康。
     """
     import shutil
 
+    path = _disk_usage_path()
     try:
-        total, used, _free = shutil.disk_usage("/")
-        return (used / total) * 100
+        total, used, _free = shutil.disk_usage(path)
     except Exception:
-        return 0.0
+        logger.warning(
+            "读取磁盘使用率失败（挂载点 %s），按「无数据」处理", path, exc_info=True
+        )
+        return None
+    if total <= 0:
+        logger.warning("磁盘挂载点 %s 总容量为 0，按「无数据」处理", path)
+        return None
+    return (used / total) * 100
 
 
-async def check_celery_queue_length() -> int:
+async def check_celery_queue_length() -> Optional[int]:
     """检查Celery队列长度
 
     Returns:
-        int: 队列长度
+        Optional[int]: 队列长度；指标键缺失或缓存不可用时返回 ``None``，
+        表示「无数据」。不能把这两种情况折算成 ``0``——``0`` 是「队列为空」
+        的正常读数，会把告警规则误判为健康（Q-11a）。
     """
     from app.cache.factory import get_cache_backend
 
@@ -588,9 +622,17 @@ async def check_celery_queue_length() -> int:
     try:
         # 尝试从Redis获取队列长度
         length = await cache.get("celery:queue:default:length")
-        return int(length) if length else 0
     except Exception:
-        return 0
+        logger.warning("读取 Celery 队列长度失败，按「无数据」处理", exc_info=True)
+        return None
+
+    if length is None:
+        return None
+    try:
+        return int(length)
+    except (TypeError, ValueError):
+        logger.warning("Celery 队列长度取值非法（%r），按「无数据」处理", length)
+        return None
 
 
 # 全局规则引擎实例

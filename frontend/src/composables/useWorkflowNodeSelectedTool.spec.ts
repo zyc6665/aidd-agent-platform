@@ -12,9 +12,6 @@ function makeTool(id: string, slug: string): Tool {
     category: 'AIDD',
     tags: [],
     status: 'published',
-    usage_count: 0,
-    view_count: 0,
-    favorite_count: 0,
     gpu_required: false,
     created_at: '2026-09-17T00:00:00Z',
   }

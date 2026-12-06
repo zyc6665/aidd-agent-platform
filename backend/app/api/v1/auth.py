@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
@@ -37,6 +38,7 @@ from app.schemas.verification import PasswordResetRequest
 from app.services import login_throttle
 from app.services.refresh_token_store import (
     ROTATE_OK,
+    ROTATE_RACE,
     ROTATE_REUSE,
     expires_at_from_payload,
     revoke_all_for_user,
@@ -44,7 +46,7 @@ from app.services.refresh_token_store import (
     rotate_refresh_token,
     store_refresh_token,
 )
-from app.common.responses import success_response
+from app.common.responses import error_response, success_response
 from app.common.exceptions import BusinessException, UnauthorizedException
 from app.common.request_meta import client_meta
 from app.common.time import utcnow
@@ -298,6 +300,21 @@ async def refresh_token(
         await revoke_all_for_user(db, str(user.id))
         await db.commit()
         raise UnauthorizedException("刷新令牌已被使用，请重新登录")
+    if rotate_result == ROTATE_RACE:
+        # 并发刷新竞态：两个标签页/客户端同时拿同一个旧令牌来换，落败方不应被
+        # 当成复用入侵。返回普通 401，不吊销该用户其它会话；store 已记告警。
+        # 必须同时清掉浏览器里的认证 Cookie：否则落败方保留旧 refresh，下一次
+        # 自动刷新会命中 REUSE 预检查，把赢家刚轮换出的会话一起吊销。
+        #
+        # 这里直接返回 JSONResponse 而不是 ``raise UnauthorizedException``：
+        # 全局异常处理器会新建响应，注入的 ``response`` 上设置的 Set-Cookie
+        # 不会被带出去。
+        loser = JSONResponse(
+            status_code=401,
+            content=error_response(message="无效的刷新令牌", code=401),
+        )
+        clear_auth_cookies(loser)
+        return loser
     if rotate_result != ROTATE_OK:
         raise UnauthorizedException("无效的刷新令牌")
 

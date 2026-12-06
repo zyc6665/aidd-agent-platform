@@ -147,16 +147,16 @@
                   <div class="tool-stats">
                     <span class="tool-stat">
                       <PlayCircleOutlined />
-                      {{ formatNumber(tool.usage_count) }}
+                      {{ formatToolStatCount(tool.statistics?.usage_count) }}
                     </span>
                     <span class="tool-stat">
                       <EyeOutlined />
-                      {{ formatNumber(tool.view_count) }}
+                      {{ formatToolStatCount(tool.statistics?.view_count) }}
                     </span>
                     <span class="tool-stat">
                       <HeartFilled v-if="tool.is_favorited" class="favorited" />
                       <HeartOutlined v-else />
-                      {{ formatNumber(tool.favorite_count) }}
+                      {{ formatToolStatCount(tool.statistics?.favorite_count) }}
                     </span>
                   </div>
                   <a-button
@@ -216,7 +216,7 @@
 import LoadingBar from '@/components/common/LoadingBar.vue'
   import {
     buildToolListParams,
-    formatToolCount,
+    formatToolStatCount,
     getToolSortLabelKey,
     getToolViewLabelKey
   } from '@/domain/tools'
@@ -267,8 +267,6 @@ import LoadingBar from '@/components/common/LoadingBar.vue'
   const hasActiveFilters = computed(() => Boolean(
     searchKeyword.value.trim() || selectedCategory.value || selectedTag.value
   ))
-
-  const formatNumber = formatToolCount
 
   const fetchData = async () => {
     await toolsStore.fetchTools(

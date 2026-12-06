@@ -255,6 +255,7 @@ bash scripts/build-offline-package.sh --version v1.0.0
 - ❌ `git push --force` 到 `main` / `release/*`（受保护分支会直接拒绝）
 - ❌ 直接 commit 到 `main`
 - ❌ 提交密钥、token、真实密码、甲方数据
+- ❌ 提交调试脚本（尤其是直连数据库签发 token 的临时脚本）：用完即删，留在仓库里等于固化一条绕过登录与审计的旁路
 - ❌ 提交 `node_modules/`、`.venv/`、`*.db`、模型权重文件
 - ❌ 修改已合入的 alembic 迁移
 - ❌ 在 PR 里混入无关格式化改动（会让 review 失效）

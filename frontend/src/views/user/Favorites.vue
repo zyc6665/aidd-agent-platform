@@ -46,7 +46,7 @@
                         {{ tool.category }}
                       </a-tag>
                       <span class="tool-stats">
-                        <PlayCircleOutlined /> {{ tool.run_count || tool.usage_count || 0 }}
+                        <PlayCircleOutlined /> {{ formatToolStatCount(tool.statistics?.usage_count) }}
                       </span>
                     </div>
                   </template>
@@ -122,6 +122,7 @@ import AppEmptyState from '@/components/common/AppEmptyState.vue'
 import SkeletonList from '@/components/common/SkeletonList.vue'
 import LoadingBar from '@/components/common/LoadingBar.vue'
 import { useToolsStore } from '@/stores'
+import { formatToolStatCount } from '@/domain/tools'
 import type { Tool } from '@/types/models'
 
 const router = useRouter()

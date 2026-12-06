@@ -3,9 +3,9 @@ import type { TypedArtifact } from '@/types/artifacts'
 import {
   formatStandardArtifactLabel,
   formatToolDate,
-  formatToolMetricCount,
   getToolStatusColor,
 } from './detail-display'
+import { formatToolStatCount } from './listing'
 
 function makeArtifact(overrides: Partial<TypedArtifact> = {}): TypedArtifact {
   return {
@@ -31,12 +31,13 @@ function makeArtifact(overrides: Partial<TypedArtifact> = {}): TypedArtifact {
 }
 
 describe('tool detail display rules', () => {
-  it('formats metric counts with compact suffixes', () => {
-    expect(formatToolMetricCount(undefined)).toBe('0')
-    expect(formatToolMetricCount(null)).toBe('0')
-    expect(formatToolMetricCount(999)).toBe('999')
-    expect(formatToolMetricCount(1200)).toBe('1.2k')
-    expect(formatToolMetricCount(15500)).toBe('1.6w')
+  it('统计计数缺失时显示占位符，真零显示 0（与列表页同一规则）', () => {
+    expect(formatToolStatCount(undefined)).toBe('-')
+    expect(formatToolStatCount(null)).toBe('-')
+    expect(formatToolStatCount(0)).toBe('0')
+    expect(formatToolStatCount(999)).toBe('999')
+    expect(formatToolStatCount(1200)).toBe('1.2k')
+    expect(formatToolStatCount(15500)).toBe('1.6w')
   })
 
   it('maps tool status values to Ant Design tag colors', () => {

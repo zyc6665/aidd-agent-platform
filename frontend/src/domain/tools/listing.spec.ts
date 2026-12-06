@@ -2,7 +2,7 @@ import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import {
   buildToolListParams,
-  formatToolCount,
+  formatToolStatCount,
   getToolSortLabelKey,
   getToolViewLabelKey
 } from './listing'
@@ -58,10 +58,16 @@ test('工具列表排序和视图展示使用稳定 i18n key', () => {
   assert.equal(getToolViewLabelKey('public'), 'tools.publicTools')
 })
 
-test('工具统计数字保持卡片旧格式', () => {
-  assert.equal(formatToolCount(undefined), '0')
-  assert.equal(formatToolCount(null), '0')
-  assert.equal(formatToolCount(999), '999')
-  assert.equal(formatToolCount(1000), '1.0k')
-  assert.equal(formatToolCount(10000), '1.0w')
+test('工具统计数字使用紧凑缩写', () => {
+  assert.equal(formatToolStatCount(999), '999')
+  assert.equal(formatToolStatCount(1000), '1.0k')
+  assert.equal(formatToolStatCount(10000), '1.0w')
+})
+
+test('统计缺失时计数显示占位符而不是假零', () => {
+  assert.equal(formatToolStatCount(undefined), '-')
+  assert.equal(formatToolStatCount(null), '-')
+  assert.equal(formatToolStatCount(0), '0')
+  assert.equal(formatToolStatCount(999), '999')
+  assert.equal(formatToolStatCount(1000), '1.0k')
 })

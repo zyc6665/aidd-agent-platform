@@ -2,7 +2,7 @@ import { computed, unref, type Ref } from 'vue'
 import type { Tool, ToolSchema } from '@/types/models'
 import {
   buildFallbackToolDocumentation,
-  formatToolMetricCount,
+  formatToolStatCount,
   renderMarkdownToHtml,
   type ToolDocumentationLabels,
 } from '@/domain/tools'
@@ -55,7 +55,7 @@ export function useToolDetailPresentation(options: ToolDetailPresentationOptions
       return labels.detailFallback
     }
 
-    return `${labels.usageCount}: ${formatToolMetricCount(currentTool.statistics?.usage_count)} · ${labels.viewCount}: ${formatToolMetricCount(currentTool.statistics?.view_count)}`
+    return `${labels.usageCount}: ${formatToolStatCount(currentTool.statistics?.usage_count)} · ${labels.viewCount}: ${formatToolStatCount(currentTool.statistics?.view_count)}`
   })
 
   const configuredDocumentationMarkdown = computed(() => {

@@ -13,9 +13,6 @@ function makeTool(overrides: Partial<Tool> = {}): Tool {
     category: 'AIDD',
     tags: [],
     status: 'published',
-    usage_count: 0,
-    view_count: 0,
-    favorite_count: 0,
     gpu_required: false,
     is_favorited: false,
     current_version: {

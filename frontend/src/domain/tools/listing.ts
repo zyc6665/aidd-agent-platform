@@ -1,3 +1,4 @@
+import { EMPTY_DISPLAY } from '@/domain/common/format'
 import type { ToolView } from '@/types/models'
 
 export interface ToolListQueryParams {
@@ -47,9 +48,16 @@ export function getToolViewLabelKey(view: ToolView): string {
   return view === 'favorites' ? 'tools.favorites' : 'tools.publicTools'
 }
 
-export function formatToolCount(value?: number | null): string {
+/**
+ * 工具统计计数（使用 / 浏览 / 收藏）的**唯一**格式化入口：统计缺失时给 `-`。
+ *
+ * 「不知道」和「确实是 0」是两回事：后端只在 `statistics` 里下发计数，
+ * 缺失时写成 0 就是谎报。工具列表、收藏页与详情页必须共用这一处规则，
+ * 仓库内不再保留第二套「缺失即 0」的计数格式化函数（Q-28）。
+ */
+export function formatToolStatCount(value?: number | null): string {
   if (value == null) {
-    return '0'
+    return EMPTY_DISPLAY
   }
   if (value >= 10000) {
     return `${(value / 10000).toFixed(1)}w`

@@ -98,9 +98,6 @@ describe('workflow node run inputs', () => {
         category: 'AIDD',
         tags: [],
         status: 'published',
-        usage_count: 0,
-        view_count: 0,
-        favorite_count: 0,
         gpu_required: true,
         created_at: '2026-09-15T00:00:00Z',
         current_version: {
@@ -165,9 +162,6 @@ describe('workflow node run inputs', () => {
         category: 'AIDD',
         tags: [],
         status: 'published',
-        usage_count: 0,
-        view_count: 0,
-        favorite_count: 0,
         gpu_required: false,
         created_at: '2026-09-15T00:00:00Z',
         current_version: {

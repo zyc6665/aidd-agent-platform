@@ -186,6 +186,50 @@ async def _require_active(
         raise ConflictException(f"会话状态为 {session.state}，不能继续操作分片")
 
 
+def _session_for_update_statement(session_id: str):
+    """完成路径的加锁查询：``FOR UPDATE`` + 用库里的最新行覆盖内存旧视图。
+
+    ``populate_existing`` 针对「并发请求在对方提交前就加载过会话」的竞态：没有
+    它，即使拿到了行锁，ORM 身份映射仍会返回 ``state=UPLOADING`` 的旧对象，
+    第二个请求会误以为自己是第一个。SQLite（测试环境）没有行锁，``FOR UPDATE``
+    被方言忽略，但 ``populate_existing`` 仍能把先提交的状态刷进内存。
+    """
+    return (
+        select(UploadSession)
+        .where(UploadSession.id == str(session_id))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+async def _lock_upload_session(
+    db: AsyncSession, *, session: UploadSession
+) -> UploadSession:
+    """锁住会话行；并发 ``complete`` 在后到者这里串行化。"""
+    locked = await db.scalar(_session_for_update_statement(str(session.id)))
+    if locked is None:
+        raise NotFoundException("上传会话不存在")
+    return locked
+
+
+async def _completed_file(db: AsyncSession, *, session: UploadSession) -> FileModel:
+    """按 ``file_meta.uploadSessionId`` 找回完成时落库的文件。
+
+    没有在 ``upload_sessions`` 上加 ``completed_file_id``（那需要一次契约层迁移），
+    文件行本身就是完成动作的产物，用 JSON 元数据反向关联即可；查询在 SQLite 与
+    PostgreSQL 上都编译为 JSON 路径比较，已由 ``test_uploads_api.py`` 的 Q-14 用例覆盖。
+    """
+    stored = await db.scalar(
+        select(FileModel)
+        .where(FileModel.file_meta["uploadSessionId"].as_string() == str(session.id))
+        .order_by(FileModel.created_at.desc())
+        .limit(1)
+    )
+    if stored is None:
+        raise ConflictException("会话已完成，但未找到对应的文件记录，请联系管理员")
+    return stored
+
+
 async def find_idempotent_session(
     db: AsyncSession, *, project_id: str, idempotency_key: str
 ) -> UploadSession | None:
@@ -435,8 +479,17 @@ async def complete_upload_session(
     parts: list[UploadPartRef],
     staging: PartStaging | None = None,
 ) -> FileModel:
-    """按 ``part_number`` 排序流式合并分片，写入 files 表并置会话 COMPLETED。"""
+    """按 ``part_number`` 排序流式合并分片，写入 files 表并置会话 COMPLETED。
+
+    并发 ``complete`` 由 ``SELECT ... FOR UPDATE`` 串行化：先到者合并、落文件、
+    置 COMPLETED 并提交；后到者拿到锁时会话已是 COMPLETED，按
+    ``file_meta.uploadSessionId`` 找回同一文件幂等返回——不会出现第二个永久文件
+    与第二个 URN，暂存分片也只由先到者清理一次。
+    """
     staging = staging or build_part_staging()
+    session = await _lock_upload_session(db, session=session)
+    if session.state == "COMPLETED":
+        return await _completed_file(db, session=session)
     await _require_active(db, session=session, staging=staging)
 
     part_count = _declared_part_count(session)
@@ -487,6 +540,8 @@ async def complete_upload_session(
             is_permanent=True,
             size_bytes=total,
             sha256=digest,
+            # 完成幂等的关联键：后到的 complete 靠它找回同一个文件，而不是再落一份。
+            file_meta={"uploadSessionId": str(session.id)},
         )
     finally:
         Path(temp_path).unlink(missing_ok=True)

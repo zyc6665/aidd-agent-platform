@@ -101,6 +101,9 @@ frontend/.tmp-build/
 
 # local screenshot scratch (may contain dev tokens)
 frontend/_shots/
+# 截图/调试脚本（常含临时签发的 token）与 .env 备份一律不入库
+_shots*
+*.bak-*
 
 # local build temp
 frontend/.tmp_build_tmp/

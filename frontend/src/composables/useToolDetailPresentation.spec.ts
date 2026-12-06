@@ -31,9 +31,6 @@ function makeTool(config: Record<string, unknown>): Tool {
     category: 'AIDD',
     tags: [],
     status: 'published',
-    usage_count: 0,
-    view_count: 0,
-    favorite_count: 0,
     gpu_required: false,
     statistics: { usage_count: 12_300, view_count: 456, favorite_count: 7 },
     current_version: {
@@ -68,6 +65,29 @@ describe('useToolDetailPresentation', () => {
 
     expect(presentation.executorType.value).toBe('ssh_job')
     expect(presentation.detailSubtitle.value).toBe('使用次数: 1.2w · 浏览次数: 456')
+  })
+
+  it('统计缺失时副标题显示占位符而不是假零', () => {
+    const presentation = useToolDetailPresentation({
+      tool: computed(() => ({ ...makeTool({ type: 'ssh_job' }), statistics: undefined })),
+      inputSchema: computed(() => inputSchema),
+      labels: computed(() => labels),
+    })
+
+    expect(presentation.detailSubtitle.value).toBe('使用次数: - · 浏览次数: -')
+  })
+
+  it('统计为真实 0 时副标题显示 0', () => {
+    const presentation = useToolDetailPresentation({
+      tool: computed(() => ({
+        ...makeTool({ type: 'ssh_job' }),
+        statistics: { usage_count: 0, view_count: 0, favorite_count: 0 },
+      })),
+      inputSchema: computed(() => inputSchema),
+      labels: computed(() => labels),
+    })
+
+    expect(presentation.detailSubtitle.value).toBe('使用次数: 0 · 浏览次数: 0')
   })
 
   it('renders configured markdown before fallback documentation', () => {

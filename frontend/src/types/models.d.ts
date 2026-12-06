@@ -101,9 +101,6 @@ export interface Tool {
   // 原有字段
   current_version_id?: string
   current_version?: ToolVersion
-  usage_count: number
-  view_count: number
-  favorite_count: number
   statistics?: {
     usage_count: number
     view_count: number

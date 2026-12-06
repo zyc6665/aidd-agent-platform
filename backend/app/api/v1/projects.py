@@ -324,6 +324,7 @@ async def get_project_overview(
 async def update_project(
     project_id: str,
     data: ProjectUpdate,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -361,6 +362,17 @@ async def update_project(
         )
     await db.commit()
     await db.refresh(project)
+    # 项目元数据变更是可逆动作，但同样要留痕（谁把项目改成了什么），
+    # 字段名取自请求体，审计员无需再对比前后快照。
+    record_domain_action(
+        action=AuditAction.UPDATE,
+        request=request,
+        current_user=current_user,
+        resource_type=ResourceType.PROJECT,
+        resource_id=project_id,
+        resource_name=str(project.name),
+        changed_fields=sorted(data.model_fields_set - {"expected_version"}),
+    )
     return success_response(
         data=_serialize(project, membership), message="研究项目已更新"
     )
@@ -559,6 +571,7 @@ async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> Non
 @router.delete("/{project_id}", response_model=dict)
 async def delete_project(
     project_id: str,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -569,9 +582,19 @@ async def delete_project(
         allowed_roles={"owner"},
     )
     deleted_id = project.id
+    # 删除不可逆，且删完 projects 行就 join 不到名字了：必须在删除前取快照。
+    project_name = str(project.name)
     await _delete_project_related_rows(db, project_id=project.id)
     await db.delete(project)
     await db.commit()
+    record_domain_action(
+        action=AuditAction.DELETE,
+        request=request,
+        current_user=current_user,
+        resource_type=ResourceType.PROJECT,
+        resource_id=deleted_id,
+        resource_name=project_name,
+    )
     return success_response(data={"id": deleted_id}, message="研究项目已删除")
 
 
@@ -607,10 +630,11 @@ async def list_project_members(
 async def add_project_member(
     project_id: str,
     data: ProjectMemberCreate,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await require_project_role(
+    project, _membership = await require_project_role(
         db,
         project_id=project_id,
         user=current_user,
@@ -645,6 +669,18 @@ async def add_project_member(
     await db.refresh(membership)
     await db.refresh(user)
     membership.user = user
+    # 「把某人加进项目」是数据外带的前置动作，与删除同等重要：审计行里
+    # 必须能直接看到被操作的 username 与授予的角色，而不是只剩一个 UUID。
+    record_domain_action(
+        action=AuditAction.CREATE,
+        request=request,
+        current_user=current_user,
+        resource_type=ResourceType.PROJECT,
+        resource_id=project_id,
+        resource_name=str(project.name),
+        member_username=user.username,
+        member_role=data.role,
+    )
     return success_response(
         data=_serialize_member(membership),
         message="项目成员已添加",
@@ -689,10 +725,11 @@ async def update_project_member(
     project_id: str,
     membership_id: str,
     data: ProjectMemberUpdate,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await require_project_role(
+    project, _membership = await require_project_role(
         db,
         project_id=project_id,
         user=current_user,
@@ -705,9 +742,24 @@ async def update_project_member(
     )
     if membership.role == "owner" and data.role != "owner":
         raise HTTPException(status_code=400, detail="不能修改项目 owner 角色")
+    # 提权/降权是「只读用户变成可写可删」的关键动作，审计行里必须同时留下
+    # 被操作用户名与变更前后角色，事后才看得出谁在什么时候放开了什么权限。
+    role_before = membership.role
+    member_username = membership.user.username if membership.user else None
     membership.role = data.role
     await db.commit()
     await db.refresh(membership)
+    record_domain_action(
+        action=AuditAction.UPDATE,
+        request=request,
+        current_user=current_user,
+        resource_type=ResourceType.PROJECT,
+        resource_id=project_id,
+        resource_name=str(project.name),
+        member_username=member_username,
+        role_before=role_before,
+        role_after=data.role,
+    )
     return success_response(data=_serialize_member(membership), message="项目成员已更新")
 
 
@@ -715,10 +767,11 @@ async def update_project_member(
 async def remove_project_member(
     project_id: str,
     membership_id: str,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await require_project_role(
+    project, _membership = await require_project_role(
         db,
         project_id=project_id,
         user=current_user,
@@ -732,6 +785,19 @@ async def remove_project_member(
     if membership.role == "owner" and await _project_owner_count(db, project_id) <= 1:
         raise HTTPException(status_code=400, detail="不能移除项目最后一个 owner")
     removed_id = membership.id
+    # 删除成员行后 username 就取不到了：先取快照，再删除。
+    removed_username = membership.user.username if membership.user else None
+    removed_role = membership.role
     await db.delete(membership)
     await db.commit()
+    record_domain_action(
+        action=AuditAction.DELETE,
+        request=request,
+        current_user=current_user,
+        resource_type=ResourceType.PROJECT,
+        resource_id=project_id,
+        resource_name=str(project.name),
+        member_username=removed_username,
+        member_role=removed_role,
+    )
     return success_response(data={"id": removed_id}, message="项目成员已移除")

@@ -123,14 +123,14 @@ export const useToolsStore = defineStore('tools', () => {
     if (!tool) return
 
     try {
+      // 计数以后端 statistics 为准：这里只翻转收藏状态，不再本地自增/自减，
+      // 否则刷新后收藏数会被服务端真实值覆盖，显示先跳变再回退。
       if (tool.is_favorited) {
         await unfavoriteTool(toolId)
         tool.is_favorited = false
-        tool.favorite_count--
       } else {
         await favoriteTool(toolId)
         tool.is_favorited = true
-        tool.favorite_count++
       }
     } catch {
       // 错误已在请求层处理
