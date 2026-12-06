@@ -10,6 +10,10 @@
 公开注册已移除；邮箱验证码/自助重置等链路统一停用（HTTP 403 + 业务码 40002）。
 """
 
+from __future__ import annotations
+
+import asyncio
+
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -135,7 +139,10 @@ async def login(
             await login_throttle.register_failure(username, client_ip)
             raise _login_failed()
 
-        ldap_result = authenticator.authenticate(username, login_data.password)
+        # ldap3 是同步阻塞库；直接调用会在目录服务慢时卡住整个事件循环。
+        ldap_result = await asyncio.to_thread(
+            authenticator.authenticate, username, login_data.password
+        )
         if ldap_result is None:
             audit.log_login(
                 user_id=str(user.id),

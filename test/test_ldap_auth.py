@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 
 import httpx
@@ -241,6 +242,36 @@ async def test_ldap_login_success_backfills_dn_and_last_login(
     assert accounts["ldap"].last_login_at is not None
     assert accounts["ldap"].password_hash is None
     assert fake_authenticator.calls == [("ldapuser", LDAP_PASSWORD)]
+
+
+@pytest.mark.asyncio
+async def test_ldap_authenticate_runs_in_worker_thread(
+    api_client: httpx.AsyncClient,
+    fake_authenticator: FakeAuthenticator,
+):
+    """ldap3 是同步阻塞库：authenticate 必须经 asyncio.to_thread 离开事件循环。"""
+    caller_thread = threading.get_ident()
+    authenticate_threads: list[int] = []
+
+    class ThreadRecordingAuthenticator:
+        def authenticate(self, username: str, password: str):
+            authenticate_threads.append(threading.get_ident())
+            return fake_authenticator.authenticate(username, password)
+
+    app.dependency_overrides[get_ldap_authenticator] = (
+        lambda: ThreadRecordingAuthenticator()
+    )
+
+    response = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "ldapuser", "password": LDAP_PASSWORD},
+    )
+
+    assert response.status_code == 200, response.text
+    assert authenticate_threads, "LDAP 认证器必须被调用"
+    assert authenticate_threads[0] != caller_thread, (
+        "LDAP authenticate 仍在事件循环线程执行，目录服务慢时会阻塞整个后端"
+    )
 
 
 # --------------------------------------------------------------------------- #
