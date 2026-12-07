@@ -1,25 +1,59 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import { createPinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MdSubmit from './MdSubmit.vue'
 import ModelParameterForm from '@/components/design/ModelParameterForm.vue'
 import type { ToolSchema } from '@/types/models'
 
-const api = vi.hoisted(() => ({ listProjects: vi.fn(), listTargets: vi.fn(), getTarget: vi.fn(), getProtein: vi.fn(), getStructure: vi.fn(), listStructures: vi.fn(), findToolBySlug: vi.fn(), resolveToolVersionId: vi.fn(), submitMdTask: vi.fn(), uploadFile: vi.fn() }))
+const api = vi.hoisted(() => ({ listProjects: vi.fn(), listTargets: vi.fn(), getTarget: vi.fn(), getProtein: vi.fn(), getStructure: vi.fn(), listStructures: vi.fn(), findToolBySlug: vi.fn(), resolveToolVersionId: vi.fn(), submitMdTask: vi.fn(), uploadFile: vi.fn(), getAllProjectArtifacts: vi.fn() }))
 const nav = vi.hoisted(() => ({ query: {} as Record<string, unknown>, push: vi.fn() }))
 const model = vi.hoisted(() => ({ schema: null as ToolSchema | null }))
+const feedback = vi.hoisted(() => ({ warning: vi.fn(), error: vi.fn(), success: vi.fn() }))
 vi.mock('@/api/projects', () => ({ listProjects: api.listProjects }))
 vi.mock('@/api/files', () => ({ uploadFile: api.uploadFile }))
+vi.mock('@/api/artifacts', () => ({ getAllProjectArtifacts: api.getAllProjectArtifacts }))
 vi.mock('@/api/targets', () => ({ listTargets: api.listTargets, getTarget: api.getTarget, getProtein: api.getProtein, getStructure: api.getStructure, listStructures: api.listStructures }))
 vi.mock('@/api/md', () => ({ findToolBySlug: api.findToolBySlug, resolveToolVersionId: api.resolveToolVersionId, submitMdTask: api.submitMdTask, MD_TOOL_SLUG: 'gromacs-md' }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: nav.query }), useRouter: () => ({ push: nav.push }) }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key, te: () => false }) }))
+vi.mock('ant-design-vue', () => ({ message: feedback }))
 vi.mock('@/composables/useModelOptions', () => ({ useModelOptions: () => ({ options: ref([{ slug: 'gromacs-md', parameterSchema: model.schema }]), selectedSlug: ref('gromacs-md'), selectedOption: ref({ slug: 'gromacs-md', parameterSchema: model.schema }), loading: ref(false), load: vi.fn() }) }))
 
 const projects = [{ id: 'p1', name: 'Project' }]
 const target = { id: 't1', name: 'Target', project_id: 'p1', proteins: [{ id: 'pr1', name: 'Protein', target_id: 't1' }] }
 const structure = { id: 's1', protein_id: 'pr1', structure_file_id: 'file1', prepared_file_id: 'prepared1' }
+function makeArtifact(overrides: Record<string, unknown>) {
+  return {
+    id: 'a1',
+    project_id: 'p1',
+    artifact_type: 'ligand_structure',
+    semantic_type: 'ligand_structure',
+    standard_type: null,
+    name: 'ligand',
+    latest_version: { id: 'v1', version: 1, filename: 'ligand.sdf', files: [] },
+    created_at: '',
+    updated_at: '',
+    ...overrides
+  }
+}
+
+type MdSubmitVm = {
+  form: { projectId?: string; targetId?: string; proteinId?: string; structureId?: string }
+  structures: typeof structure[]
+  proteinSource: 'project' | 'upload'
+  uploadedProteinFileId: string | null
+  ligandSource: 'upload' | 'artifact'
+  ligandFileId: string | null
+  ligandArtifactId: string | undefined
+  projectArtifacts: ReturnType<typeof makeArtifact>[]
+  ligandArtifactOptions: Array<{ value: string }>
+  handleProteinBeforeUpload: (file: File) => Promise<boolean>
+  handleLigandBeforeUpload: (file: File) => Promise<boolean>
+  handleLigandArtifactDropdownOpen: (open: boolean) => void
+  handleSubmit: () => Promise<void>
+}
+
 function makeWrapper() {
   const slot = { template: '<div><slot /></div>' }
   return mount(MdSubmit, {
@@ -41,6 +75,8 @@ function makeWrapper() {
         'a-input-number': true,
         'a-upload': slot,
         'a-tag': slot,
+        'a-radio-group': slot,
+        'a-radio-button': slot,
         'a-divider': true,
         'a-alert': true,
         'a-button': { template: '<button><slot /></button>' },
@@ -56,7 +92,8 @@ describe('MdSubmit', () => {
     model.schema = null
     localStorage.removeItem(memoryKey)
   })
-  beforeEach(() => { vi.clearAllMocks(); nav.query = {}; api.listProjects.mockResolvedValue({ data: { items: projects } }); api.listTargets.mockResolvedValue({ data: { items: [{ id: 't1', name: 'Target' }] } }); api.getTarget.mockResolvedValue({ data: target }); api.getProtein.mockResolvedValue({ data: { id: 'pr1', target_id: 't1' } }); api.getStructure.mockResolvedValue({ data: structure }); api.listStructures.mockResolvedValue({ data: { items: [structure] } }); api.findToolBySlug.mockResolvedValue({ id: 'tool1' }); api.resolveToolVersionId.mockResolvedValue('version1'); api.submitMdTask.mockResolvedValue('task1'); api.uploadFile.mockResolvedValue({ data: { id: 'lig-file-1' } }) })
+  beforeEach(() => { vi.clearAllMocks(); nav.query = {}; api.listProjects.mockResolvedValue({ data: { items: projects } }); api.listTargets.mockResolvedValue({ data: { items: [{ id: 't1', name: 'Target' }] } }); api.getTarget.mockResolvedValue({ data: target }); api.getProtein.mockResolvedValue({ data: { id: 'pr1', target_id: 't1' } }); api.getStructure.mockResolvedValue({ data: structure }); api.listStructures.mockResolvedValue({ data: { items: [structure] } }); api.findToolBySlug.mockResolvedValue({ id: 'tool1' }); api.resolveToolVersionId.mockResolvedValue('version1'); api.submitMdTask.mockResolvedValue('task1'); api.uploadFile.mockResolvedValue({ data: { id: 'lig-file-1' } }); api.getAllProjectArtifacts.mockResolvedValue({ data: { items: [] } }) })
+  afterEach(() => { vi.restoreAllMocks() })
   it('resolves and validates partial structure ancestry before applying the cascade', async () => { nav.query = { project_id: 'p1', structure_id: 's1' }; makeWrapper(); await flushPromises(); expect(api.getStructure).toHaveBeenCalledWith('s1'); expect(api.getProtein).toHaveBeenCalledWith('pr1'); expect(api.getTarget).toHaveBeenCalledWith('t1') })
   it('uses the prepared file ID for submission', async () => { const wrapper = makeWrapper(); await flushPromises(); const vm = wrapper.vm as unknown as { form: { projectId: string; targetId: string; proteinId: string; structureId: string }; structures: typeof structure[]; handleSubmit: () => Promise<void> }; vm.form.projectId = 'p1'; vm.form.targetId = 't1'; vm.form.proteinId = 'pr1'; vm.structures = [structure]; vm.form.structureId = 's1'; await vm.handleSubmit(); expect(api.submitMdTask).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', complexFileId: 'prepared1', ligandFileId: null })) })
 
@@ -117,8 +154,142 @@ describe('MdSubmit', () => {
     nav.query = { project_id: 'p1', structure_id: 's1', ligand_file_id: 'pose-file-1', ligand_name: 'pose-3.sdf' }
     const wrapper = makeWrapper()
     await flushPromises()
-    const vm = wrapper.vm as unknown as { ligandFileId: string | null; ligandFilename: string }
+    const vm = wrapper.vm as unknown as { ligandFileId: string | null; ligandFilename: string; ligandSource: string }
     expect(vm.ligandFileId).toBe('pose-file-1')
     expect(vm.ligandFilename).toBe('pose-3.sdf')
+    expect(vm.ligandSource).toBe('upload')
+  })
+
+  it('uploads a local PDB and submits the uploaded file ID as complexFileId', async () => {
+    api.uploadFile.mockResolvedValueOnce({ data: { id: 'pdb-file-1' } })
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.proteinSource = 'upload'
+    await flushPromises()
+
+    const ret = await vm.handleProteinBeforeUpload(new File(['ATOM\n'], 'complex.pdb'))
+    expect(ret).toBe(false)
+    expect(api.uploadFile).toHaveBeenCalledWith(expect.objectContaining({ name: 'complex.pdb' }))
+
+    vm.form.projectId = 'p1'
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'p1', complexFileId: 'pdb-file-1' })
+    )
+  })
+
+  it('rejects a non-PDB local protein file', async () => {
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.proteinSource = 'upload'
+
+    const ret = await vm.handleProteinBeforeUpload(new File(['ATOM\n'], 'complex.cif'))
+    expect(ret).toBe(false)
+    expect(api.uploadFile).not.toHaveBeenCalled()
+    expect(feedback.error).toHaveBeenCalledWith('md.submit.proteinFormatUnsupported')
+  })
+
+  it('filters project artifacts to 3D ligand structures only', async () => {
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.projectArtifacts = [
+      makeArtifact({ id: 'a1', latest_version: { id: 'v1', version: 1, filename: 'docked.sdf', files: [] } }),
+      makeArtifact({ id: 'a2', latest_version: { id: 'v2', version: 1, filename: 'lig.mol2', files: [] } }),
+      makeArtifact({ id: 'a3', artifact_type: 'protein_structure', semantic_type: 'protein_structure', latest_version: { id: 'v3', version: 1, filename: 'receptor.pdb', files: [] } }),
+      makeArtifact({ id: 'a4', artifact_type: 'molecule_table', semantic_type: 'molecule_table', latest_version: { id: 'v4', version: 1, filename: 'mols.sdf', files: [] } }),
+      makeArtifact({ id: 'a5', latest_version: { id: 'v5', version: 1, filename: '', files: [] } }),
+      makeArtifact({ id: 'a6', artifact_type: '', semantic_type: '', latest_version: { id: 'v6', version: 1, filename: 'legacy.sd', files: [] } })
+    ]
+    expect(vm.ligandArtifactOptions.map(option => option.value)).toEqual(['v1', 'v2', 'v6'])
+  })
+
+  it('refreshes artifacts after the 30s TTL and clears a stale selection', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    api.getAllProjectArtifacts.mockResolvedValue({
+      data: { items: [makeArtifact({ latest_version: { id: 'v1', version: 1, filename: 'docked.sdf', files: [] } })] }
+    })
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.form.projectId = 'p1'
+
+    vm.handleLigandArtifactDropdownOpen(true)
+    await flushPromises()
+    expect(api.getAllProjectArtifacts).toHaveBeenCalledTimes(1)
+    vm.ligandArtifactId = 'v1'
+
+    now.mockReturnValue(1_000_000 + 29_999)
+    vm.handleLigandArtifactDropdownOpen(true)
+    await flushPromises()
+    expect(api.getAllProjectArtifacts).toHaveBeenCalledTimes(1)
+
+    now.mockReturnValue(1_000_000 + 30_000)
+    api.getAllProjectArtifacts.mockResolvedValue({ data: { items: [] } })
+    vm.handleLigandArtifactDropdownOpen(true)
+    await flushPromises()
+    expect(api.getAllProjectArtifacts).toHaveBeenCalledTimes(2)
+    expect(vm.ligandArtifactId).toBeUndefined()
+    expect(feedback.warning).toHaveBeenCalledWith('md.submit.ligandArtifactRemoved')
+  })
+
+  it('submits a selected ligand artifact without a ligand file ID', async () => {
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.form.projectId = 'p1'
+    vm.form.targetId = 't1'
+    vm.form.proteinId = 'pr1'
+    vm.structures = [structure]
+    vm.form.structureId = 's1'
+    vm.ligandSource = 'artifact'
+    await flushPromises()
+    vm.ligandArtifactId = 'artifact-version-1'
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'p1',
+        complexFileId: 'prepared1',
+        ligandArtifactId: 'artifact-version-1',
+        ligandFileId: null
+      })
+    )
+  })
+
+  it('clears incompatible selections when switching protein and ligand modes', async () => {
+    api.uploadFile
+      .mockResolvedValueOnce({ data: { id: 'pdb-file-1' } })
+      .mockResolvedValueOnce({ data: { id: 'lig-file-1' } })
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.form.projectId = 'p1'
+
+    vm.proteinSource = 'upload'
+    await flushPromises()
+    await vm.handleProteinBeforeUpload(new File(['ATOM\n'], 'complex.pdb'))
+    expect(vm.uploadedProteinFileId).toBe('pdb-file-1')
+    vm.proteinSource = 'project'
+    await flushPromises()
+    expect(vm.uploadedProteinFileId).toBeNull()
+
+    vm.form.structureId = 's1'
+    vm.proteinSource = 'upload'
+    await flushPromises()
+    expect(vm.form.structureId).toBeUndefined()
+
+    await vm.handleLigandBeforeUpload(new File(['M  END\n'], 'ligand.sdf'))
+    expect(vm.ligandFileId).toBe('lig-file-1')
+    vm.ligandSource = 'artifact'
+    await flushPromises()
+    expect(vm.ligandFileId).toBeNull()
+
+    vm.ligandArtifactId = 'artifact-version-1'
+    vm.ligandSource = 'upload'
+    await flushPromises()
+    expect(vm.ligandArtifactId).toBeUndefined()
   })
 })

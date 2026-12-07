@@ -28,62 +28,122 @@
                 />
               </a-form-item>
             </a-col>
-            <a-col :xs="24" :md="12">
-              <a-form-item :label="t('md.submit.target')">
-                <a-select
-                  v-model:value="form.targetId"
-                  @change="handleTargetChange"
-                  :placeholder="t('md.submit.targetPlaceholder')"
-                  :disabled="!form.projectId"
-                  :loading="loadingTargets"
-                  :options="targetOptions"
-                  not-found-content="—"
-                  data-testid="md-target-select"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :xs="24" :md="12">
-              <a-form-item :label="t('md.submit.protein')">
-                <a-select
-                  v-model:value="form.proteinId"
-                  @change="handleProteinChange"
-                  :placeholder="t('md.submit.proteinPlaceholder')"
-                  :disabled="!form.targetId"
-                  :loading="loadingProteins"
-                  :options="proteinOptions"
-                  not-found-content="—"
-                  data-testid="md-protein-select"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :xs="24" :md="12">
-              <a-form-item :label="t('md.submit.structure')" required>
-                <a-select
-                  v-model:value="form.structureId"
-                  :placeholder="t('md.submit.structurePlaceholder')"
-                  :disabled="!form.proteinId"
-                  :loading="loadingStructures"
-                  :options="structureOptions"
-                  not-found-content="—"
-                  data-testid="md-structure-select"
-                />
-              </a-form-item>
-            </a-col>
           </a-row>
 
-          <div v-if="selectedStructure" class="md-submit__structure">
-            <a-tag :color="selectedStructure.prepared_file_id ? 'green' : 'default'">
-              {{ selectedStructure.prepared_file_id ? t('md.submit.prepared') : t('md.submit.raw') }}
-            </a-tag>
-            <span class="md-submit__structure-id">ID: {{ selectedStructure.id }}</span>
-            <span v-if="selectedStructure.source_type" class="md-submit__structure-src">
-              {{ selectedStructure.source_type }}
-            </span>
-          </div>
-          <p class="md-submit__hint">{{ t('md.submit.selectHint') }}</p>
+          <a-form-item :label="t('md.submit.proteinSourceLabel')">
+            <a-radio-group v-model:value="proteinSource" button-style="solid" data-testid="md-protein-source">
+              <a-radio-button value="project" data-testid="md-protein-source-project">
+                {{ t('md.submit.proteinSourceProject') }}
+              </a-radio-button>
+              <a-radio-button value="upload" data-testid="md-protein-source-upload">
+                {{ t('md.submit.proteinSourceUpload') }}
+              </a-radio-button>
+            </a-radio-group>
+          </a-form-item>
+
+          <template v-if="proteinSource === 'project'">
+            <a-row :gutter="16">
+              <a-col :xs="24" :md="8">
+                <a-form-item :label="t('md.submit.target')">
+                  <a-select
+                    v-model:value="form.targetId"
+                    @change="handleTargetChange"
+                    :placeholder="t('md.submit.targetPlaceholder')"
+                    :disabled="!form.projectId"
+                    :loading="loadingTargets"
+                    :options="targetOptions"
+                    not-found-content="—"
+                    data-testid="md-target-select"
+                  />
+                </a-form-item>
+              </a-col>
+              <a-col :xs="24" :md="8">
+                <a-form-item :label="t('md.submit.protein')">
+                  <a-select
+                    v-model:value="form.proteinId"
+                    @change="handleProteinChange"
+                    :placeholder="t('md.submit.proteinPlaceholder')"
+                    :disabled="!form.targetId"
+                    :loading="loadingProteins"
+                    :options="proteinOptions"
+                    not-found-content="—"
+                    data-testid="md-protein-select"
+                  />
+                </a-form-item>
+              </a-col>
+              <a-col :xs="24" :md="8">
+                <a-form-item :label="t('md.submit.structure')" required>
+                  <a-select
+                    v-model:value="form.structureId"
+                    :placeholder="t('md.submit.structurePlaceholder')"
+                    :disabled="!form.proteinId"
+                    :loading="loadingStructures"
+                    :options="structureOptions"
+                    not-found-content="—"
+                    data-testid="md-structure-select"
+                  />
+                </a-form-item>
+              </a-col>
+            </a-row>
+
+            <div v-if="selectedStructure" class="md-submit__structure">
+              <a-tag :color="selectedStructure.prepared_file_id ? 'green' : 'default'">
+                {{ selectedStructure.prepared_file_id ? t('md.submit.prepared') : t('md.submit.raw') }}
+              </a-tag>
+              <span class="md-submit__structure-id">ID: {{ selectedStructure.id }}</span>
+              <span v-if="selectedStructure.source_type" class="md-submit__structure-src">
+                {{ selectedStructure.source_type }}
+              </span>
+            </div>
+            <p class="md-submit__hint">{{ t('md.submit.selectHint') }}</p>
+          </template>
+
+          <a-form-item v-else :label="t('md.submit.proteinUploadLabel')" required>
+            <div class="md-submit__ligand-row">
+              <a-upload
+                :before-upload="handleProteinBeforeUpload"
+                :show-upload-list="false"
+                :accept="PROTEIN_ACCEPT"
+                :disabled="submitting || uploadingProtein"
+              >
+                <a-button :loading="uploadingProtein" :disabled="submitting" data-testid="md-protein-upload-btn">
+                  {{ t('md.submit.proteinUploadButton') }}
+                </a-button>
+              </a-upload>
+              <a-tag v-if="uploadedProteinFileId" color="blue" data-testid="md-protein-tag">
+                {{ t('md.submit.proteinUploadedTag', { name: proteinFilename }) }}
+              </a-tag>
+              <a-button
+                v-if="uploadedProteinFileId"
+                type="link"
+                size="small"
+                :disabled="submitting"
+                @click="clearProteinUpload"
+                data-testid="md-protein-clear-btn"
+              >
+                {{ t('md.submit.ligandClear') }}
+              </a-button>
+            </div>
+            <a-alert
+              type="info"
+              show-icon
+              class="md-submit__protein-alert"
+              :message="t('md.submit.proteinUploadAlert')"
+              data-testid="md-protein-upload-alert"
+            />
+          </a-form-item>
 
           <a-form-item :label="t('md.submit.ligandUploadLabel')">
-            <div class="md-submit__ligand-row">
+            <a-radio-group v-model:value="ligandSource" button-style="solid" data-testid="md-ligand-source">
+              <a-radio-button value="upload" data-testid="md-ligand-source-upload">
+                {{ t('md.submit.ligandSourceUpload') }}
+              </a-radio-button>
+              <a-radio-button value="artifact" data-testid="md-ligand-source-artifact">
+                {{ t('md.submit.ligandSourceArtifact') }}
+              </a-radio-button>
+            </a-radio-group>
+
+            <div v-if="ligandSource === 'upload'" class="md-submit__ligand-row">
               <a-upload
                 :before-upload="handleLigandBeforeUpload"
                 :show-upload-list="false"
@@ -108,7 +168,26 @@
                 {{ t('md.submit.ligandClear') }}
               </a-button>
             </div>
-            <p class="md-submit__hint md-submit__ligand-hint">{{ t('md.submit.ligandUploadHint') }}</p>
+
+            <template v-else>
+              <a-select
+                v-model:value="ligandArtifactId"
+                class="md-submit__artifact-select"
+                :options="ligandArtifactOptions"
+                :loading="artifactsLoading"
+                :placeholder="t('md.submit.ligandArtifactPlaceholder')"
+                :not-found-content="t('md.submit.noLigandArtifacts')"
+                :disabled="!form.projectId"
+                allow-clear
+                data-testid="md-ligand-artifact-select"
+                @dropdown-visible-change="handleLigandArtifactDropdownOpen"
+              />
+              <p class="md-submit__hint">{{ t('md.submit.ligandArtifactHint') }}</p>
+            </template>
+
+            <p v-if="ligandSource === 'upload'" class="md-submit__hint md-submit__ligand-hint">
+              {{ t('md.submit.ligandUploadHint') }}
+            </p>
           </a-form-item>
 
           <a-divider orientation="left">{{ t('md.submit.paramsTitle') }}</a-divider>
@@ -155,6 +234,7 @@
   import AppPageHeader from '@/components/common/AppPageHeader.vue'
   import { listProjects } from '@/api/projects'
   import { uploadFile } from '@/api/files'
+  import { getAllProjectArtifacts } from '@/api/artifacts'
   import { getProtein, getStructure, getTarget, listStructures, listTargets } from '@/api/targets'
   import { findToolBySlug, MD_TOOL_SLUG, resolveToolVersionId, submitMdTask } from '@/api/md'
   import ModelSelect from '@/components/design/ModelSelect.vue'
@@ -168,6 +248,7 @@
     type ParameterValues
   } from '@/domain/tools/parameterSchema'
   import { estimateMdRuntimeHours } from './analysis'
+  import type { TypedArtifact } from '@/types/artifacts'
   import type { ResearchProject } from '@/types/projects'
   import type { ProteinDetail, ProteinStructureDetail, TargetSummary } from '@/types/targets'
   import type { MdSubmitParams } from '@/types/md'
@@ -175,13 +256,20 @@
   const { t } = useI18n()
   const router = useRouter()
   const route = useRoute()
+  const PROTEIN_ACCEPT = '.pdb'
   const LIGAND_ACCEPT = '.sdf,.mol,.mol2'
   const LIGAND_EXTENSIONS = new Set(['sdf', 'mol', 'mol2'])
+  /** 项目 3D 配体产物：只接受可被 MD 拓扑参数化的结构文件。 */
+  const LIGAND_ARTIFACT_EXTENSION_PATTERN = /\.(sdf|sd|mol|mol2)$/i
+  const ARTIFACT_REFRESH_TTL_MS = 30_000
   const targetsSequence = useRequestSequence()
   const proteinsSequence = useRequestSequence()
   const structuresSequence = useRequestSequence()
+  const artifactsSequence = useRequestSequence()
   const prefillSequence = useRequestSequence()
   let applyingPrefillProject = false
+  let artifactsLoadedAt = 0
+  let artifactsLoadedProjectId = ''
   const queryValue = (key: string): string | undefined => {
     const value = route.query[key]
     return typeof value === 'string' && value.trim() ? value : undefined
@@ -197,9 +285,20 @@
   const loadingProteins = ref(false)
   const loadingStructures = ref(false)
   const submitting = ref(false)
+  /** 蛋白输入：项目内结构级联 / 本地上传 PDB。 */
+  const proteinSource = ref<'project' | 'upload'>('project')
+  const uploadingProtein = ref(false)
+  const uploadedProteinFileId = ref<string | null>(null)
+  const proteinFilename = ref('')
+
+  /** 配体输入：本地上传 / 项目 3D 配体产物；两者都不选时为纯蛋白 MD。 */
+  const ligandSource = ref<'upload' | 'artifact'>('upload')
   const uploadingLigand = ref(false)
   const ligandFileId = ref<string | null>(null)
   const ligandFilename = ref('')
+  const ligandArtifactId = ref<string | undefined>(undefined)
+  const projectArtifacts = ref<TypedArtifact[]>([])
+  const artifactsLoading = ref(false)
 
   // 同类 MD 模型可自由选择；默认 gromacs；参数 schema 随模型切换。
   const {
@@ -272,11 +371,53 @@
     () => structures.value.find((structure) => structure.id === form.structureId) ?? null
   )
 
-  const complexFileId = computed(() => {
+  const selectedStructureFileId = computed(() => {
     const structure = selectedStructure.value
     if (!structure) return null
     return structure.prepared_file_id ?? structure.structure_file_id ?? null
   })
+
+  /** 提交时真正使用的蛋白文件：上传模式只认本地上传结果，避免项目级旧选择混入。 */
+  const complexFileId = computed(() =>
+    proteinSource.value === 'upload' ? uploadedProteinFileId.value : selectedStructureFileId.value
+  )
+
+  function artifactCandidateFilenames(artifact: TypedArtifact): string[] {
+    const version = artifact.latest_version
+    const names = version
+      ? [version.filename, ...(version.files ?? []).map(file => file.filename)]
+      : [artifact.name]
+    return names.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+  }
+
+  function is3dLigandArtifact(artifact: TypedArtifact): boolean {
+    const filenames = artifactCandidateFilenames(artifact)
+    const hasLigandFilename = filenames.some(name => LIGAND_ARTIFACT_EXTENSION_PATTERN.test(name.trim()))
+    const explicitTypes = [artifact.artifact_type, artifact.semantic_type, artifact.standard_type]
+      .filter((value): value is string => typeof value === 'string' && Boolean(value))
+    if (explicitTypes.length > 0) {
+      const isLigand = explicitTypes.some(
+        value => value === 'ligand_structure' || value.startsWith('ligand_structure@')
+      )
+      return isLigand && hasLigandFilename
+    }
+    return hasLigandFilename
+  }
+
+  const ligandArtifactOptions = computed(() =>
+    projectArtifacts.value
+      .filter(is3dLigandArtifact)
+      .map(artifact => {
+        const filename = artifact.latest_version?.filename || artifact.name || ''
+        const name = artifact.name || filename || artifact.id
+        const version = artifact.latest_version?.version
+        const detail = [filename, typeof version === 'number' ? `v${version}` : ''].filter(Boolean).join(' · ')
+        return {
+          label: detail ? `${name} (${detail})` : name,
+          value: artifact.latest_version?.id || artifact.id
+        }
+      })
+  )
 
   const durationNs = computed(
     () => (Number(params.value.nsteps ?? 0) * Number(params.value.dt ?? 0)) / 1000
@@ -359,7 +500,13 @@
   function handleProjectChange(): void {
     prefillSequence.invalidate()
     clearProjectDescendants()
-    if (form.projectId) void loadTargets(form.projectId)
+    clearProteinUpload()
+    resetLigandArtifacts()
+    clearLigand()
+    if (form.projectId) {
+      void loadTargets(form.projectId)
+      if (ligandSource.value === 'artifact') void loadProjectArtifacts()
+    }
   }
 
   function clearProjectDescendants(): void {
@@ -404,6 +551,7 @@
     const current = () => prefillSequence.isCurrent(seq) && route.query.project_id === query.project
     const warn = () => message.warning(t('md.submit.prefillMismatch'))
     if (!projects.value.some(item => item.id === query.project)) { warn(); return }
+    if (query.structure && !uploadedProteinFileId.value) proteinSource.value = 'project'
     applyingPrefillProject = true
     form.projectId = query.project
     applyingPrefillProject = false
@@ -458,16 +606,115 @@
     () => void applyQueryPrefill()
   )
 
+  watch(proteinSource, source => {
+    // 切换来源后旧选择不再参与提交，清掉避免"看着是 A、提交的是 B"。
+    if (source === 'upload') {
+      structuresSequence.invalidate()
+      form.structureId = undefined
+      loadingStructures.value = false
+    } else {
+      clearProteinUpload()
+    }
+  })
+
+  watch(ligandSource, source => {
+    if (source === 'upload') {
+      resetLigandArtifacts()
+    } else {
+      clearLigand()
+      if (form.projectId) void loadProjectArtifacts()
+    }
+  })
+
   function clearLigand(): void {
     ligandFileId.value = null
     ligandFilename.value = ''
   }
 
+  function clearProteinUpload(): void {
+    uploadedProteinFileId.value = null
+    proteinFilename.value = ''
+  }
+
+  function resetLigandArtifacts(): void {
+    artifactsSequence.invalidate()
+    ligandArtifactId.value = undefined
+    projectArtifacts.value = []
+    artifactsLoadedAt = 0
+    artifactsLoadedProjectId = ''
+    artifactsLoading.value = false
+  }
+
+  async function loadProjectArtifacts(): Promise<void> {
+    const parent = form.projectId
+    const seq = artifactsSequence.next()
+    if (!parent) {
+      projectArtifacts.value = []
+      artifactsLoadedAt = 0
+      artifactsLoadedProjectId = ''
+      artifactsLoading.value = false
+      return
+    }
+    artifactsLoading.value = true
+    try {
+      const response = await getAllProjectArtifacts(parent)
+      if (artifactsSequence.isCurrent(seq) && form.projectId === parent) {
+        projectArtifacts.value = response.data.items ?? []
+        artifactsLoadedAt = Date.now()
+        artifactsLoadedProjectId = parent
+        if (
+          ligandArtifactId.value &&
+          !ligandArtifactOptions.value.some(option => option.value === ligandArtifactId.value)
+        ) {
+          ligandArtifactId.value = undefined
+          message.warning(t('md.submit.ligandArtifactRemoved'))
+        }
+      }
+    } catch (error) {
+      if (artifactsSequence.isCurrent(seq) && form.projectId === parent) {
+        projectArtifacts.value = []
+        message.error(errorMessage(error, t('md.common.loadFailed')))
+      }
+    } finally {
+      if (artifactsSequence.isCurrent(seq)) artifactsLoading.value = false
+    }
+  }
+
+  function handleLigandArtifactDropdownOpen(open: boolean): void {
+    if (!open || !form.projectId) return
+    const isFresh =
+      artifactsLoadedProjectId === form.projectId &&
+      artifactsLoadedAt > 0 &&
+      Date.now() - artifactsLoadedAt < ARTIFACT_REFRESH_TTL_MS
+    if (!isFresh) void loadProjectArtifacts()
+  }
+
   function applyLigandPrefill(): void {
     const fileId = queryValue('ligand_file_id')
     if (!fileId || ligandFileId.value === fileId) return
+    ligandSource.value = 'upload'
     ligandFileId.value = fileId
     ligandFilename.value = queryValue('ligand_name') ?? t('md.submit.ligandFromDocking')
+  }
+
+  async function handleProteinBeforeUpload(file: File): Promise<boolean> {
+    const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+    if (extension !== 'pdb') {
+      message.error(t('md.submit.proteinFormatUnsupported'))
+      return false
+    }
+    uploadingProtein.value = true
+    try {
+      const response = await uploadFile(file)
+      uploadedProteinFileId.value = response.data.id
+      proteinFilename.value = file.name
+      message.success(t('md.submit.proteinUploadSuccess'))
+    } catch (error) {
+      message.error(errorMessage(error, t('md.submit.proteinUploadFailed')))
+    } finally {
+      uploadingProtein.value = false
+    }
+    return false
   }
 
   async function handleLigandBeforeUpload(file: File): Promise<boolean> {
@@ -495,6 +742,10 @@
     form.targetId = undefined
     form.proteinId = undefined
     form.structureId = undefined
+    proteinSource.value = 'project'
+    clearProteinUpload()
+    ligandSource.value = 'upload'
+    resetLigandArtifacts()
     clearLigand()
     params.value = buildDefaultValues(parameterSchema.value)
     targets.value = []
@@ -509,12 +760,15 @@
       message.warning(t('md.submit.projectRequired'))
       return
     }
-    const structure = selectedStructure.value
-    const fileId = structure?.prepared_file_id ?? structure?.structure_file_id ?? null
+    const fileId = complexFileId.value
     if (!fileId) {
-      message.warning(t('md.submit.structureRequired'))
+      message.warning(
+        proteinSource.value === 'upload' ? t('md.submit.proteinUploadRequired') : t('md.submit.structureRequired')
+      )
       return
     }
+    const ligandFile = ligandSource.value === 'upload' ? ligandFileId.value : null
+    const ligandArtifact = ligandSource.value === 'artifact' ? ligandArtifactId.value || null : null
     const schema = parameterSchema.value
     const values = formParams.value
     if (validateParameters(schema, values).length > 0) return
@@ -540,7 +794,8 @@
         toolVersionId,
         params: snapshot.params,
         complexFileId: snapshot.complexFileId,
-        ligandFileId: ligandFileId.value,
+        ligandFileId: ligandFile,
+        ligandArtifactId: ligandArtifact,
         name: snapshot.name
       })
       message.success(t('md.submit.submitSuccess'))
@@ -615,6 +870,16 @@
 
   .md-submit__ligand-hint {
     margin: @spacing-xs 0 0;
+  }
+
+  .md-submit__protein-alert {
+    margin-top: @spacing-sm;
+  }
+
+  .md-submit__artifact-select {
+    width: 100%;
+    max-width: 420px;
+    margin-top: @spacing-sm;
   }
 
   .md-submit__estimate {

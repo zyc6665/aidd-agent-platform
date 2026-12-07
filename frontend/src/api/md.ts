@@ -62,14 +62,18 @@ export interface SubmitMdTaskInput {
   complexFileId: string
   /** 可选小分子配体文件 id（SDF/MOL/MOL2），传入时运行复合物 MD 与相互作用分析。 */
   ligandFileId?: string | null
+  /** 项目内 3D 配体产物版本 id；与 `ligandFileId` 互斥，优先使用本地上传文件。 */
+  ligandArtifactId?: string | null
   name?: string
 }
 
 /** 提交 MD 任务，返回新任务 id。 */
 export async function submitMdTask(input: SubmitMdTaskInput): Promise<string> {
+  const ligandFileId = input.ligandFileId || null
+  const ligandArtifactId = ligandFileId ? null : input.ligandArtifactId || null
   const standardInputUploads: Record<string, string> = {
     protein_pdb: input.complexFileId,
-    ...(input.ligandFileId ? { ligand_sdf: input.ligandFileId } : {})
+    ...(ligandFileId ? { ligand_sdf: ligandFileId } : {})
   }
   const response = await createTask({
     name: input.name,
@@ -77,6 +81,7 @@ export async function submitMdTask(input: SubmitMdTaskInput): Promise<string> {
     tool_id: input.toolId,
     tool_version_id: input.toolVersionId,
     params: { ...input.params },
+    ...(ligandArtifactId ? { input_bindings: { ligand_sdf: ligandArtifactId } } : {}),
     standard_input_uploads: standardInputUploads
   })
   return response.data.id
