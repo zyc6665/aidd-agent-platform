@@ -125,6 +125,15 @@
               </a-button>
             </div>
             <a-alert
+              v-if="proteinInspectionIssues.length > 0"
+              type="warning"
+              show-icon
+              class="md-submit__protein-alert"
+              :message="t('md.submit.proteinInspectionWarningTitle')"
+              :description="proteinInspectionWarningDescription"
+              data-testid="md-protein-inspection-warning"
+            />
+            <a-alert
               type="info"
               show-icon
               class="md-submit__protein-alert"
@@ -257,6 +266,8 @@
   const router = useRouter()
   const route = useRoute()
   const PROTEIN_ACCEPT = '.pdb'
+  const PDB_WATER_RESIDUES = new Set(['HOH', 'WAT', 'DOD', 'SOL'])
+  type PdbInspectionIssue = 'hetatm' | 'altloc' | 'modres'
   const LIGAND_ACCEPT = '.sdf,.mol,.mol2'
   const LIGAND_EXTENSIONS = new Set(['sdf', 'mol', 'mol2'])
   /** 项目 3D 配体产物：只接受可被 MD 拓扑参数化的结构文件。 */
@@ -290,6 +301,7 @@
   const uploadingProtein = ref(false)
   const uploadedProteinFileId = ref<string | null>(null)
   const proteinFilename = ref('')
+  const proteinInspectionIssues = ref<PdbInspectionIssue[]>([])
 
   /** 配体输入：本地上传 / 项目 3D 配体产物；两者都不选时为纯蛋白 MD。 */
   const ligandSource = ref<'upload' | 'artifact'>('upload')
@@ -381,6 +393,15 @@
   const complexFileId = computed(() =>
     proteinSource.value === 'upload' ? uploadedProteinFileId.value : selectedStructureFileId.value
   )
+
+  const proteinInspectionWarningDescription = computed(() => {
+    const labels = proteinInspectionIssues.value.map(issue => {
+      if (issue === 'hetatm') return t('md.submit.proteinIssueHetatm')
+      if (issue === 'altloc') return t('md.submit.proteinIssueAltloc')
+      return t('md.submit.proteinIssueModres')
+    })
+    return t('md.submit.proteinInspectionWarningDesc', { issues: labels.join(' / ') })
+  })
 
   function artifactCandidateFilenames(artifact: TypedArtifact): string[] {
     const version = artifact.latest_version
@@ -634,6 +655,7 @@
   function clearProteinUpload(): void {
     uploadedProteinFileId.value = null
     proteinFilename.value = ''
+    proteinInspectionIssues.value = []
   }
 
   function resetLigandArtifacts(): void {
@@ -697,6 +719,62 @@
     ligandFilename.value = queryValue('ligand_name') ?? t('md.submit.ligandFromDocking')
   }
 
+  function inspectPdbContent(content: string): PdbInspectionIssue[] {
+    let hasHetatm = false
+    let hasAltLoc = false
+    let hasModres = false
+    const altLocs = new Set<string>()
+
+    for (const rawLine of content.split(/\r?\n/)) {
+      const isAtom = rawLine.startsWith('ATOM  ') || rawLine.startsWith('ATOM\t') || rawLine === 'ATOM'
+      const isHetatm = rawLine.startsWith('HETATM')
+      if (isHetatm) {
+        const resName = rawLine.slice(17, 20).trim().toUpperCase()
+        if (!PDB_WATER_RESIDUES.has(resName)) {
+          hasHetatm = true
+        }
+      }
+      if ((isAtom || isHetatm) && rawLine.length > 16) {
+        const altLoc = rawLine[16]
+        if (altLoc && altLoc !== ' ') {
+          altLocs.add(altLoc)
+          if (altLoc !== 'A' || altLocs.size > 1) {
+            hasAltLoc = true
+          }
+        }
+      }
+      if (rawLine.startsWith('MODRES')) {
+        hasModres = true
+      }
+      if (hasHetatm && hasAltLoc && hasModres) break
+    }
+
+    const issues: PdbInspectionIssue[] = []
+    if (hasHetatm) issues.push('hetatm')
+    if (hasAltLoc) issues.push('altloc')
+    if (hasModres) issues.push('modres')
+    return issues
+  }
+
+  async function readLocalPdbText(file: File): Promise<string | null> {
+    try {
+      if (typeof file.text === 'function') {
+        return await file.text()
+      }
+      if (typeof FileReader !== 'undefined') {
+        return await new Promise<string | null>((resolve) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+          reader.onerror = () => resolve(null)
+          reader.readAsText(file)
+        })
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
   async function handleProteinBeforeUpload(file: File): Promise<boolean> {
     const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
     if (extension !== 'pdb') {
@@ -705,9 +783,11 @@
     }
     uploadingProtein.value = true
     try {
-      const response = await uploadFile(file)
+      const response = await uploadFile(file, { project_id: form.projectId || undefined })
+      const pdbText = await readLocalPdbText(file)
       uploadedProteinFileId.value = response.data.id
       proteinFilename.value = file.name
+      proteinInspectionIssues.value = pdbText ? inspectPdbContent(pdbText) : []
       message.success(t('md.submit.proteinUploadSuccess'))
     } catch (error) {
       message.error(errorMessage(error, t('md.submit.proteinUploadFailed')))

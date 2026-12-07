@@ -43,11 +43,13 @@ type MdSubmitVm = {
   structures: typeof structure[]
   proteinSource: 'project' | 'upload'
   uploadedProteinFileId: string | null
+  proteinInspectionIssues: Array<'hetatm' | 'altloc' | 'modres'>
   ligandSource: 'upload' | 'artifact'
   ligandFileId: string | null
   ligandArtifactId: string | undefined
   projectArtifacts: ReturnType<typeof makeArtifact>[]
   ligandArtifactOptions: Array<{ value: string }>
+  clearProteinUpload: () => void
   handleProteinBeforeUpload: (file: File) => Promise<boolean>
   handleLigandBeforeUpload: (file: File) => Promise<boolean>
   handleLigandArtifactDropdownOpen: (open: boolean) => void
@@ -160,23 +162,62 @@ describe('MdSubmit', () => {
     expect(vm.ligandSource).toBe('upload')
   })
 
-  it('uploads a local PDB and submits the uploaded file ID as complexFileId', async () => {
+  it('uploads a local PDB with project_id and submits the uploaded file ID as complexFileId', async () => {
     api.uploadFile.mockResolvedValueOnce({ data: { id: 'pdb-file-1' } })
     const wrapper = makeWrapper()
     await flushPromises()
     const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.form.projectId = 'p1'
     vm.proteinSource = 'upload'
     await flushPromises()
 
-    const ret = await vm.handleProteinBeforeUpload(new File(['ATOM\n'], 'complex.pdb'))
+    const cleanPdb = [
+      'ATOM      1  N   ALA A   1      11.104  13.207  10.000  1.00 20.00           N',
+      'HETATM    2  O   HOH A 101      14.000  15.000  16.000  1.00 30.00           O',
+      'END'
+    ].join('\n')
+    const ret = await vm.handleProteinBeforeUpload(new File([cleanPdb], 'complex.pdb'))
+    await flushPromises()
     expect(ret).toBe(false)
-    expect(api.uploadFile).toHaveBeenCalledWith(expect.objectContaining({ name: 'complex.pdb' }))
+    expect(api.uploadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'complex.pdb' }),
+      { project_id: 'p1' }
+    )
+    expect(vm.proteinInspectionIssues).toEqual([])
+    expect(wrapper.find('[data-testid="md-protein-inspection-warning"]').exists()).toBe(false)
 
-    vm.form.projectId = 'p1'
     await vm.handleSubmit()
     expect(api.submitMdTask).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: 'p1', complexFileId: 'pdb-file-1' })
     )
+  })
+
+  it('shows a stronger preparation warning for raw crystal PDBs and clears it on reset/clear', async () => {
+    api.uploadFile.mockResolvedValue({ data: { id: 'raw-pdb-1' } })
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+    vm.form.projectId = 'p1'
+    vm.proteinSource = 'upload'
+    await flushPromises()
+
+    const rawCrystalPdb = [
+      'MODRES 1ABC MSE A   10  MET  SELENOMETHIONINE',
+      'ATOM      1  N  AALA A   1      11.104  13.207  10.000  0.50 20.00           N',
+      'ATOM      2  N  BALA A   1      11.204  13.307  10.100  0.50 20.00           N',
+      'HETATM 1001  C1  LIG A 201      15.104  16.207  17.000  1.00 25.00           C',
+      'END'
+    ].join('\n')
+    await vm.handleProteinBeforeUpload(new File([rawCrystalPdb], '1abc.pdb'))
+    await flushPromises()
+
+    expect(vm.proteinInspectionIssues).toEqual(['hetatm', 'altloc', 'modres'])
+    expect(wrapper.find('[data-testid="md-protein-inspection-warning"]').exists()).toBe(true)
+
+    vm.clearProteinUpload()
+    await flushPromises()
+    expect(vm.proteinInspectionIssues).toEqual([])
+    expect(wrapper.find('[data-testid="md-protein-inspection-warning"]').exists()).toBe(false)
   })
 
   it('rejects a non-PDB local protein file', async () => {
