@@ -113,6 +113,147 @@ def test_validate_rejects_unregistered_kubernetes_resource_profile():
         )
 
 
+def test_validate_accepts_tool_package_v2_config_image_and_dict_profile():
+    digest = "sha256:" + "b" * 64
+    image = f"registry.example/aidd/compute-boltz2-affinity@{digest}"
+    config = validate_tool_import_config(
+        {
+            "name": "Boltz-2 affinity prediction",
+            "slug": "boltz2-affinity-prediction",
+            "version": "1.0.0",
+            "tool_config": {
+                "type": "k8s_job",
+                "image": image,
+                "runtime": {"weights": {"mounts": []}},
+                "resource_profile": {"tier": "gpu", "cpu": 8, "memory_gb": 32},
+                "input_schema": {"type": "object", "properties": {}},
+                "output_schema": {"type": "object", "properties": {}},
+                "tool_package_manifest": {
+                    "api_version": "aidd.sciminer/tool-package",
+                    "kind": "ToolPackage",
+                    "runtime": {
+                        "artifacts": {
+                            "primary": {
+                                "kind": "container",
+                                "image": image,
+                                "image_digest": digest,
+                            }
+                        }
+                    },
+                },
+            },
+        }
+    )
+
+    assert config["tool_config"]["image"] == image
+
+
+def test_validate_rejects_tool_package_v2_manifest_only_image_and_variant_resources():
+    digest = "sha256:" + "c" * 64
+    image = f"registry.example/aidd/compute-gromacs@{digest}"
+    with pytest.raises(ToolImportConfigError, match="immutable sha256 digest"):
+        validate_tool_import_config(
+            {
+                "name": "GROMACS MD",
+                "slug": "gromacs-md",
+                "version": "1.0.0",
+                "tool_config": {
+                    "type": "k8s_job",
+                    "variant": "cpu",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                    "tool_package_manifest": {
+                        "api_version": "aidd.sciminer/tool-package",
+                        "kind": "ToolPackage",
+                        "runtime": {
+                            "artifacts": {
+                                "primary": {
+                                    "kind": "container",
+                                    "image": image,
+                                    "image_digest": digest,
+                                }
+                            }
+                        },
+                        "variants": [
+                            {
+                                "name": "cpu",
+                                "resources": {"cpu": 4, "memory_mb": 8192},
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+
+
+def test_validate_rejects_tool_package_v2_dict_resource_profile_with_unknown_keys():
+    digest = "sha256:" + "c" * 64
+    image = f"registry.example/aidd/compute-gromacs@{digest}"
+    with pytest.raises(ToolImportConfigError, match="unsupported keys.*memory_mb"):
+        validate_tool_import_config(
+            {
+                "name": "GROMACS MD",
+                "slug": "gromacs-md",
+                "version": "1.0.0",
+                "tool_config": {
+                    "type": "k8s_job",
+                    "image": image,
+                    "resource_profile": {"cpu": 4, "memory_mb": 8192},
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                },
+            }
+        )
+
+
+def test_validate_rejects_tool_package_v2_config_without_immutable_digest():
+    with pytest.raises(ToolImportConfigError, match="immutable sha256 digest"):
+        validate_tool_import_config(
+            {
+                "name": "Boltz-2 affinity prediction",
+                "slug": "boltz2-affinity-prediction",
+                "version": "1.0.0",
+                "tool_config": {
+                    "type": "k8s_job",
+                    "image": "registry.example/aidd/compute-boltz2-affinity:latest",
+                    "resource_profile": {"tier": "gpu"},
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                    "tool_package_manifest": {
+                        "api_version": "aidd.sciminer/tool-package",
+                        "kind": "ToolPackage",
+                        "runtime": {
+                            "artifacts": {
+                                "primary": {
+                                    "kind": "container",
+                                    "image": "registry.example/aidd/compute-boltz2-affinity:latest",
+                                }
+                            }
+                        },
+                    },
+                },
+            }
+        )
+
+
+def test_validate_rejects_tool_package_v2_config_without_resource_profile():
+    digest = "sha256:" + "d" * 64
+    with pytest.raises(ToolImportConfigError, match="resource_profile"):
+        validate_tool_import_config(
+            {
+                "name": "GROMACS MD",
+                "slug": "gromacs-md",
+                "version": "1.0.0",
+                "tool_config": {
+                    "type": "k8s_job",
+                    "image": f"registry.example/aidd/compute-gromacs@{digest}",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "output_schema": {"type": "object", "properties": {}},
+                },
+            }
+        )
+
+
 def test_tool_presentation_uses_backend_package_import_for_tool_config() -> None:
     """工具契约校验不应通过修改 sys.path 依赖仓库根目录模块。"""
     source = Path("backend/app/services/tool_presentation.py").read_text(encoding="utf-8")
