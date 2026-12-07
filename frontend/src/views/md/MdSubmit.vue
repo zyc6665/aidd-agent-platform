@@ -114,9 +114,9 @@
           <a-divider orientation="left">{{ t('md.submit.paramsTitle') }}</a-divider>
 
           <ModelParameterForm
-            v-if="selectedOption?.parameterSchema"
-            v-model="params"
-            :schema="selectedOption.parameterSchema"
+            v-if="parameterSchema"
+            v-model="formParams"
+            :schema="parameterSchema"
             :disabled="submitting"
           />
 
@@ -160,6 +160,7 @@
   import ModelSelect from '@/components/design/ModelSelect.vue'
   import ModelParameterForm from '@/components/design/ModelParameterForm.vue'
   import { useModelOptions } from '@/composables/useModelOptions'
+  import { useParameterMemory } from '@/composables/useParameterMemory'
   import {
     buildDefaultValues,
     normalizeParameters,
@@ -225,6 +226,38 @@
     structureId: undefined
   })
   const params = ref<ParameterValues>({})
+  const parameterSchema = computed(() => {
+    const schema = selectedOption.value?.parameterSchema ?? null
+    const forceField = schema?.properties.force_field
+    if (!schema || !forceField) return schema
+
+    // GAFF2 ligand parameters require an AMBER protein force field.
+    const amberOptions = (forceField.enum ?? []).filter(
+      (option): option is string => typeof option === 'string' && /^amber/i.test(option)
+    )
+    return {
+      ...schema,
+      properties: {
+        ...schema.properties,
+        force_field: {
+          ...forceField,
+          enum: amberOptions,
+          default: amberOptions[0],
+          hidden: forceField.hidden || amberOptions.length === 0
+        }
+      }
+    }
+  })
+  const parameterMemory = useParameterMemory({ scope: 'md', slug: selectedSlug, schema: parameterSchema })
+  const formParams = computed({
+    get: () => {
+      const value = params.value.force_field
+      if (typeof value !== 'string' || !/charmm/i.test(value)) return params.value
+      const fallback = parameterSchema.value?.properties.force_field?.default
+      return { ...params.value, force_field: typeof fallback === 'string' ? fallback : undefined }
+    },
+    set: (values: ParameterValues) => { params.value = values }
+  })
 
   const projectOptions = computed(() => projects.value.map((project) => ({ value: project.id, label: project.name })))
   const targetOptions = computed(() => targets.value.map((target) => ({ value: target.id, label: target.name })))
@@ -252,7 +285,7 @@
   const canSubmit = computed(
     () =>
       Boolean(form.projectId && complexFileId.value) &&
-      validateParameters(selectedOption.value?.parameterSchema ?? null, params.value).length === 0
+      validateParameters(parameterSchema.value, formParams.value).length === 0
   )
 
   const estimateHours = computed(() =>
@@ -463,7 +496,7 @@
     form.proteinId = undefined
     form.structureId = undefined
     clearLigand()
-    params.value = buildDefaultValues(selectedOption.value?.parameterSchema ?? null)
+    params.value = buildDefaultValues(parameterSchema.value)
     targets.value = []
     proteins.value = []
     structures.value = []
@@ -482,10 +515,10 @@
       message.warning(t('md.submit.structureRequired'))
       return
     }
-    const tool = selectedOption.value
-    const schema = tool?.parameterSchema ?? null
-    const params2 = normalizeParameters(schema, params.value) as unknown as MdSubmitParams
-    if (validateParameters(schema, params.value).length > 0) return
+    const schema = parameterSchema.value
+    const values = formParams.value
+    if (validateParameters(schema, values).length > 0) return
+    const params2 = normalizeParameters(schema, values) as unknown as MdSubmitParams
     submitting.value = true
     const snapshot = {
       projectId: form.projectId,
@@ -520,9 +553,9 @@
   }
 
   watch(
-    selectedOption,
-    option => {
-      params.value = buildDefaultValues(option?.parameterSchema ?? null)
+    parameterSchema,
+    schema => {
+      params.value = schema ? parameterMemory.restore(schema).values : {}
     },
     { immediate: true }
   )

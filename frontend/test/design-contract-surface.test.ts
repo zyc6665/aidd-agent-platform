@@ -48,8 +48,8 @@ describe('设计流程参数按选中模型动态渲染', () => {
     const mdPage = source('src/views/md/MdSubmit.vue')
     const mdApi = source('src/api/md.ts')
     expect(mdPage).toContain('ModelParameterForm')
-    expect(mdPage).toContain('selectedOption?.parameterSchema')
-    expect(mdPage).not.toContain('force_field')
+    expect(mdPage).toContain('selectedOption.value?.parameterSchema')
+    expect(mdPage).toContain(':schema="parameterSchema"')
     expect(mdApi).toContain('protein_pdb: input.complexFileId')
   })
 

@@ -72,7 +72,8 @@ test('api/md.ts 的 tool slug 与冻结契约一致', () => {
 test('MdSubmit 参数由 gromacs-md 模型 schema 动态渲染', () => {
   const source = readSource('src/views/md/MdSubmit.vue')
   assert.ok(source.includes('ModelParameterForm'), 'MdSubmit 未使用模型参数表单')
-  assert.ok(source.includes('selectedOption?.parameterSchema'), 'MdSubmit 未读取模型参数 schema')
+  assert.ok(source.includes('selectedOption.value?.parameterSchema'), 'MdSubmit 未读取模型参数 schema')
+  assert.ok(source.includes(':schema="parameterSchema"'), 'MdSubmit 未将处理后的模型参数 schema 传给表单')
   assert.ok(source.includes('MD_TOOL_SLUG'), 'MdSubmit 未引用 MD_TOOL_SLUG')
   assert.ok(source.includes('estimateMdRuntimeHours'), 'MdSubmit 未使用耗时估算')
 })
