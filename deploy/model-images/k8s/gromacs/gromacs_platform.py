@@ -908,6 +908,21 @@ def run_pipeline(
     custom_zip: Path | None = None,
     ligand_config: Any | None = None,
 ) -> dict[str, Any]:
+    has_ligand_inputs = any(item is not None for item in (ligand_sdf, custom_itp, custom_zip))
+    prep_cfg: Any | None = None
+    if has_ligand_inputs:
+        try:
+            from ligand_parameterizer import LigandPrepConfig, resolve_ligand_mode, validate_force_field_for_gaff2
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from ligand_parameterizer import LigandPrepConfig, resolve_ligand_mode, validate_force_field_for_gaff2
+        prep_cfg = ligand_config if ligand_config is not None else LigandPrepConfig()
+        # GAFF2 ligand parameters carry AMBER atom types and 1-4 scaling. Reject charmm36 (and
+        # every other non-AMBER protein force field) before pdb2gmx writes an unusable topology.
+        if resolve_ligand_mode(getattr(prep_cfg, "mode", "auto"), ligand_sdf=ligand_sdf,
+                               custom_itp=custom_itp, custom_zip=custom_zip) == "gaff2_acpype":
+            validate_force_field_for_gaff2(force_field)
+
     clean = work / "protein_clean.pdb"
     sanitize_pdb(protein, clean)
 
@@ -917,11 +932,10 @@ def run_pipeline(
 
     param_lig = None
     start_gro = "processed.gro"
-    if any(item is not None for item in (ligand_sdf, custom_itp, custom_zip)):
+    if has_ligand_inputs:
         progress(10, "parameterize ligand")
         try:
             from ligand_parameterizer import (
-                LigandPrepConfig,
                 merge_gro_files,
                 parameterize_ligand,
                 patch_topol_top,
@@ -929,13 +943,11 @@ def run_pipeline(
         except ImportError:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from ligand_parameterizer import (
-                LigandPrepConfig,
                 merge_gro_files,
                 parameterize_ligand,
                 patch_topol_top,
             )
 
-        prep_cfg = ligand_config if ligand_config is not None else LigandPrepConfig()
         param_lig = parameterize_ligand(
             work / "ligand_prep",
             config=prep_cfg,

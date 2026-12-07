@@ -12,6 +12,10 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 ALLOWED_CHARGE_METHODS = ("bcc", "gas")
+DEFAULT_ACPYPE_TIMEOUT_SEC = 600
+GAFF2_SUPPORTED_ELEMENTS = frozenset({"C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I"})
+_AMBER_FORCE_FIELD_PREFIX = "amber"
+_BASE36_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 DEFAULT_LIGAND_RESNAME = "LIG"
 MAX_ZIP_FILES = 32
 MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
@@ -62,9 +66,12 @@ class LigandPrepConfig:
     ligand_resname: str = DEFAULT_LIGAND_RESNAME
     net_charge: int | None = None
     charge_method: str = "bcc"
-    ligand_index: int = 0
+    # None means "not explicitly chosen": a multi-record SDF is rejected instead of silently
+    # using record 0, while an explicit index keeps selecting the original 0-based record.
+    ligand_index: int | None = None
     amber_root: str = "/opt/amber"
     acpype_bin: str = "acpype"
+    acpype_timeout_sec: int | None = None
 @dataclass(frozen=True)
 class ParameterizedLigand:
     mode: str
@@ -84,6 +91,89 @@ def validate_ligand_resname(resname: str) -> str:
     if resname in RESERVED_RESNAMES:
         raise LigandParameterizationError(f"reserved residue name: {resname}")
     return resname
+def resolve_ligand_mode(mode: str, *, ligand_sdf: Path | None = None,
+                        custom_itp: Path | None = None, custom_zip: Path | None = None) -> str:
+    text = str(mode or "auto")
+    if text != "auto":
+        return text
+    if custom_itp is not None or custom_zip is not None:
+        return "custom_itp"
+    return "gaff2_acpype" if ligand_sdf is not None else ""
+def validate_force_field_for_gaff2(force_field: str) -> str:
+    # GAFF2 ligand parameters only define AMBER atom types/1-4 scaling; mixing them with
+    # charmm36 (or any other non-AMBER protein force field) produces an unusable topology.
+    text = str(force_field or "").strip()
+    if not text.lower().startswith(_AMBER_FORCE_FIELD_PREFIX):
+        raise LigandParameterizationError(
+            f"{text or '<empty>'} is not AMBER-compatible: automatic GAFF2 ligand parameterization "
+            "only supports AMBER protein force fields (e.g. amber99sb-ildn); charmm36 is not supported. "
+            "Supply a custom ITP/GRO ligand topology, or switch to amber99sb-ildn."
+        )
+    return text
+def _base36_code(value: int, width: int) -> str:
+    if value < 1:
+        raise LigandParameterizationError("atom name counter must start at 1")
+    digits: list[str] = []
+    while value:
+        value, remainder = divmod(value, 36)
+        digits.append(_BASE36_DIGITS[remainder])
+    code = "".join(reversed(digits))
+    if len(code) > width:
+        raise LigandParameterizationError("ligand has too many atoms for unique 4-character PDB atom names")
+    return code.rjust(width, "0")
+def _pdb_atom_names(symbols: list[str]) -> list[str]:
+    # Uppercase base-36 counters never contain the lowercase second letter of Cl/Br, so a
+    # 1-char element cannot spell another element's 2-char symbol and collide with it.
+    counters: dict[str, int] = {}
+    names: list[str] = []
+    seen: set[str] = set()
+    for symbol in symbols:
+        width = 4 - len(symbol)
+        if width < 1:
+            raise LigandParameterizationError(f"cannot build a 4-character PDB atom name for element {symbol!r}")
+        counters[symbol] = counters.get(symbol, 0) + 1
+        name = f"{symbol}{_base36_code(counters[symbol], width)}"
+        if name in seen:
+            raise LigandParameterizationError(f"duplicate 4-character PDB atom name generated: {name}")
+        seen.add(name)
+        names.append(name)
+    return names
+def _fragment_formulas(fragments) -> list[str]:
+    from rdkit.Chem import rdMolDescriptors
+    formulas: list[str] = []
+    for fragment in fragments:
+        try:
+            formulas.append(rdMolDescriptors.CalcMolFormula(fragment))
+        except Exception:
+            formulas.append("unknown")
+    return formulas
+def _validate_ligand_composition(molecule) -> None:
+    from rdkit import Chem
+    fragments = Chem.GetMolFrags(molecule, asMols=True, sanitizeFrags=False)
+    if len(fragments) > 1:
+        formulas = ", ".join(_fragment_formulas(fragments))
+        raise LigandParameterizationError(
+            f"ligand has {len(fragments)} disconnected fragments ({formulas}); counterions/salts must be "
+            "stripped before MD (GAFF2 parameterization requires one connected molecule)"
+        )
+    unsupported = sorted({atom.GetSymbol() for atom in molecule.GetAtoms()} - GAFF2_SUPPORTED_ELEMENTS)
+    if unsupported:
+        raise LigandParameterizationError(
+            f"ligand contains element(s) unsupported by GAFF2: {', '.join(unsupported)}; supported elements "
+            "are C, H, N, O, S, P, F, Cl, Br, I (strip metals/counterions before MD)"
+        )
+def _validate_closed_shell(molecule, net_charge: int) -> None:
+    radicals = [atom.GetIdx() + 1 for atom in molecule.GetAtoms() if atom.GetNumRadicalElectrons() > 0]
+    if radicals:
+        raise LigandParameterizationError(
+            f"ligand has radical electron(s) on atom(s) {radicals[:10]}; check valence, protonation and net charge before MD"
+        )
+    electrons = sum(atom.GetAtomicNum() for atom in molecule.GetAtoms()) - int(net_charge)
+    if electrons % 2:
+        raise LigandParameterizationError(
+            f"ligand has an odd total electron count ({electrons} electrons with net charge {net_charge}); "
+            "check valence, protonation and net charge before MD"
+        )
 def _normalise_relative_path(raw: str) -> str:
     text = str(raw).strip().replace("\\", "/")
     if not text or text.startswith("/") or _DRIVE_RE.match(text):
@@ -646,8 +736,9 @@ def _validate_structure_consistency(itp_path: Path, gro_path: Path, *, expected_
         raise LigandParameterizationError(f"unexpected ligand residue name(s): {sorted(itp_resnames)}")
     return len(rows)
 def prepare_ligand_with_rdkit(ligand_path: Path, work_dir: Path, *, ligand_resname: str = DEFAULT_LIGAND_RESNAME,
-                              net_charge: int | None = None, ligand_index: int = 0) -> dict:
-    # Locate the original 0-based SDF record, require finite non-degenerate 3D, write .sdf + .pdb.
+                              net_charge: int | None = None, ligand_index: int | None = None) -> dict:
+    # Select the original 0-based SDF record (explicit index) or require one record, run the
+    # GAFF2 compatibility checks, require finite non-degenerate 3D, write .sdf + .pdb.
     from rdkit import Chem
     path, work = Path(ligand_path), Path(work_dir).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -655,8 +746,19 @@ def prepare_ligand_with_rdkit(ligand_path: Path, work_dir: Path, *, ligand_resna
         raise LigandParameterizationError(f"ligand file not found: {path}")
     resname, suffix = validate_ligand_resname(ligand_resname), path.suffix.lower()
     if suffix == ".sdf":
-        supplier, index = Chem.SDMolSupplier(str(path), removeHs=False), int(ligand_index)
-        if index < 0 or (hasattr(supplier, "__len__") and index >= len(supplier)):
+        supplier = Chem.SDMolSupplier(str(path), removeHs=False)
+        record_count = len(supplier) if hasattr(supplier, "__len__") else None
+        if ligand_index is None:
+            if record_count is not None and record_count > 1:
+                raise LigandParameterizationError(
+                    f"SDF contains {record_count} molecule records; automatic MD requires a single-molecule SDF. "
+                    "Split it into one molecule per file, launch complex MD from the docking pose detail view, "
+                    "or pass an explicit ligand_index."
+                )
+            index = 0
+        else:
+            index = int(ligand_index)
+        if index < 0 or (record_count is not None and index >= record_count):
             raise LigandParameterizationError(f"ligand index {index} out of range")
         try:
             molecule = supplier[index]
@@ -671,6 +773,7 @@ def prepare_ligand_with_rdkit(ligand_path: Path, work_dir: Path, *, ligand_resna
         raise LigandParameterizationError(f"unsupported ligand format: {suffix}")
     if molecule is None or molecule.GetNumAtoms() == 0:
         raise LigandParameterizationError(f"cannot read a non-empty molecule from {path}")
+    _validate_ligand_composition(molecule)
     if molecule.GetNumConformers() == 0 or not molecule.GetConformer().Is3D():
         raise LigandParameterizationError("ligand has no 3D coordinates")
     conformer = molecule.GetConformer()
@@ -683,9 +786,11 @@ def prepare_ligand_with_rdkit(ligand_path: Path, work_dir: Path, *, ligand_resna
     inferred = sum(atom.GetFormalCharge() for atom in molecule.GetAtoms())
     if net_charge is not None and int(net_charge) != inferred:
         raise LigandParameterizationError(f"net charge mismatch: config {net_charge}, molecule {inferred}")
+    _validate_closed_shell(molecule, inferred)
     molecule.SetProp("_Name", resname)
-    for index, atom in enumerate(molecule.GetAtoms(), start=1):
-        atom.SetMonomerInfo(Chem.AtomPDBResidueInfo(atomName=f"{atom.GetSymbol()}{index}"[:4], residueName=resname, residueNumber=1, chainId="A", isHeteroAtom=True))
+    atom_names = _pdb_atom_names([atom.GetSymbol() for atom in molecule.GetAtoms()])
+    for atom, atom_name in zip(molecule.GetAtoms(), atom_names):
+        atom.SetMonomerInfo(Chem.AtomPDBResidueInfo(atomName=atom_name, residueName=resname, residueNumber=1, chainId="A", isHeteroAtom=True))
     sdf, pdb = work / "ligand.sdf", work / "ligand.pdb"
     writer = Chem.SDWriter(str(sdf))
     writer.write(molecule)
@@ -706,6 +811,56 @@ def resolve_amber_env(amber_root: str | Path, base_env: dict | None = None) -> d
                 "LD_LIBRARY_PATH": f"{conda / 'lib'}{os.pathsep}{amber / 'lib'}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}",
                 "OMPI_MCA_plm": "isolated", "OMPI_MCA_rmaps_base_oversubscribe": "1"})
     return env
+def _decode_process_output(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+def _text_tail(path: Path, limit: int = 1200) -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    return text[-limit:].strip()
+def _acpype_diagnostics(result, acpype_dir: Path, limit: int = 1200) -> str:
+    parts: list[str] = []
+    stderr = _decode_process_output(getattr(result, "stderr", "")).strip()
+    stdout = _decode_process_output(getattr(result, "stdout", "")).strip()
+    if stderr:
+        parts.append(f"stderr:\n{stderr[-limit:]}")
+    if stdout:
+        parts.append(f"stdout:\n{stdout[-limit:]}")
+    for sqm_out in sorted(Path(acpype_dir).rglob("sqm.out")):
+        tail = _text_tail(sqm_out, limit)
+        if tail:
+            parts.append(f"{sqm_out.name} tail:\n{tail}")
+            break
+    return "\n".join(parts)
+def _resolve_acpype_timeout_sec(config: LigandPrepConfig) -> float:
+    value = config.acpype_timeout_sec
+    if value is None:
+        raw = os.environ.get("ACPYPE_TIMEOUT_SEC")
+        value = raw if raw not in (None, "") else DEFAULT_ACPYPE_TIMEOUT_SEC
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError) as exc:
+        raise LigandParameterizationError(f"invalid acpype timeout: {value!r}") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise LigandParameterizationError(f"invalid acpype timeout: {value!r} (must be a positive number of seconds)")
+    return timeout
+def _raise_acpype_timeout(exc: subprocess.TimeoutExpired, acpype_dir: Path, timeout_sec: float) -> None:
+    diagnostics = _acpype_diagnostics(exc, acpype_dir)
+    # subprocess.run already killed the child; drop the scratch tree so a retry cannot see partial output.
+    shutil.rmtree(acpype_dir, ignore_errors=True)
+    message = (
+        f"acpype timed out after {timeout_sec:g} seconds; the ligand conformer may be poorly embedded "
+        'or antechamber may be stuck. Inspect the input conformer or retry with charge_method="gas"; '
+        "increase ACPYPE_TIMEOUT_SEC if the calculation is legitimately slow."
+    )
+    if diagnostics:
+        message = f"{message}\n{diagnostics}"
+    raise LigandParameterizationError(message) from exc
 def _run_custom_bundle(work: Path, config: LigandPrepConfig, resname: str, ligand_sdf: Path | None, custom_itp: Path | None,
                        custom_prm: Path | None, custom_gro: Path | None, custom_zip: Path | None) -> ParameterizedLigand:
     source_itp, source_prm, source_gro = (Path(p) if p else None for p in (custom_itp, custom_prm, custom_gro))
@@ -767,9 +922,22 @@ def _run_acpype_mode(work: Path, config: LigandPrepConfig, resname: str, ligand_
     # acpype names its outputs after -b, so the command and the artefact lookup must share this exact basename.
     command = build_acpype_command(prepared["pdb"], ligand_resname=resname, charge_method=config.charge_method, net_charge=prepared["net_charge"], acpype_bin=config.acpype_bin)
     env = resolve_amber_env(config.amber_root)
-    result = runner(command, cwd=acpype_dir, env=env) if runner is not None else subprocess.run(command, cwd=str(acpype_dir), env=env, text=True, capture_output=True, check=False)
+    timeout_sec = _resolve_acpype_timeout_sec(config)
+    if runner is not None:
+        try:
+            result = runner(command, cwd=acpype_dir, env=env)
+        except subprocess.TimeoutExpired as exc:
+            _raise_acpype_timeout(exc, acpype_dir, timeout_sec)
+    else:
+        try:
+            result = subprocess.run(command, cwd=str(acpype_dir), env=env, text=True, capture_output=True,
+                                    check=False, timeout=timeout_sec)
+        except subprocess.TimeoutExpired as exc:
+            _raise_acpype_timeout(exc, acpype_dir, timeout_sec)
     if getattr(result, "returncode", 1) != 0:
-        raise LigandParameterizationError("acpype failed: " + str(getattr(result, "stderr", ""))[-1200:])
+        diagnostics = _acpype_diagnostics(result, acpype_dir)
+        code = getattr(result, "returncode", 1)
+        raise LigandParameterizationError(f"acpype failed with exit code {code}" + (f":\n{diagnostics}" if diagnostics else ""))
     output_dir = acpype_dir / f"{resname}.acpype"
     gmx_itp, gmx_gro = output_dir / f"{resname}_GMX.itp", output_dir / f"{resname}_GMX.gro"
     # Exact non-OPLS artefacts only; never "first .itp found by recursive search".
@@ -787,9 +955,8 @@ def parameterize_ligand(work_dir: Path, *, config: LigandPrepConfig, ligand_sdf:
                         custom_prm: Path | None = None, custom_gro: Path | None = None, custom_zip: Path | None = None, runner=None) -> ParameterizedLigand:
     work = Path(work_dir).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    resname, mode = validate_ligand_resname(config.ligand_resname), config.mode
-    if mode == "auto":
-        mode = "custom_itp" if (custom_itp or custom_zip) else "gaff2_acpype" if ligand_sdf else ""
+    resname = validate_ligand_resname(config.ligand_resname)
+    mode = resolve_ligand_mode(config.mode, ligand_sdf=ligand_sdf, custom_itp=custom_itp, custom_zip=custom_zip)
     if mode == "custom_itp":
         return _run_custom_bundle(work, config, resname, ligand_sdf, custom_itp, custom_prm, custom_gro, custom_zip)
     if mode != "gaff2_acpype":

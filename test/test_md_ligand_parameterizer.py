@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -87,6 +88,21 @@ def _ethanol_sdf(tmp_path: Path, *, flat: bool = False) -> Path:
     return path
 
 
+def _sdf_with_records(tmp_path: Path, *smiles: str) -> Path:
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    path = tmp_path / "records.sdf"
+    writer = Chem.SDWriter(str(path))
+    for index, text in enumerate(smiles):
+        molecule = Chem.AddHs(Chem.MolFromSmiles(text))
+        assert AllChem.EmbedMolecule(molecule, randomSeed=7) == 0
+        molecule.SetProp("_Name", f"R{index}")
+        writer.write(molecule)
+    writer.close()
+    return path
+
+
 # ---------------------------------------------------------------------------
 # 常量 / 残基名
 # ---------------------------------------------------------------------------
@@ -94,6 +110,8 @@ def _ethanol_sdf(tmp_path: Path, *, flat: bool = False) -> Path:
 
 def test_constants_are_locked():
     assert ligand.ALLOWED_CHARGE_METHODS == ("bcc", "gas")
+    assert ligand.DEFAULT_ACPYPE_TIMEOUT_SEC == 600
+    assert ligand.GAFF2_SUPPORTED_ELEMENTS == {"C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I"}
     assert ligand.DEFAULT_LIGAND_RESNAME == "LIG"
     assert ligand.MAX_ZIP_FILES == 32
     assert ligand.MAX_ZIP_UNCOMPRESSED_BYTES == 50 * 1024 * 1024
@@ -818,6 +836,62 @@ def test_prepare_ligand_rejects_2d_charge_mismatch_and_unknown_format(tmp_path: 
         ligand.prepare_ligand_with_rdkit(bogus, tmp_path / "p")
 
 
+def test_prepare_ligand_rejects_multi_record_sdf_without_explicit_index(tmp_path: Path):
+    path = _sdf_with_records(tmp_path, "CCO", "CC")
+    with pytest.raises(ligand.LigandParameterizationError, match="2 molecule records") as excinfo:
+        ligand.prepare_ligand_with_rdkit(path, tmp_path / "p")
+    message = str(excinfo.value)
+    assert "single-molecule SDF" in message and "ligand_index" in message
+    # 显式索引仍按原始 0-based 记录选择
+    assert ligand.prepare_ligand_with_rdkit(path, tmp_path / "p0", ligand_index=0)["atom_count"] == 9
+    assert ligand.prepare_ligand_with_rdkit(path, tmp_path / "p1", ligand_index=1)["atom_count"] == 8
+
+
+def test_prepare_ligand_rejects_disconnected_fragments(tmp_path: Path):
+    path = _sdf_with_records(tmp_path, "CC.[Cl-]")
+    with pytest.raises(ligand.LigandParameterizationError, match="disconnected fragments") as excinfo:
+        ligand.prepare_ligand_with_rdkit(path, tmp_path / "p")
+    message = str(excinfo.value)
+    assert "2 disconnected fragments" in message and "stripped" in message
+
+
+def test_prepare_ligand_rejects_elements_unsupported_by_gaff2(tmp_path: Path):
+    path = _sdf_with_records(tmp_path, "C[Si](C)(C)C")
+    with pytest.raises(ligand.LigandParameterizationError, match="unsupported by GAFF2") as excinfo:
+        ligand.prepare_ligand_with_rdkit(path, tmp_path / "p")
+    assert "Si" in str(excinfo.value)
+
+
+def test_prepare_ligand_rejects_radical_electrons(tmp_path: Path):
+    path = _sdf_with_records(tmp_path, "[CH3]")
+    with pytest.raises(ligand.LigandParameterizationError, match="radical electron"):
+        ligand.prepare_ligand_with_rdkit(path, tmp_path / "p")
+
+
+def test_closed_shell_rejects_odd_total_electron_count():
+    def atom(atomic_num: int):
+        return SimpleNamespace(GetAtomicNum=lambda: atomic_num, GetNumRadicalElectrons=lambda: 0)
+
+    # N + H + H = 9 electrons, no radical flag: parity alone must catch it.
+    fake_molecule = SimpleNamespace(GetAtoms=lambda: [atom(7), atom(1), atom(1)])
+    with pytest.raises(ligand.LigandParameterizationError, match="odd total electron"):
+        ligand._validate_closed_shell(fake_molecule, 0)
+
+
+def test_pdb_atom_names_stay_unique_for_many_atoms_per_element():
+    symbols = [symbol for symbol in sorted(ligand.GAFF2_SUPPORTED_ELEMENTS) for _ in range(150)]
+    names = ligand._pdb_atom_names(symbols)
+    assert len(names) == len(set(names)) == len(symbols)
+    assert all(len(name) <= 4 for name in names)
+
+
+def test_prepare_ligand_pdb_atom_names_are_unique(tmp_path: Path):
+    prepared = ligand.prepare_ligand_with_rdkit(_ethanol_sdf(tmp_path), tmp_path / "p")
+    names = [line[12:16].strip() for line in prepared["pdb"].read_text(encoding="utf-8").splitlines()
+             if line.startswith(("ATOM", "HETATM"))]
+    assert len(names) == len(set(names)) == prepared["atom_count"]
+
+
 # ---------------------------------------------------------------------------
 # 命令行 / 环境
 # ---------------------------------------------------------------------------
@@ -841,6 +915,32 @@ def test_resolve_amber_env_layout():
     assert env["OPAL_PREFIX"] == str(Path("/opt/amber/anaconda3"))
     assert str(Path("/opt/amber/anaconda3/envs/AmberTools/bin")) in env["PATH"]
     assert env["PATH"].endswith("/usr/bin")
+
+
+def test_gaff2_force_field_guard_rejects_charmm36_and_non_amber():
+    assert ligand.validate_force_field_for_gaff2("amber99sb-ildn") == "amber99sb-ildn"
+    for force_field in ("charmm36", "charmm36-jul2022", "oplsaa"):
+        with pytest.raises(ligand.LigandParameterizationError, match="charmm36 is not supported") as excinfo:
+            ligand.validate_force_field_for_gaff2(force_field)
+        assert "amber99sb-ildn" in str(excinfo.value)
+
+
+def test_resolve_ligand_mode_keeps_custom_topologies_out_of_gaff2():
+    assert ligand.resolve_ligand_mode("auto", ligand_sdf=Path("ligand.sdf")) == "gaff2_acpype"
+    assert ligand.resolve_ligand_mode("auto", ligand_sdf=Path("ligand.sdf"),
+                                      custom_itp=Path("ligand.itp")) == "custom_itp"
+    assert ligand.resolve_ligand_mode("auto", custom_zip=Path("bundle.zip")) == "custom_itp"
+    assert ligand.resolve_ligand_mode("custom_itp", ligand_sdf=Path("ligand.sdf")) == "custom_itp"
+
+
+def test_acpype_timeout_defaults_to_env_or_explicit_parameter(monkeypatch):
+    monkeypatch.delenv("ACPYPE_TIMEOUT_SEC", raising=False)
+    assert ligand._resolve_acpype_timeout_sec(ligand.LigandPrepConfig()) == 600
+    monkeypatch.setenv("ACPYPE_TIMEOUT_SEC", "42")
+    assert ligand._resolve_acpype_timeout_sec(ligand.LigandPrepConfig()) == 42
+    assert ligand._resolve_acpype_timeout_sec(ligand.LigandPrepConfig(acpype_timeout_sec=7)) == 7
+    with pytest.raises(ligand.LigandParameterizationError, match="invalid acpype timeout"):
+        ligand._resolve_acpype_timeout_sec(ligand.LigandPrepConfig(acpype_timeout_sec=0))
 
 
 # ---------------------------------------------------------------------------
@@ -1214,6 +1314,33 @@ def test_parameterize_gaff2_failure_raises_with_stderr(tmp_path: Path):
     with pytest.raises(ligand.LigandParameterizationError, match="antechamber failed"):
         ligand.parameterize_ligand(tmp_path / "work", config=ligand.LigandPrepConfig(),
                                    ligand_sdf=_ethanol_sdf(tmp_path), runner=_acpype_runner(returncode=1))
+
+
+def test_parameterize_gaff2_failure_includes_stdout_and_sqm_tail(tmp_path: Path):
+    def failing_runner(command, cwd=None, env=None):
+        (Path(cwd) / "sqm.out").write_text("sqm convergence failure", encoding="utf-8")
+        return SimpleNamespace(returncode=2, stdout="stdout detail", stderr="stderr detail")
+
+    with pytest.raises(ligand.LigandParameterizationError, match="exit code 2") as excinfo:
+        ligand.parameterize_ligand(tmp_path / "work", config=ligand.LigandPrepConfig(),
+                                   ligand_sdf=_ethanol_sdf(tmp_path), runner=failing_runner)
+    message = str(excinfo.value)
+    assert "stderr detail" in message and "stdout detail" in message
+    assert "sqm.out tail" in message and "sqm convergence failure" in message
+
+
+def test_parameterize_gaff2_timeout_reports_diagnostics(tmp_path: Path):
+    def timeout_runner(command, cwd=None, env=None):
+        (Path(cwd) / "sqm.out").write_text("sqm: SCF did not converge", encoding="utf-8")
+        raise subprocess.TimeoutExpired(command, 12, output="stdout detail", stderr="stderr detail")
+
+    with pytest.raises(ligand.LigandParameterizationError, match="timed out") as excinfo:
+        ligand.parameterize_ligand(tmp_path / "work", config=ligand.LigandPrepConfig(acpype_timeout_sec=12),
+                                   ligand_sdf=_ethanol_sdf(tmp_path), runner=timeout_runner)
+    message = str(excinfo.value)
+    assert "12 seconds" in message and 'charge_method="gas"' in message
+    assert "stderr detail" in message and "stdout detail" in message
+    assert "sqm.out tail" in message and "SCF did not converge" in message
 
 
 def test_parameterize_without_inputs_raises(tmp_path: Path):

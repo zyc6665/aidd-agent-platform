@@ -175,6 +175,43 @@ def test_stage_ligand_topology_and_center_pbc_fallback(tmp_path: Path, monkeypat
     assert gro == work / "md.gro"
 
 
+def test_run_pipeline_rejects_charmm36_for_automatic_gaff2(tmp_path: Path):
+    with pytest.raises(ValueError, match="charmm36 is not supported"):
+        gromacs.run_pipeline(
+            tmp_path / "protein.pdb",
+            tmp_path / "work",
+            force_field="charmm36",
+            water_model="tip3p",
+            box_distance=1.0,
+            nsteps=10,
+            dt=0.002,
+            temperature=300.0,
+            device="cpu",
+            ligand_sdf=tmp_path / "ligand.sdf",
+        )
+
+
+def test_run_pipeline_allows_charmm36_for_a_custom_topology(tmp_path: Path, monkeypatch):
+    def stop_at_sanitize(*_args, **_kwargs):
+        raise RuntimeError("reached sanitize")
+
+    monkeypatch.setattr(gromacs, "sanitize_pdb", stop_at_sanitize)
+    with pytest.raises(RuntimeError, match="reached sanitize"):
+        gromacs.run_pipeline(
+            tmp_path / "protein.pdb",
+            tmp_path / "work",
+            force_field="charmm36",
+            water_model="tip3p",
+            box_distance=1.0,
+            nsteps=10,
+            dt=0.002,
+            temperature=300.0,
+            device="cpu",
+            custom_itp=tmp_path / "ligand.itp",
+            custom_gro=tmp_path / "ligand.gro",
+        )
+
+
 def test_dockerfile_bundles_amber_prolif_mda_and_kernels():
     dockerfile = (IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
     for token in (
