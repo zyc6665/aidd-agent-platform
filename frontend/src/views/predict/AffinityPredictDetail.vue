@@ -144,6 +144,9 @@
               <strong>{{ item.value }}</strong>
             </div>
           </div>
+          <p v-if="hasHiddenTechnicalItems" class="affinity-tech-note" data-testid="affinity-tech-hidden-note">
+            {{ t('predict.result.affinityHiddenTechnicalHint') }}
+          </p>
           <dl class="affinity-report">
             <dt>{{ t('predict.result.detailTask') }}</dt>
             <dd class="affinity-mono">{{ taskId }}</dd>
@@ -351,6 +354,8 @@ const confidenceItems = computed(() => {
   return items
 })
 
+const TECHNICAL_FIELD_COUNT = 5
+
 const technicalItems = computed(() =>
   [
     { key: 'pocketAtoms', label: t('predict.result.detailFieldPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'pocketAtoms')) },
@@ -361,10 +366,17 @@ const technicalItems = computed(() =>
   ].filter(item => item.value !== '-' && item.value !== '')
 )
 
-/** Boltz-2 CSV has no `scale` column; its affinity column is a log(IC50) value. */
+const hasHiddenTechnicalItems = computed(
+  () => technicalItems.value.length > 0 && technicalItems.value.length < TECHNICAL_FIELD_COUNT
+)
+
+/** Boltz-2 CSV has no `scale` column; its affinity column is a lower-is-better log(IC50) value. */
 const scaleText = computed(() => {
   if (comparison.value.scale) {
     return comparison.value.scale
+  }
+  if (!comparison.value.lowerIsBetter) {
+    return ''
   }
   const column = findAffinityColumn(Object.keys(props.row)) ?? ''
   const normalized = column.toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -379,7 +391,10 @@ function formatNumber(value: number | null | undefined): string {
 }
 
 function formatProbability(value: number): string {
-  const scaled = value >= 0 && value <= 1 ? value * 100 : value
+  if (value < 0 || value > 100) {
+    return formatNumber(value)
+  }
+  const scaled = value <= 1 ? value * 100 : value
   return `${formatNumber(scaled)}%`
 }
 
@@ -678,6 +693,12 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 .affinity-tech-item strong {
   color: var(--theme-text-primary, #f1f5f9);
   font-variant-numeric: tabular-nums;
+}
+
+.affinity-tech-note {
+  margin: -4px 0 10px;
+  font-size: 11px;
+  color: var(--theme-text-tertiary, #64748b);
 }
 
 .affinity-report {

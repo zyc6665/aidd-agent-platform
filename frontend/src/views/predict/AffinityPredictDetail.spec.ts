@@ -166,6 +166,22 @@ describe('AffinityPredictDetail · Boltz-2', () => {
     expect(technical.get('[data-testid="affinity-tech-pocketBonds"]').text()).toContain('82')
     expect(technical.get('[data-testid="affinity-tech-ligandBonds"]').text()).toContain('9')
     expect(technical.get('[data-testid="affinity-tech-generatedPocketAtoms"]').text()).toContain('64')
+    expect(technical.find('[data-testid="affinity-tech-hidden-note"]').exists()).toBe(false)
     expect(technical.findAll('.affinity-tech-item strong').map(node => node.text())).not.toContain('-')
+  })
+
+  it('guards out-of-range probability values and notes partially hidden technical items', () => {
+    const partialMsign: CsvPreviewRow = {
+      __rowKey: '3',
+      molecule_id: 'M-legacy',
+      'prediction.predicted_affinity': '7.2',
+      'preprocessing.pocket_atom_count': '80',
+      affinity_probability_binary: '125'
+    }
+    const wrapper = mountDetail(partialMsign, [partialMsign])
+
+    expect(wrapper.get('[data-testid="affinity-metric-probability"]').text()).toContain('125')
+    expect(wrapper.get('[data-testid="affinity-metric-probability"]').text()).not.toContain('%')
+    expect(wrapper.find('[data-testid="affinity-tech-hidden-note"]').exists()).toBe(true)
   })
 })

@@ -2734,6 +2734,7 @@ export default {
       affinityConfidenceTitle: 'Model confidence metrics',
       affinityConfidenceHint: 'Binding probability and structure confidence reported by Boltz-2; only metrics present in this result are shown.',
       affinityScaleLogIc50: 'log(IC50); lower values indicate stronger predicted binding',
+      affinityHiddenTechnicalHint: 'Preprocessing fields not provided by this run are hidden.',
       detailTable: 'Table view',
       detailRadar: 'Radar view',
       radarSafety: '{metric} safety (1 − risk)',

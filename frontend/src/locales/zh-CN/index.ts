@@ -2709,6 +2709,7 @@ export default {
       affinityConfidenceTitle: '模型置信度指标',
       affinityConfidenceHint: 'Boltz-2 输出的结合概率与结构置信度；仅展示当前结果实际包含的指标。',
       affinityScaleLogIc50: 'log(IC50)，数值越小表示预测结合亲和力越强',
+      affinityHiddenTechnicalHint: '未提供的预处理明细项已自动隐藏。',
       detailTable: '列表视图',
       detailRadar: '雷达视图',
       radarSafety: '{metric} 安全度（1 − 风险）',
