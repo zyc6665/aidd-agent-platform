@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -681,3 +682,539 @@ def test_sdf_title_containing_v2000_does_not_break_counts_line_parsing(tmp_path:
     geometry = gromacs.check_receptor_ligand_geometry(receptor, ligand)
     assert geometry["min_distance_angstrom"] == pytest.approx(2.5, abs=1e-3)
     assert geometry["ligand_heavy_atoms"] == 4
+
+
+# ---------------------------------------------------------------------------
+# Issue #362: Optional retention of AMBER-native structural ions (CA/MG/ZN)
+# ---------------------------------------------------------------------------
+
+
+def _pdb_atom_full(
+    record: str,
+    serial: int,
+    name: str,
+    resname: str,
+    chain: str,
+    resseq: int,
+    x: float,
+    y: float,
+    z: float,
+    element: str,
+    *,
+    altloc: str = " ",
+    occ: float = 1.0,
+    bfac: float = 20.0,
+) -> str:
+    line = (
+        f"{record:<6}{serial:>5} {name:<4}{altloc:1}{resname:>3} {chain:1}{resseq:>4}    "
+        f"{x:>8.3f}{y:>8.3f}{z:>8.3f}{occ:>6.2f}{bfac:>6.2f}          {element:>2}  "
+    )
+    return line[:80].ljust(80)
+
+
+def test_sanitize_pdb_default_keep_structural_ions_false_is_backward_compatible(tmp_path: Path):
+    source = tmp_path / "receptor.pdb"
+    _receptor_with_structural_ions(source)
+    clean_default = tmp_path / "clean_default.pdb"
+    clean_false = tmp_path / "clean_false.pdb"
+
+    summary_default = gromacs.sanitize_pdb(source, clean_default)
+    summary_false = gromacs.sanitize_pdb(source, clean_false, keep_structural_ions=False)
+
+    assert summary_default == summary_false
+    assert summary_default["retained_ions"] == []
+    assert [i["resname"] for i in summary_default["dropped_ions"]] == ["ZN", "MG", "FE"]
+    assert clean_default.read_text(encoding="utf-8") == clean_false.read_text(encoding="utf-8")
+    assert "HETATM" not in clean_default.read_text(encoding="utf-8")
+
+
+def test_sanitize_pdb_keep_structural_ions_amber_80col_and_strict_filtering(tmp_path: Path):
+    source = tmp_path / "receptor.pdb"
+    lines = [
+        _pdb_atom_full("ATOM", 1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0, "C"),
+        _pdb_atom_full("ATOM", 2, "CA", "ALA", "A", 2, 10.0, 0.0, 0.0, "C"),
+        # Retainable AMBER divalent ions (including CA2/MG2/ZN2 variants and altLoc A/B)
+        _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 2.0, 2.0, 2.0, "ZN", altloc="A", occ=0.8, bfac=15.5),
+        _pdb_atom_full("HETATM", 11, "ZN", "ZN", "A", 301, 2.1, 2.1, 2.1, "ZN", altloc="B", occ=0.2, bfac=18.0),
+        _pdb_atom_full("HETATM", 12, "MG", "MG2", "A", 302, 5.0, 5.0, 5.0, "MG", occ=1.0, bfac=12.0),
+        _pdb_atom_full("HETATM", 13, "CA", "CA2", "B", 303, 8.0, 8.0, 8.0, "CA", occ=1.0, bfac=10.0),
+        # Non-AMBER transition metals & cofactors: MUST still be dropped + warned
+        _pdb_atom_full("HETATM", 14, "FE", "FE", "B", 401, 12.0, 12.0, 12.0, "FE"),
+        _pdb_atom_full("HETATM", 15, "MN", "MN", "B", 402, 13.0, 13.0, 13.0, "MN"),
+        _pdb_atom_full("HETATM", 16, "CU", "CU", "B", 403, 14.0, 14.0, 14.0, "CU"),
+        _pdb_atom_full("HETATM", 17, "FE", "HEM", "A", 410, 15.0, 15.0, 15.0, "FE"),
+        # Salt/solvent/buffer ions: MUST never be retained
+        _pdb_atom_full("HETATM", 20, "NA", "NA", "A", 501, 20.0, 20.0, 20.0, "NA"),
+        _pdb_atom_full("HETATM", 21, "CL", "CL", "A", 502, 21.0, 21.0, 21.0, "CL"),
+        _pdb_atom_full("HETATM", 22, "K", "K", "A", 503, 22.0, 22.0, 22.0, "K"),
+        _pdb_atom_full("HETATM", 23, "O", "HOH", "A", 504, 23.0, 23.0, 23.0, "O"),
+        _pdb_atom_full("HETATM", 24, "S", "SO4", "A", 505, 24.0, 24.0, 24.0, "S"),
+        "END",
+    ]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clean = tmp_path / "clean.pdb"
+
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+
+    # Retained ions: exactly ZN, MG, CA (altLoc B skipped; MG2/CA2 normalized)
+    retained = summary["retained_ions"]
+    assert [ion["resname"] for ion in retained] == ["ZN", "MG", "CA"]
+    assert [ion["atom_name"] for ion in retained] == ["ZN", "MG", "CA"]
+    assert [ion["chain"] for ion in retained] == ["I", "I", "I"]
+    assert [ion["resseq"] for ion in retained] == ["1", "2", "3"]
+    assert [ion["element"] for ion in retained] == ["Zn", "Mg", "Ca"]
+    assert [(ion["orig_chain"], ion["orig_resseq"]) for ion in retained] == [
+        ("A", "301"),
+        ("A", "302"),
+        ("B", "303"),
+    ]
+
+    # Non-AMBER metals and cofactors are still reported as dropped
+    assert {ion["resname"] for ion in summary["dropped_ions"]} == {"FE", "MN", "CU"}
+    assert [c["resname"] for c in summary["dropped_cofactors"]] == ["HEM"]
+
+    # Inspect strict 80-column HETATM and TER framing in clean.pdb
+    out_lines = clean.read_text(encoding="utf-8").splitlines()
+    assert out_lines[-1] == "END"
+    # Protein ends with TER before retained ions
+    assert out_lines[0].startswith("ATOM")
+    assert out_lines[1].startswith("ATOM")
+    assert out_lines[2].startswith("TER") and len(out_lines[2]) == 80
+
+    hetatm_indices = [i for i, ln in enumerate(out_lines) if ln.startswith("HETATM")]
+    assert len(hetatm_indices) == 3
+    for idx, expected_ion, expected_resseq in zip(hetatm_indices, ("ZN", "MG", "CA"), (1, 2, 3)):
+        ln = out_lines[idx]
+        assert len(ln) == 80
+        assert ln[0:6] == "HETATM"
+        assert ln[12:16] == f" {expected_ion:<2s} "
+        assert ln[12:16].strip() == expected_ion
+        assert ln[16] == " "  # altLoc cleared
+        assert ln[17:20] == f"{expected_ion:<3s}"
+        assert ln[17:20].strip() == expected_ion
+        assert ln[21] == "I"
+        assert int(ln[22:26]) == expected_resseq
+        assert ln[76:78] == f"{expected_ion:>2s}"
+        # Every retained ion is immediately framed by an 80-column TER line
+        ter_line = out_lines[idx + 1]
+        assert ter_line.startswith("TER") and len(ter_line) == 80
+
+    # Salt/solvent and non-AMBER ions never appear in clean.pdb
+    clean_text = clean.read_text(encoding="utf-8")
+    for forbidden in ("NA", "CL", "HOH", "SO4", "FE", "MN", "CU", "HEM"):
+        assert f" {forbidden}" not in clean_text
+
+    # Guards still emit warnings for dropped FE/MN/CU and HEM
+    guards = gromacs.evaluate_input_guards(clean, summary, force_field="amber99sb-ildn", keep_structural_ions=True)
+    assert any("FE" in w and "MN" in w and "CU" in w for w in guards["warnings"])
+    assert any("HEM" in w for w in guards["warnings"])
+
+
+def test_format_pdb_ion_hetatm_line_strict_column_alignment():
+    ca_line = gromacs._format_pdb_ion_hetatm_line(101, "CA", "I", 1, 1.234, 5.678, -9.012)
+    assert len(ca_line) == 80
+    assert ca_line[17:20] == "CA "
+    assert ca_line[17:20].strip() == "CA"
+    assert ca_line[12:16] == " CA "
+    assert ca_line[12:16].strip() == "CA"
+    assert ca_line[76:78] == "CA"
+
+    for ion in ("MG", "ZN"):
+        line = gromacs._format_pdb_ion_hetatm_line(102, ion, "I", 2, 0.0, 0.0, 0.0)
+        assert len(line) == 80
+        assert line[17:20] == f"{ion} "
+        assert line[17:20].strip() == ion
+        assert line[12:16] == f" {ion} "
+        assert line[12:16].strip() == ion
+        assert line[76:78] == ion
+
+
+def test_keep_structural_ions_true_emits_info_notice_when_no_retainable_ions_found(
+    tmp_path: Path, capsys
+):
+    source = tmp_path / "ion_free_receptor.pdb"
+    _water_ions_only(source)
+    clean = tmp_path / "clean.pdb"
+
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+    assert summary["retained_ions"] == []
+
+    guards = gromacs.evaluate_input_guards(
+        clean,
+        summary,
+        force_field="amber99sb-ildn",
+        keep_structural_ions=True,
+    )
+    assert len(guards["warnings"]) == 1
+    notice = guards["warnings"][0]
+    assert notice.startswith("INFO:")
+    assert "keep_structural_ions=true" in notice
+    assert "CA/MG/ZN" in notice
+    stdout = capsys.readouterr().out
+    assert "[gromacs] INFO:" in stdout
+    assert "CA/MG/ZN" in stdout
+
+    # Non-AMBER force field should emit only the AMBER-only warning, not the no-ions info notice
+    non_amber_guards = gromacs.evaluate_input_guards(
+        clean,
+        summary,
+        force_field="oplsaa",
+        keep_structural_ions=True,
+    )
+    assert len(non_amber_guards["warnings"]) == 1
+    assert "only supported for AMBER" in non_amber_guards["warnings"][0]
+    assert not any("no AMBER-retainable" in w for w in non_amber_guards["warnings"])
+
+
+def test_sanitize_pdb_picks_next_unused_chain_when_chain_I_is_occupied(tmp_path: Path):
+    source = tmp_path / "receptor_chain_i.pdb"
+    lines = [
+        _pdb_atom_full("ATOM", 1, "CA", "ALA", "I", 1, 0.0, 0.0, 0.0, "C"),
+        _pdb_atom_full("HETATM", 10, "ZN", "ZN", "I", 301, 2.0, 2.0, 2.0, "ZN"),
+        "END",
+    ]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clean = tmp_path / "clean.pdb"
+
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+    assert summary["retained_ions"][0]["chain"] == "J"
+
+
+def test_non_amber_force_field_ignores_keep_structural_ions_and_warns(tmp_path: Path, monkeypatch):
+    eff_keep, eff_prot, warnings = gromacs.resolve_structural_ion_options(
+        "charmm36-jul2022", keep_structural_ions=True, protonate_zn_cys=True
+    )
+    assert eff_keep is False
+    assert eff_prot is False
+    assert len(warnings) == 1
+    assert "AMBER" in warnings[0]
+    assert "charmm36-jul2022" in warnings[0]
+
+    # Verify end-to-end inside run_pipeline before pdb2gmx is invoked
+    source = tmp_path / "receptor.pdb"
+    _receptor_with_structural_ions(source)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    class _StopBeforePdb2gmx(Exception):
+        pass
+
+    def fake_run(cmd, cwd, stdin_text=None):
+        if "pdb2gmx" in cmd:
+            raise _StopBeforePdb2gmx("stopped at pdb2gmx")
+        return ""
+
+    monkeypatch.setattr(gromacs, "run", fake_run)
+    with pytest.raises(_StopBeforePdb2gmx):
+        gromacs.run_pipeline(
+            source,
+            work,
+            force_field="oplsaa",
+            water_model="tip3p",
+            box_distance=1.0,
+            nsteps=100,
+            dt=0.002,
+            temperature=300.0,
+            device="cpu",
+            keep_structural_ions=True,
+            protonate_zn_cys=True,
+        )
+
+    clean_text = (work / "protein_clean.pdb").read_text(encoding="utf-8")
+    assert "HETATM" not in clean_text
+
+
+def test_coordination_detection_element_cutoffs_and_pocket_threshold(tmp_path: Path):
+    source = tmp_path / "zn_cutoffs.pdb"
+    # ZN at origin (0, 0, 0):
+    # - CYS 10 SG at 2.80 A -> S cutoff 2.9 A => COUNTED
+    # - ASP 11 OD1 at 2.80 A -> N/O cutoff 2.6 A => NOT counted
+    # - HIS 12 NE2 at 2.10 A -> N/O cutoff 2.6 A => COUNTED
+    # - Total = 2 coordinating atoms (< 3) -> NOT a coordination pocket, no zinc-finger warning!
+    lines = [
+        _pdb_atom_full("ATOM", 1, "SG", "CYS", "A", 10, 2.80, 0.0, 0.0, "S"),
+        _pdb_atom_full("ATOM", 2, "OD1", "ASP", "A", 11, 0.0, 2.80, 0.0, "O"),
+        _pdb_atom_full("ATOM", 3, "NE2", "HIS", "A", 12, 0.0, 0.0, 2.10, "N"),
+        _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 0.0, 0.0, 0.0, "ZN"),
+        "END",
+    ]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clean = tmp_path / "clean.pdb"
+
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+    assert len(summary["retained_ions"]) == 1
+    zn = summary["retained_ions"][0]
+    assert zn["coordination_count"] == 2
+    assert zn["is_coordination_pocket"] is False
+    # Sorted by distance: HIS:NE2 (2.1 A) then CYS:SG (2.8 A); ASP:OD1 at 2.8 A excluded
+    assert [(c["resname"], c["atom"], c["element"], c["distance_angstrom"]) for c in zn["coordinating_residues"]] == [
+        ("HIS", "NE2", "N", 2.1),
+        ("CYS", "SG", "S", 2.8),
+    ]
+
+    guards = gromacs.evaluate_input_guards(clean, summary, force_field="amber99sb-ildn", keep_structural_ions=True)
+    assert guards["warnings"] == []
+
+
+def test_cys_zn_high_risk_warning_vs_his_zn_moderate_warning(tmp_path: Path):
+    # Case 1: Cys-ZN zinc-finger pocket (2 CYS:SG + 1 HIS:NE2)
+    cys_pdb = tmp_path / "cys_zn.pdb"
+    cys_pdb.write_text(
+        "\n".join([
+            _pdb_atom_full("ATOM", 1, "SG", "CYS", "A", 10, 2.30, 0.0, 0.0, "S"),
+            _pdb_atom_full("ATOM", 2, "SG", "CYS", "A", 13, -2.35, 0.0, 0.0, "S"),
+            _pdb_atom_full("ATOM", 3, "NE2", "HIS", "A", 25, 0.0, 2.05, 0.0, "N"),
+            _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 0.0, 0.0, 0.0, "ZN"),
+            "END",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    cys_clean = tmp_path / "cys_clean.pdb"
+    cys_summary = gromacs.sanitize_pdb(cys_pdb, cys_clean, keep_structural_ions=True)
+    assert cys_summary["retained_ions"][0]["is_coordination_pocket"] is True
+
+    cys_guards = gromacs.evaluate_input_guards(
+        cys_clean, cys_summary, force_field="amber99sb-ildn", keep_structural_ions=True, protonate_zn_cys=False
+    )
+    assert len(cys_guards["warnings"]) == 1
+    w_cys = cys_guards["warnings"][0]
+    assert "HIGH RISK" in w_cys
+    assert "-SH" in w_cys
+    assert "protonate_zn_cys=true" in w_cys
+    assert "CYM" in w_cys
+    assert "HID/HIE/HIP" in w_cys
+    assert "MCPB.py" in w_cys
+
+    # Case 2: His/Asp/Glu-ZN catalytic pocket (no CYS)
+    his_pdb = tmp_path / "his_zn.pdb"
+    his_pdb.write_text(
+        "\n".join([
+            _pdb_atom_full("ATOM", 1, "NE2", "HIS", "A", 94, 2.05, 0.0, 0.0, "N"),
+            _pdb_atom_full("ATOM", 2, "NE2", "HIS", "A", 96, -2.05, 0.0, 0.0, "N"),
+            _pdb_atom_full("ATOM", 3, "OD1", "ASP", "A", 119, 0.0, 2.10, 0.0, "O"),
+            _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 0.0, 0.0, 0.0, "ZN"),
+            "END",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    his_clean = tmp_path / "his_clean.pdb"
+    his_summary = gromacs.sanitize_pdb(his_pdb, his_clean, keep_structural_ions=True)
+    assert his_summary["retained_ions"][0]["is_coordination_pocket"] is True
+
+    his_guards = gromacs.evaluate_input_guards(
+        his_clean, his_summary, force_field="amber99sb-ildn", keep_structural_ions=True, protonate_zn_cys=False
+    )
+    assert len(his_guards["warnings"]) == 1
+    w_his = his_guards["warnings"][0]
+    assert "HIGH RISK" not in w_his
+    assert "-SH" not in w_his
+    assert "HID/HIE/HIP" in w_his
+    assert "custom_itp" in w_his
+
+
+def test_apply_zn_cys_to_cym_converts_only_pocket_coordinating_cys(tmp_path: Path):
+    source = tmp_path / "zinc_finger.pdb"
+    lines = [
+        # Pocket-coordinating CYS 10 and CYS 13 (both have CA and SG)
+        _pdb_atom_full("ATOM", 1, "CA", "CYS", "A", 10, 3.5, 0.0, 0.0, "C"),
+        _pdb_atom_full("ATOM", 2, "SG", "CYS", "A", 10, 2.3, 0.0, 0.0, "S"),
+        _pdb_atom_full("ATOM", 3, "CA", "CYS", "A", 13, -3.5, 0.0, 0.0, "C"),
+        _pdb_atom_full("ATOM", 4, "SG", "CYS", "A", 13, -2.3, 0.0, 0.0, "S"),
+        _pdb_atom_full("ATOM", 5, "NE2", "HIS", "A", 25, 0.0, 2.1, 0.0, "N"),
+        # Distant non-coordinating CYS 80 (must remain CYS)
+        _pdb_atom_full("ATOM", 6, "CA", "CYS", "A", 80, 20.0, 20.0, 20.0, "C"),
+        _pdb_atom_full("ATOM", 7, "SG", "CYS", "A", 80, 21.5, 20.0, 20.0, "S"),
+        # Pocket ZN at origin
+        _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 0.0, 0.0, 0.0, "ZN"),
+        "END",
+    ]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clean = tmp_path / "clean.pdb"
+
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+    # sanitize_pdb itself must stay pure and NOT convert CYS to CYM
+    assert "CYM" not in clean.read_text(encoding="utf-8")
+
+    converted = gromacs.apply_zn_cys_to_cym(clean, summary["retained_ions"])
+    assert converted == [
+        {"chain": "A", "resseq": "10", "orig_resname": "CYS", "new_resname": "CYM"},
+        {"chain": "A", "resseq": "13", "orig_resname": "CYS", "new_resname": "CYM"},
+    ]
+
+    out_lines = clean.read_text(encoding="utf-8").splitlines()
+    atom_lines = [ln for ln in out_lines if ln.startswith("ATOM")]
+    for ln in atom_lines:
+        assert len(ln) == 80
+        resseq = ln[22:26].strip()
+        resname = ln[17:20].strip()
+        if resseq in ("10", "13"):
+            assert resname == "CYM"
+        elif resseq == "80":
+            assert resname == "CYS"
+
+    cym_warnings = gromacs.zn_cys_to_cym_warnings(converted)
+    assert len(cym_warnings) == 1
+    assert "CYM" in cym_warnings[0]
+    assert "genion -neutral" in cym_warnings[0]
+    assert "HID/HIE/HIP" in cym_warnings[0]
+
+
+def test_custom_itp_and_zip_duplicate_ion_moleculetype_conflict_fails_fast(tmp_path: Path):
+    source = tmp_path / "receptor_zn.pdb"
+    source.write_text(
+        "\n".join([
+            _pdb_atom_full("ATOM", 1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0, "C"),
+            _pdb_atom_full("HETATM", 10, "ZN", "ZN", "A", 301, 2.0, 2.0, 2.0, "ZN"),
+            "END",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    clean = tmp_path / "clean.pdb"
+    summary = gromacs.sanitize_pdb(source, clean, keep_structural_ions=True)
+
+    # Direct custom_itp defining ZN moleculetype -> SystemExit
+    conflict_itp = tmp_path / "metal.itp"
+    conflict_itp.write_text(
+        "; custom zinc topology\n[ moleculetype ]\n; Name nrexcl\nZN 1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match=r"duplicate \[ moleculetype \] conflict.*ZN"):
+        gromacs.evaluate_input_guards(
+            clean,
+            summary,
+            custom_itp=conflict_itp,
+            force_field="amber99sb-ildn",
+            keep_structural_ions=True,
+        )
+
+    # custom_zip containing an .itp defining ZN -> SystemExit
+    conflict_zip = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(conflict_zip, "w") as zf:
+        zf.writestr("nested/zn.itp", "[ moleculetype ]\nzn 1\n")
+    with pytest.raises(SystemExit, match=r"duplicate \[ moleculetype \] conflict.*ZN"):
+        gromacs.evaluate_input_guards(
+            clean,
+            summary,
+            custom_zip=conflict_zip,
+            force_field="amber99sb-ildn",
+            keep_structural_ions=True,
+        )
+
+    # Non-conflicting custom_itp (LIG only) passes cleanly
+    ok_itp = tmp_path / "lig.itp"
+    ok_itp.write_text("[ moleculetype ]\nLIG 3\n", encoding="utf-8")
+    guards = gromacs.evaluate_input_guards(
+        clean,
+        summary,
+        custom_itp=ok_itp,
+        force_field="amber99sb-ildn",
+        keep_structural_ions=True,
+    )
+    assert [i["resname"] for i in guards["retained_ions"]] == ["ZN"]
+
+
+def test_main_emits_retained_ions_and_converted_cym_in_metadata_and_report(tmp_path: Path, monkeypatch):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "protein.pdb").write_text(
+        _pdb_atom_full("ATOM", 1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0, "C") + "\nEND\n",
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    params_path = tmp_path / "params.json"
+    params_path.write_text(json.dumps({
+        "input_files": {"protein_pdb": "protein.pdb"},
+        "params": {
+            "nsteps": 2500,
+            "dt": 0.002,
+            "temperature": 300.0,
+            "keep_structural_ions": True,
+            "protonate_zn_cys": True,
+        },
+    }), encoding="utf-8")
+
+    retained_ions = [
+        {
+            "resname": "ZN",
+            "atom_name": "ZN",
+            "chain": "I",
+            "resseq": "1",
+            "element": "Zn",
+            "orig_chain": "A",
+            "orig_resseq": "301",
+            "coordinating_residues": [
+                {"resname": "CYS", "chain": "A", "resseq": "10", "atom": "SG", "element": "S", "distance_angstrom": 2.3},
+                {"resname": "CYS", "chain": "A", "resseq": "13", "atom": "SG", "element": "S", "distance_angstrom": 2.35},
+                {"resname": "HIS", "chain": "A", "resseq": "25", "atom": "NE2", "element": "N", "distance_angstrom": 2.1},
+            ],
+            "coordination_count": 3,
+            "is_coordination_pocket": True,
+        }
+    ]
+    converted_cym = [
+        {"chain": "A", "resseq": "10", "orig_resname": "CYS", "new_resname": "CYM"},
+        {"chain": "A", "resseq": "13", "orig_resname": "CYS", "new_resname": "CYM"},
+    ]
+    captured_kwargs = {}
+
+    def fake_run_pipeline(protein, work, **kwargs):
+        captured_kwargs.update(kwargs)
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "topology.pdb").write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000\n", encoding="utf-8")
+        (work / "trajectory.dcd").write_bytes(b"dcd")
+        xtc = work / "md.xtc"
+        xtc.write_bytes(b"xtc")
+        gro = work / "md.gro"
+        gro.write_text("gro\n", encoding="utf-8")
+        return {
+            "duration_ns": 5.0,
+            "trajectory_xtc": str(xtc),
+            "trajectory_gro": str(gro),
+            "ligand": None,
+            "warnings": [],
+            "dropped_hetero_ligands": [],
+            "dropped_ions": [],
+            "dropped_cofactors": [],
+            "keep_structural_ions": True,
+            "protonate_zn_cys": True,
+            "retained_ions": retained_ions,
+            "converted_cym_residues": converted_cym,
+            "ligand_receptor_min_distance_angstrom": None,
+            "ligand_fragment_min_distances_angstrom": None,
+        }
+
+    monkeypatch.setattr(gromacs, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(gromacs, "write_analysis_csv", lambda work, target, **kw: Path(target).write_text("time\n"))
+    monkeypatch.setattr(gromacs, "write_rmsf_csv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        gromacs, "run_interactions_postprocess",
+        lambda *args, **kwargs: {"mode": "skipped", "engine": "skipped", "summary": {}},
+    )
+    monkeypatch.setattr(
+        gromacs, "run_trajectory_movie_postprocess",
+        lambda *args, **kwargs: gromacs._empty_movie_summary([]),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gromacs_platform.py", "--task-id", "t362",
+        "--input-dir", str(input_dir), "--output-dir", str(output_dir),
+        "--params-json", str(params_path), "--work-dir", str(tmp_path / "work"),
+    ])
+
+    class _ExitCalled(Exception):
+        pass
+
+    monkeypatch.setattr(gromacs.os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
+    with pytest.raises(_ExitCalled):
+        gromacs.main()
+
+    assert captured_kwargs["keep_structural_ions"] is True
+    assert captured_kwargs["protonate_zn_cys"] is True
+
+    metadata = json.loads((output_dir / "artifacts" / "metadata.json").read_text(encoding="utf-8"))
+    report = json.loads((output_dir / "artifacts" / "report.json").read_text(encoding="utf-8"))
+    for payload in (metadata, report):
+        assert payload["keep_structural_ions"] is True
+        assert payload["protonate_zn_cys"] is True
+        assert payload["retained_ions"] == retained_ions
+        assert payload["converted_cym_residues"] == converted_cym

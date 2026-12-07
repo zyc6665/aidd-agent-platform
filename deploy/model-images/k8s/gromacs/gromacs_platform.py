@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -78,6 +79,29 @@ _STRUCTURAL_METAL_ION_RESNAMES = frozenset({
     "AL", "GA", "IN", "TL", "PB",
     "MO", "W", "PT", "AU", "AG",
 })
+# AMBER-native divalent structural ions whose non-bonded parameters exist in
+# AMBER's built-in ions.itp. Only these three may be retained when the user
+# opts into keep_structural_ions on an AMBER force field; salt/solvent ions
+# (NA/CL/K/HOH/SO4/...) and transition metals (FE/MN/CU/...) are never retained.
+_AMBER_RETAINABLE_STRUCTURAL_IONS = frozenset({"CA", "MG", "ZN"})
+_AMBER_ION_CANONICAL_MAP: dict[str, str] = {
+    "CA": "CA",
+    "CA2": "CA",
+    "MG": "MG",
+    "MG2": "MG",
+    "ZN": "ZN",
+    "ZN2": "ZN",
+}
+_AMBER_ION_ELEMENT_SYMBOLS: dict[str, str] = {
+    "CA": "Ca",
+    "MG": "Mg",
+    "ZN": "Zn",
+}
+_ION_CHAIN_CANDIDATES = "IJKLMNOPQRSTUVWXYZABCDEFGH0123456789"
+# Element-specific coordination distance cutoffs (Å) for retained structural ions.
+_COORD_CUTOFF_S_ANGSTROM = 2.9
+_COORD_CUTOFF_NO_ANGSTROM = 2.6
+_MIN_COORDINATION_POCKET_ATOMS = 3
 # Canonical cofactor / coenzyme residue names; mirrored from
 # deploy/model-images/k8s/vina/vina_platform.py (COFACTOR_RESNAMES) to keep
 # gromacs_platform.py standalone for its Docker image.
@@ -336,26 +360,229 @@ def _dropped_organic_ligands(hetatm_lines: Sequence[str]) -> list[dict[str, Any]
     return ligands
 
 
-def sanitize_pdb(source: Path, target: Path) -> dict[str, Any]:
+def _pick_independent_ion_chain(used_chains: set[str]) -> str:
+    """Pick a PDB chain ID unused by protein ATOM records (preferring 'I')."""
+    for candidate in _ION_CHAIN_CANDIDATES:
+        if candidate not in used_chains:
+            return candidate
+    return "I"
+
+
+def _format_pdb_ion_hetatm_line(
+    serial: int,
+    ion: str,
+    chain: str,
+    resseq: int,
+    x: float,
+    y: float,
+    z: float,
+    occupancy: float = 1.0,
+    temp_factor: float = 0.0,
+) -> str:
+    """Format a retained divalent ion as a strict 80-column PDB HETATM line."""
+    serial_field = serial % 100000
+    resseq_field = resseq % 10000
+    line = (
+        f"HETATM"
+        f"{serial_field:>5d}"
+        f" "
+        f" {ion:<2s} "
+        f" "
+        f"{ion:<3s}"
+        f" "
+        f"{chain:1s}"
+        f"{resseq_field:>4d}"
+        f"    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}"
+        f"{occupancy:6.2f}{temp_factor:6.2f}"
+        f"          "
+        f"{ion:>2s}"
+        f"  "
+    )
+    return line[:80].ljust(80)
+
+
+def _format_pdb_ter_line(
+    serial: int,
+    *,
+    resname: str = "",
+    chain: str = "",
+    resseq: int | None = None,
+) -> str:
+    """Format a strict 80-column PDB TER line."""
+    serial_field = serial % 100000
+    if resname and chain and resseq is not None:
+        resseq_field = resseq % 10000
+        line = f"TER   {serial_field:>5d}      {resname:<3s} {chain:1s}{resseq_field:>4d}"
+    else:
+        line = f"TER   {serial_field:>5d}"
+    return line[:80].ljust(80)
+
+
+def _parse_float_field(text: str, default: float) -> float:
+    try:
+        value = float(text)
+        return value if math.isfinite(value) else default
+    except ValueError:
+        return default
+
+
+def _detect_ion_coordination(
+    ion_xyz: tuple[float, float, float],
+    protein_coord_atoms: Sequence[tuple[str, str, str, str, str, float, float, float]],
+) -> list[dict[str, Any]]:
+    """Detect coordinating protein N/O/S atoms using element-specific cutoffs."""
+    ix, iy, iz = ion_xyz
+    hits: list[dict[str, Any]] = []
+    for resname, chain, resseq, atom_name, elem, px, py, pz in protein_coord_atoms:
+        cutoff = _COORD_CUTOFF_S_ANGSTROM if elem == "S" else _COORD_CUTOFF_NO_ANGSTROM
+        dist_sq = (px - ix) ** 2 + (py - iy) ** 2 + (pz - iz) ** 2
+        if dist_sq <= cutoff * cutoff:
+            hits.append(
+                {
+                    "resname": resname,
+                    "chain": chain,
+                    "resseq": resseq,
+                    "atom": atom_name,
+                    "element": elem,
+                    "distance_angstrom": round(math.sqrt(dist_sq), 2),
+                }
+            )
+    hits.sort(key=lambda item: (item["distance_angstrom"], item["chain"], item["resseq"], item["atom"]))
+    return hits
+
+
+def sanitize_pdb(
+    source: Path,
+    target: Path,
+    *,
+    keep_structural_ions: bool = False,
+) -> dict[str, Any]:
     """Keep protein/peptide ATOM records and TER; drop solvent/hetero records.
 
+    When ``keep_structural_ions=True``, AMBER-native divalent structural ions
+    (``CA``/``MG``/``ZN``, including common variants ``CA2``/``MG2``/``ZN2``)
+    are normalized to strict 80-column ``HETATM`` lines on an independent chain
+    with ``TER`` framing after the protein block so ``pdb2gmx`` maps each ion to
+    ``ions.itp``. Salt/solvent ions and non-AMBER transition metals/cofactors
+    are never retained.
+
     Returns a summary so callers can warn about organic HETATM ligands,
-    structural metal ions, and cofactors that were deliberately stripped.
+    structural metal ions, cofactors, and retained ion coordination risks.
     The return value is additive: callers that only rely on the file side
     effect keep working unchanged.
     """
     lines: list[str] = []
     dropped_hetatm: list[str] = []
+    used_protein_chains: set[str] = set()
+    max_serial = 0
+    protein_coord_atoms: list[tuple[str, str, str, str, str, float, float, float]] = []
+    candidate_ions: list[tuple[str, str, str, float, float, float, float, float]] = []
+
     for line in source.read_text(encoding="utf-8", errors="ignore").splitlines():
         record = line[:6].strip()
         if record in ("ATOM", "TER"):
             lines.append(line)
+            if keep_structural_ions:
+                try:
+                    max_serial = max(max_serial, int(line[6:11]))
+                except ValueError:
+                    pass
+                if record == "ATOM":
+                    chain_id = line[21:22].strip()
+                    if chain_id:
+                        used_protein_chains.add(chain_id)
+                    elem = _pdb_atom_element(line).upper()
+                    if elem in ("N", "O", "S"):
+                        try:
+                            px = float(line[30:38])
+                            py = float(line[38:46])
+                            pz = float(line[46:54])
+                        except (ValueError, IndexError):
+                            pass
+                        else:
+                            if all(math.isfinite(val) for val in (px, py, pz)):
+                                protein_coord_atoms.append(
+                                    (
+                                        line[17:20].strip().upper(),
+                                        chain_id,
+                                        line[22:26].strip(),
+                                        line[12:16].strip().upper(),
+                                        elem,
+                                        px,
+                                        py,
+                                        pz,
+                                    )
+                                )
         elif record == "HETATM":
+            if keep_structural_ions:
+                resname = line[17:20].strip().upper()
+                canonical_ion = _AMBER_ION_CANONICAL_MAP.get(resname)
+                if canonical_ion in _AMBER_RETAINABLE_STRUCTURAL_IONS:
+                    altloc = line[16:17] if len(line) > 16 else " "
+                    if altloc not in (" ", "A"):
+                        continue
+                    try:
+                        ix = float(line[30:38])
+                        iy = float(line[38:46])
+                        iz = float(line[46:54])
+                    except (ValueError, IndexError):
+                        dropped_hetatm.append(line)
+                        continue
+                    if not all(math.isfinite(val) for val in (ix, iy, iz)):
+                        dropped_hetatm.append(line)
+                        continue
+                    occ = _parse_float_field(line[54:60], 1.0) if len(line) >= 60 else 1.0
+                    bfac = _parse_float_field(line[60:66], 0.0) if len(line) >= 66 else 0.0
+                    orig_chain = line[21:22].strip()
+                    orig_resseq = line[22:26].strip()
+                    candidate_ions.append(
+                        (canonical_ion, orig_chain, orig_resseq, ix, iy, iz, occ, bfac)
+                    )
+                    continue
             dropped_hetatm.append(line)
         elif record == "END":
             break
+
     if not any(line.startswith("ATOM") for line in lines):
         raise SystemExit("input PDB contains no ATOM records")
+
+    retained_ions: list[dict[str, Any]] = []
+    if keep_structural_ions and candidate_ions:
+        ion_chain = _pick_independent_ion_chain(used_protein_chains)
+        serial = max_serial
+        if lines[-1][:6].strip() != "TER":
+            serial += 1
+            lines.append(_format_pdb_ter_line(serial))
+        for resseq_num, (ion, orig_chain, orig_resseq, ix, iy, iz, occ, bfac) in enumerate(
+            candidate_ions, start=1
+        ):
+            serial += 1
+            lines.append(
+                _format_pdb_ion_hetatm_line(
+                    serial, ion, ion_chain, resseq_num, ix, iy, iz, occ, bfac
+                )
+            )
+            serial += 1
+            lines.append(
+                _format_pdb_ter_line(serial, resname=ion, chain=ion_chain, resseq=resseq_num)
+            )
+            coordinating = _detect_ion_coordination((ix, iy, iz), protein_coord_atoms)
+            retained_ions.append(
+                {
+                    "resname": ion,
+                    "atom_name": ion,
+                    "chain": ion_chain,
+                    "resseq": str(resseq_num),
+                    "element": _AMBER_ION_ELEMENT_SYMBOLS.get(ion, ion.capitalize()),
+                    "orig_chain": orig_chain,
+                    "orig_resseq": orig_resseq,
+                    "coordinating_residues": coordinating,
+                    "coordination_count": len(coordinating),
+                    "is_coordination_pocket": len(coordinating) >= _MIN_COORDINATION_POCKET_ATOMS,
+                }
+            )
+
     lines.append("END")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     dropped_ligands, dropped_ions, dropped_cofactors = _classify_dropped_hetatm(dropped_hetatm)
@@ -364,7 +591,194 @@ def sanitize_pdb(source: Path, target: Path) -> dict[str, Any]:
         "dropped_hetero_ligands": dropped_ligands,
         "dropped_ions": dropped_ions,
         "dropped_cofactors": dropped_cofactors,
+        "retained_ions": retained_ions,
     }
+
+
+def resolve_structural_ion_options(
+    force_field: str,
+    *,
+    keep_structural_ions: bool = False,
+    protonate_zn_cys: bool = False,
+) -> tuple[bool, bool, list[str]]:
+    """Enforce AMBER-only support for ``keep_structural_ions`` and ``protonate_zn_cys``."""
+    warnings: list[str] = []
+    effective_keep = bool(keep_structural_ions)
+    effective_protonate = bool(protonate_zn_cys) and effective_keep
+    if effective_keep and not str(force_field or "").strip().lower().startswith("amber"):
+        warnings.append(
+            "keep_structural_ions is only supported for AMBER force fields (whose built-in "
+            f"ions.itp defines CA/MG/ZN), but force_field={force_field!r} was selected; "
+            "ignoring keep_structural_ions and stripping all metal ions."
+        )
+        effective_keep = False
+        effective_protonate = False
+    return effective_keep, effective_protonate, warnings
+
+
+def apply_zn_cys_to_cym(
+    pdb_path: Path,
+    retained_ions: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Rename ZN-pocket-coordinating CYS residues to deprotonated CYM in-place.
+
+    Runs after ``sanitize_pdb`` and before ``pdb2gmx`` / ``genion -neutral`` when
+    both ``keep_structural_ions`` and ``protonate_zn_cys`` are active on an AMBER
+    force field. Preserves strict 80-column PDB formatting and leaves non-coordinating
+    CYS residues untouched.
+
+    Note:
+        This function modifies ``ATOM`` lines only (renaming cols 18-20 from
+        ``CYS`` to ``CYM``) and does not manually delete thiol ``HG`` atoms; it
+        relies on ``pdb2gmx -ignh`` to strip any existing thiol ``HG`` hydrogen
+        and rebuild hydrogens cleanly for ``CYM``.
+    """
+    target_residues: set[tuple[str, str]] = set()
+    for ion in retained_ions:
+        if str(ion.get("resname") or "").upper() != "ZN":
+            continue
+        if not ion.get("is_coordination_pocket"):
+            continue
+        for coord in ion.get("coordinating_residues") or []:
+            if (
+                str(coord.get("resname") or "").upper() == "CYS"
+                and str(coord.get("atom") or "").upper() == "SG"
+                and float(coord.get("distance_angstrom", 99.0)) <= _COORD_CUTOFF_S_ANGSTROM
+            ):
+                target_residues.add((str(coord.get("chain") or ""), str(coord.get("resseq") or "")))
+
+    if not target_residues:
+        return []
+
+    lines = pdb_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    converted_keys: set[tuple[str, str]] = set()
+    changed = False
+    for idx, line in enumerate(lines):
+        if line[:6].strip() != "ATOM" or len(line) < 26:
+            continue
+        resname = line[17:20].strip().upper()
+        if resname != "CYS":
+            continue
+        key = (line[21:22].strip(), line[22:26].strip())
+        if key in target_residues:
+            lines[idx] = f"{line[:17]}CYM{line[20:]}"
+            converted_keys.add(key)
+            changed = True
+
+    if changed:
+        pdb_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return [
+        {
+            "chain": chain,
+            "resseq": resseq,
+            "orig_resname": "CYS",
+            "new_resname": "CYM",
+        }
+        for chain, resseq in sorted(converted_keys)
+    ]
+
+
+def _extract_itp_moleculetypes_from_text(text: str) -> set[str]:
+    moleculetypes: set[str] = set()
+    in_moleculetype = False
+    for raw_line in text.splitlines():
+        line = raw_line.split(";", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            in_moleculetype = section == "moleculetype"
+            continue
+        if in_moleculetype:
+            tokens = line.split()
+            if tokens:
+                moleculetypes.add(tokens[0].strip().upper())
+                in_moleculetype = False
+    return moleculetypes
+
+
+def _extract_itp_moleculetypes(itp_paths: Sequence[Path]) -> set[str]:
+    """Parse ``[ moleculetype ]`` names from custom ``.itp`` files and ``.zip`` bundles."""
+    moleculetypes: set[str] = set()
+    for path in itp_paths:
+        if path is None or not Path(path).is_file():
+            continue
+        p = Path(path)
+        if p.suffix.lower() == ".zip":
+            try:
+                with zipfile.ZipFile(p, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or not info.filename.lower().endswith(".itp"):
+                            continue
+                        content = zf.read(info).decode("utf-8", errors="ignore")
+                        moleculetypes.update(_extract_itp_moleculetypes_from_text(content))
+            except (zipfile.BadZipFile, OSError):
+                continue
+        else:
+            content = p.read_text(encoding="utf-8", errors="ignore")
+            moleculetypes.update(_extract_itp_moleculetypes_from_text(content))
+    return moleculetypes
+
+
+def retained_ion_warnings(
+    retained_ions: Sequence[dict[str, Any]],
+    *,
+    protonate_zn_cys: bool = False,
+) -> list[str]:
+    """Build structured coordination-risk warnings for retained AMBER structural ions."""
+    warnings: list[str] = []
+    for ion in retained_ions:
+        if str(ion.get("resname") or "").upper() != "ZN":
+            continue
+        if not ion.get("is_coordination_pocket"):
+            continue
+        coords = ion.get("coordinating_residues") or []
+        coord_desc = ", ".join(
+            f"{c['resname']}:{c['chain'] or '?'}{c['resseq']}:{c['atom']} ({c['distance_angstrom']} Å)"
+            for c in coords
+        )
+        ion_label = (
+            f"ZN (chain {ion.get('chain') or '?'}, residue {ion.get('resseq') or '?'}; "
+            f"orig {ion.get('orig_chain') or '?'}:{ion.get('orig_resseq') or '?'})"
+        )
+        has_cys = any(
+            str(c.get("resname") or "").upper() == "CYS" and str(c.get("atom") or "").upper() == "SG"
+            for c in coords
+        )
+        if has_cys:
+            if not protonate_zn_cys:
+                warnings.append(
+                    f"HIGH RISK: Retained {ion_label} sits in a Cys-containing coordination pocket "
+                    f"({coord_desc}). Default non-bonded pdb2gmx protonates CYS to neutral -SH, "
+                    "which causes rapid zinc-finger coordination collapse (within tens of ps). "
+                    "Enable protonate_zn_cys=true to convert coordinating CYS to deprotonated CYM "
+                    "(covers CYS only; HIS protonation states HID/HIE/HIP are not auto-inferred), "
+                    "or supply a bonded topology via MCPB.py + custom_itp."
+                )
+        else:
+            warnings.append(
+                f"Retained {ion_label} sits in a non-Cys coordination pocket ({coord_desc}). "
+                "Non-bonded AMBER ZN may loosen or drift over long nanosecond trajectories, and "
+                "HIS protonation states (HID/HIE/HIP) are not auto-inferred; consider distance "
+                "restraints or a bonded custom_itp topology for critical catalytic sites."
+            )
+    return warnings
+
+
+def zn_cys_to_cym_warnings(converted_cym_residues: Sequence[dict[str, str]]) -> list[str]:
+    """Build informational warning when ZN-coordinating CYS residues are converted to CYM."""
+    if not converted_cym_residues:
+        return []
+    detail = ", ".join(
+        f"CYS->{item['new_resname']} (chain {item['chain'] or '?'}, residue {item['resseq'] or '?'})"
+        for item in converted_cym_residues
+    )
+    return [
+        f"Converted {len(converted_cym_residues)} ZN-coordinating CYS residue(s) to deprotonated "
+        f"CYM (-1 charge, balanced by genion -neutral): {detail}. Note: protonate_zn_cys covers "
+        "CYS coordination only; HIS protonation states (HID/HIE/HIP) are not auto-inferred."
+    ]
 
 
 def hetero_ligand_apo_warnings(dropped_hetero_ligands: Sequence[dict[str, Any]]) -> list[str]:
@@ -1597,23 +2011,71 @@ def evaluate_input_guards(
     custom_prm: Path | None = None,
     custom_gro: Path | None = None,
     custom_zip: Path | None = None,
+    force_field: str | None = None,
+    keep_structural_ions: bool = False,
+    protonate_zn_cys: bool = False,
+    pre_warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Apply HETATM/ion/cofactor warnings and the receptor-ligand geometry pre-check."""
+    """Apply HETATM/ion/cofactor warnings, custom ITP ion conflict checks, and geometry pre-check."""
     dropped = list(sanitize_summary.get("dropped_hetero_ligands") or [])
     dropped_ions = list(sanitize_summary.get("dropped_ions") or [])
     dropped_cofactors = list(sanitize_summary.get("dropped_cofactors") or [])
+    retained_ions = list(sanitize_summary.get("retained_ions") or [])
     custom_topology = any(
         item is not None for item in (custom_itp, custom_prm, custom_gro, custom_zip)
     )
     has_ligand = ligand_sdf is not None or custom_topology
-    warnings: list[str] = []
+
+    if retained_ions and (custom_itp is not None or custom_zip is not None):
+        itp_sources = [p for p in (custom_itp, custom_zip) if p is not None]
+        custom_moltypes = _extract_itp_moleculetypes(itp_sources)
+        retained_names = {
+            str(ion.get("resname") or "").upper()
+            for ion in retained_ions
+            if ion.get("resname")
+        }
+        conflicts = sorted(retained_names & custom_moltypes)
+        if conflicts:
+            conflict_list = ", ".join(conflicts)
+            raise SystemExit(
+                f"duplicate [ moleculetype ] conflict between retained structural ion(s) "
+                f"({conflict_list}) from AMBER ions.itp and provided custom_itp/custom_zip. "
+                "Disable keep_structural_ions or remove the duplicate ion moleculetype "
+                "definition from custom_itp before running GROMACS."
+            )
+
+    warnings: list[str] = list(pre_warnings)
+    effective_keep_structural_ions = bool(keep_structural_ions)
+    if (
+        force_field is not None
+        and keep_structural_ions
+        and not str(force_field).strip().lower().startswith("amber")
+    ):
+        effective_keep_structural_ions = False
+        if not pre_warnings:
+            _, _, ff_warnings = resolve_structural_ion_options(
+                force_field,
+                keep_structural_ions=keep_structural_ions,
+                protonate_zn_cys=protonate_zn_cys,
+            )
+            warnings.extend(ff_warnings)
+    if effective_keep_structural_ions and not retained_ions:
+        warnings.append(
+            "INFO: keep_structural_ions=true was requested, but no AMBER-retainable "
+            "structural ions (CA/MG/ZN) were found in the input PDB; running without "
+            "retained structural ions."
+        )
     if not has_ligand:
         warnings.extend(hetero_ligand_apo_warnings(dropped))
     if not custom_topology:
         warnings.extend(structural_ion_warnings(dropped_ions))
         warnings.extend(cofactor_warnings(dropped_cofactors))
+    warnings.extend(retained_ion_warnings(retained_ions, protonate_zn_cys=protonate_zn_cys))
     for warning in warnings:
-        print(f"[gromacs] WARNING: {warning}", flush=True)
+        if warning.startswith("INFO:"):
+            print(f"[gromacs] {warning}", flush=True)
+        else:
+            print(f"[gromacs] WARNING: {warning}", flush=True)
 
     min_distance = None
     fragment_min_distances: list[float] | None = None
@@ -1632,6 +2094,7 @@ def evaluate_input_guards(
         "dropped_hetero_ligands": dropped,
         "dropped_ions": dropped_ions,
         "dropped_cofactors": dropped_cofactors,
+        "retained_ions": retained_ions,
         "ligand_receptor_min_distance_angstrom": min_distance,
         "ligand_fragment_min_distances_angstrom": fragment_min_distances,
     }
@@ -1655,6 +2118,8 @@ def run_pipeline(
     custom_gro: Path | None = None,
     custom_zip: Path | None = None,
     ligand_config: Any | None = None,
+    keep_structural_ions: bool = False,
+    protonate_zn_cys: bool = False,
 ) -> dict[str, Any]:
     has_ligand_inputs = any(item is not None for item in (ligand_sdf, custom_itp, custom_zip))
     prep_cfg: Any | None = None
@@ -1671,8 +2136,14 @@ def run_pipeline(
                                custom_itp=custom_itp, custom_zip=custom_zip) == "gaff2_acpype":
             validate_force_field_for_gaff2(force_field)
 
+    effective_keep_ions, effective_protonate_cys, ion_opt_warnings = resolve_structural_ion_options(
+        force_field,
+        keep_structural_ions=keep_structural_ions,
+        protonate_zn_cys=protonate_zn_cys,
+    )
+
     clean = work / "protein_clean.pdb"
-    sanitize_summary = sanitize_pdb(protein, clean)
+    sanitize_summary = sanitize_pdb(protein, clean, keep_structural_ions=effective_keep_ions)
     guards = evaluate_input_guards(
         clean,
         sanitize_summary,
@@ -1681,9 +2152,22 @@ def run_pipeline(
         custom_prm=custom_prm,
         custom_gro=custom_gro,
         custom_zip=custom_zip,
+        force_field=force_field,
+        keep_structural_ions=effective_keep_ions,
+        protonate_zn_cys=effective_protonate_cys,
+        pre_warnings=ion_opt_warnings,
     )
 
+    converted_cym_residues: list[dict[str, str]] = []
+    if effective_keep_ions and effective_protonate_cys and guards["retained_ions"]:
+        converted_cym_residues = apply_zn_cys_to_cym(clean, guards["retained_ions"])
+        for warning in zn_cys_to_cym_warnings(converted_cym_residues):
+            guards["warnings"].append(warning)
+            print(f"[gromacs] WARNING: {warning}", flush=True)
+
     progress(5, "pdb2gmx")
+    # Keep -ignh so pdb2gmx rebuilds hydrogens cleanly (including deprotonated CYM
+    # residues when protonate_zn_cys is active) without stale PDB H conflicts.
     run([GMX, "pdb2gmx", "-f", str(clean), "-o", "processed.gro", "-water", water_model,
          "-ff", force_field, "-ignh"], work)
 
@@ -1734,6 +2218,8 @@ def run_pipeline(
     (work / "ions.mdp").write_text(mdp_text("ions", 0, dt, temperature), encoding="utf-8")
     progress(28, "genion")
     run([GMX, "grompp", "-f", "ions.mdp", "-c", "solvated.gro", "-p", "topol.top", "-o", "ions.tpr", "-maxwarn", "2"], work)
+    # Keep -pname NA -nname CL -neutral so bulk counterions balance the total net
+    # charge, including retained +2 structural ions (CA/MG/ZN) and -1 CYM residues.
     run([GMX, "genion", "-s", "ions.tpr", "-o", "ionized.gro", "-p", "topol.top",
          "-pname", "NA", "-nname", "CL", "-neutral"], work, stdin_text="SOL\n")
 
@@ -1820,6 +2306,10 @@ def run_pipeline(
         "dropped_hetero_ligands": guards["dropped_hetero_ligands"],
         "dropped_ions": guards["dropped_ions"],
         "dropped_cofactors": guards["dropped_cofactors"],
+        "keep_structural_ions": effective_keep_ions,
+        "protonate_zn_cys": effective_protonate_cys,
+        "retained_ions": guards["retained_ions"],
+        "converted_cym_residues": converted_cym_residues,
         "ligand_receptor_min_distance_angstrom": guards[
             "ligand_receptor_min_distance_angstrom"
         ],
@@ -1920,6 +2410,24 @@ def _int_param(params: dict[str, Any], key: str, default: int) -> int:
     return int(raw)
 
 
+def _bool_param(params: dict[str, Any], key: str, default: bool = False) -> bool:
+    """Parse boolean run parameters safely (handling JSON bools and string flags)."""
+    raw = params.get(key)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id", default="unknown")
@@ -1959,6 +2467,8 @@ def main() -> int:
     net_charge = int(raw_charge) if raw_charge not in (None, "") else None
     analysis_stride = max(1, int(run_params.get("analysis_stride") or 1))
     water_resname = str(run_params.get("water_resname") or "").strip() or None
+    keep_structural_ions = _bool_param(run_params, "keep_structural_ions", False)
+    protonate_zn_cys = _bool_param(run_params, "protonate_zn_cys", False)
 
     protein = pick_protein(slots, input_dir)
     ligand_inputs = pick_ligand_inputs(slots, input_dir, protein)
@@ -1997,6 +2507,8 @@ def main() -> int:
         custom_gro=ligand_inputs["custom_gro"],
         custom_zip=ligand_inputs["custom_zip"],
         ligand_config=ligand_config,
+        keep_structural_ions=keep_structural_ions,
+        protonate_zn_cys=protonate_zn_cys,
     )
 
     out = output_dir / "artifacts"
@@ -2084,6 +2596,10 @@ def main() -> int:
     dropped_hetero_ligands = list(info.get("dropped_hetero_ligands") or [])
     dropped_ions = list(info.get("dropped_ions") or [])
     dropped_cofactors = list(info.get("dropped_cofactors") or [])
+    effective_keep_ions = bool(info.get("keep_structural_ions", keep_structural_ions))
+    effective_protonate_cys = bool(info.get("protonate_zn_cys", protonate_zn_cys))
+    retained_ions = list(info.get("retained_ions") or [])
+    converted_cym_residues = list(info.get("converted_cym_residues") or [])
     ligand_min_distance = info.get("ligand_receptor_min_distance_angstrom")
     ligand_fragment_min_distances = info.get("ligand_fragment_min_distances_angstrom")
     metadata = {
@@ -2103,6 +2619,10 @@ def main() -> int:
         "ligand_resname": effective_resname if param_lig is not None else None,
         "interaction_mode": interaction_summary.get("mode"),
         "interaction_engine": interaction_summary.get("engine"),
+        "keep_structural_ions": effective_keep_ions,
+        "protonate_zn_cys": effective_protonate_cys,
+        "retained_ions": retained_ions,
+        "converted_cym_residues": converted_cym_residues,
         "dropped_hetero_ligands": dropped_hetero_ligands,
         "dropped_ions": dropped_ions,
         "dropped_cofactors": dropped_cofactors,
@@ -2128,6 +2648,10 @@ def main() -> int:
         "interaction_engine": interaction_summary.get("engine"),
         "contacts_count": int((interaction_summary.get("summary") or {}).get("total_interactions") or 0),
         "movie_frames": metadata["movie_frames"],
+        "keep_structural_ions": effective_keep_ions,
+        "protonate_zn_cys": effective_protonate_cys,
+        "retained_ions": retained_ions,
+        "converted_cym_residues": converted_cym_residues,
         "dropped_hetero_ligands": dropped_hetero_ligands,
         "dropped_ions": dropped_ions,
         "dropped_cofactors": dropped_cofactors,
