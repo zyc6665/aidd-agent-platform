@@ -56,6 +56,10 @@ type MdSubmitVm = {
   ligandArtifactId: string | undefined
   projectArtifacts: ReturnType<typeof makeArtifact>[]
   ligandArtifactOptions: Array<{ value: string }>
+  advancedParamsOpen: string[]
+  activeDurationPreset: 'quick' | 'short' | 'standard' | 'custom'
+  formattedDuration: string
+  formParams: Record<string, unknown>
   clearProteinUpload: () => void
   resetForm: () => void
   handleProteinBeforeUpload: (file: File) => Promise<boolean>
@@ -85,8 +89,74 @@ function makeWrapper() {
         'a-input-number': true,
         'a-upload': slot,
         'a-tag': slot,
-        'a-radio-group': slot,
-        'a-radio-button': slot,
+        'a-radio-group': {
+          props: ['value', 'disabled'],
+          emits: ['update:value', 'change'],
+          provide() {
+            const self = this as unknown as { disabled?: boolean; $emit: (ev: string, ...args: unknown[]) => void }
+            return {
+              selectRadioValue: (val: unknown) => {
+                if (self.disabled) return
+                self.$emit('update:value', val)
+                self.$emit('change', { target: { value: val } })
+              }
+            }
+          },
+          template: '<div class="ant-radio-group" :data-value="value"><slot /></div>'
+        },
+        'a-radio-button': {
+          props: ['value'],
+          inject: { selectRadioValue: { default: () => () => {} } },
+          template: '<button type="button" :data-value="value" @click="selectRadioValue(value)"><slot /></button>'
+        },
+        'a-collapse': {
+          props: ['activeKey'],
+          emits: ['update:activeKey'],
+          provide() {
+            const self = this as unknown as {
+              activeKey?: string[] | string
+              $emit: (event: string, value: string[]) => void
+            }
+            return {
+              collapseActiveKeys: () =>
+                Array.isArray(self.activeKey) ? self.activeKey : self.activeKey ? [self.activeKey] : [],
+              toggleCollapseKey: (key: string) => {
+                const current = Array.isArray(self.activeKey)
+                  ? [...self.activeKey]
+                  : self.activeKey
+                    ? [self.activeKey]
+                    : []
+                const next = current.includes(key) ? current.filter(k => k !== key) : [...current, key]
+                self.$emit('update:activeKey', next)
+              }
+            }
+          },
+          template: '<div class="ant-collapse"><slot /></div>'
+        },
+        'a-collapse-panel': {
+          props: ['header'],
+          inject: ['collapseActiveKeys', 'toggleCollapseKey'],
+          computed: {
+            panelKey() {
+              const self = this as unknown as { $: { vnode: { key?: unknown } } }
+              return String(self.$.vnode.key ?? 'advanced')
+            },
+            isOpen() {
+              const self = this as unknown as { collapseActiveKeys: () => string[]; panelKey: string }
+              return self.collapseActiveKeys().includes(self.panelKey)
+            }
+          },
+          template: `
+            <div class="ant-collapse-item" :data-open="String(isOpen)">
+              <div class="ant-collapse-header" data-testid="md-advanced-params-header" @click="toggleCollapseKey(panelKey)">
+                <slot name="header">{{ header }}</slot>
+              </div>
+              <div v-if="isOpen" class="ant-collapse-content">
+                <slot />
+              </div>
+            </div>
+          `
+        },
         'a-divider': true,
         'a-alert': true,
         'a-switch': {
@@ -355,6 +425,11 @@ describe('MdSubmit', () => {
 
     expect(vm.form.keepStructuralIons).toBe(false)
     expect(vm.form.protonateZnCys).toBe(false)
+    expect(vm.advancedParamsOpen).toEqual([])
+    expect(wrapper.find('[data-testid="md-keep-structural-ions-switch"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
     const keepSwitch = wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]')
     expect(keepSwitch.element.checked).toBe(false)
     expect(wrapper.find('[data-testid="md-protonate-zn-cys-switch"]').exists()).toBe(false)
@@ -369,9 +444,12 @@ describe('MdSubmit', () => {
     await flushPromises()
     const vm = wrapper.vm as unknown as MdSubmitVm
 
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
     await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
     await flushPromises()
     expect(vm.form.keepStructuralIons).toBe(true)
+    expect(wrapper.get('[data-testid="md-advanced-params-summary"]').text()).toContain('CA/MG/ZN')
     const protonateSwitch = wrapper.get<HTMLInputElement>('[data-testid="md-protonate-zn-cys-switch"]')
     expect(protonateSwitch.element.checked).toBe(false)
 
@@ -396,6 +474,8 @@ describe('MdSubmit', () => {
     await flushPromises()
     const vm = wrapper.vm as unknown as MdSubmitVm
 
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
     await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
     await flushPromises()
     await wrapper.get<HTMLInputElement>('[data-testid="md-protonate-zn-cys-switch"]').setValue(true)
@@ -417,5 +497,182 @@ describe('MdSubmit', () => {
     await flushPromises()
     expect(vm.form.keepStructuralIons).toBe(false)
     expect(vm.form.protonateZnCys).toBe(false)
+    expect(vm.advancedParamsOpen).toEqual([])
+  })
+
+  it('splits parameters into visible core fields and collapsed-by-default advanced fields', async () => {
+    model.schema = {
+      type: 'object',
+      required: ['nsteps', 'temperature', 'force_field'],
+      properties: {
+        force_field: { type: 'string', enum: ['amber99sb-ildn'], default: 'amber99sb-ildn' },
+        dt: { type: 'number', default: 0.002, minimum: 0.0005, maximum: 0.005 },
+        temperature: { type: 'number', default: 300 },
+        nsteps: { type: 'integer', default: 2500 },
+        box_distance: { type: 'number', default: 1.0 },
+        water_model: { type: 'string', enum: ['tip3p', 'spce'], default: 'tip3p' },
+        device: { type: 'string', enum: ['auto', 'gpu', 'cpu'], default: 'auto' },
+        trajectory_stride: { type: 'integer', default: 500 },
+        keep_structural_ions: { type: 'boolean', default: false },
+        protonate_zn_cys: { type: 'boolean', default: false }
+      }
+    }
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    // Core params are visible immediately; advanced params and ion switches stay hidden until expanded.
+    expect(wrapper.find('[data-testid="model-parameter-nsteps"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="model-parameter-temperature"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="model-parameter-force_field"]').exists()).toBe(true)
+    expect(vm.advancedParamsOpen).toEqual([])
+    expect(wrapper.find('[data-testid="model-parameter-dt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="model-parameter-water_model"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="md-keep-structural-ions-switch"]').exists()).toBe(false)
+
+    // Summary reflects current advanced defaults.
+    expect(wrapper.get('[data-testid="md-advanced-params-summary"]').text()).toBe(
+      'dt 0.002 ps · tip3p · box 1 nm · auto'
+    )
+
+    // Expanding Advanced Parameters reveals expert fields and ion switches, and submits them cleanly.
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
+    expect(vm.advancedParamsOpen).toEqual(['advanced'])
+    expect(wrapper.find('[data-testid="model-parameter-dt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="model-parameter-water_model"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="model-parameter-box_distance"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="md-keep-structural-ions-switch"]').exists()).toBe(true)
+
+    await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
+    await flushPromises()
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({
+          nsteps: 2500,
+          temperature: 300,
+          force_field: 'amber99sb-ildn',
+          dt: 0.002,
+          water_model: 'tip3p',
+          box_distance: 1,
+          device: 'auto',
+          trajectory_stride: 500,
+          keep_structural_ions: true
+        })
+      })
+    )
+  })
+
+  it('applies duration presets, updates nsteps and trajectory_stride, and switches to custom on manual edits', async () => {
+    model.schema = {
+      type: 'object',
+      required: ['nsteps'],
+      properties: {
+        nsteps: { type: 'integer', default: 2500 },
+        dt: { type: 'number', default: 0.002 },
+        temperature: { type: 'number', default: 300 },
+        force_field: { type: 'string', enum: ['amber99sb-ildn'], default: 'amber99sb-ildn' },
+        trajectory_stride: { type: 'integer', default: 500 }
+      }
+    }
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    expect(wrapper.find('[data-testid="md-duration-presets"]').exists()).toBe(true)
+    expect(vm.activeDurationPreset).toBe('quick')
+    expect(vm.formattedDuration).toBe('5.0 ps')
+
+    await wrapper.get('[data-testid="md-duration-preset-short"]').trigger('click')
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('short')
+    expect(vm.formattedDuration).toBe('1.0 ns')
+    expect(vm.formParams.nsteps).toBe(500000)
+    expect(vm.formParams.trajectory_stride).toBe(5000)
+
+    await wrapper.get('[data-testid="md-duration-preset-standard"]').trigger('click')
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('standard')
+    expect(vm.formattedDuration).toBe('10.0 ns')
+    expect(vm.formParams.nsteps).toBe(5000000)
+    expect(vm.formParams.trajectory_stride).toBe(50000)
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({
+          nsteps: 5000000,
+          trajectory_stride: 50000
+        })
+      })
+    )
+
+    await wrapper.get('[data-testid="md-duration-preset-quick"]').trigger('click')
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('quick')
+    expect(vm.formattedDuration).toBe('5.0 ps')
+    expect(vm.formParams.nsteps).toBe(2500)
+    expect(vm.formParams.trajectory_stride).toBe(500)
+
+    // Custom dt: preset derives nsteps and trajectory_stride dynamically from dt.
+    vm.formParams = { ...vm.formParams, dt: 0.004 }
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('custom')
+    expect(vm.formattedDuration).toBe('10.0 ps')
+
+    await wrapper.get('[data-testid="md-duration-preset-short"]').trigger('click')
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('short')
+    expect(vm.formattedDuration).toBe('1.0 ns')
+    expect(vm.formParams.nsteps).toBe(250000)
+    expect(vm.formParams.trajectory_stride).toBe(2500)
+
+    vm.formParams = { ...vm.formParams, dt: 0.001 }
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('custom')
+    expect(vm.formattedDuration).toBe('250.0 ps')
+
+    await wrapper.get('[data-testid="md-duration-preset-standard"]').trigger('click')
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('standard')
+    expect(vm.formattedDuration).toBe('10.0 ns')
+    expect(vm.formParams.nsteps).toBe(10000000)
+    expect(vm.formParams.trajectory_stride).toBe(100000)
+
+    // Manual edit to non-preset nsteps switches active preset to custom.
+    vm.formParams = { ...vm.formParams, dt: 0.002, nsteps: 10000 }
+    await flushPromises()
+    expect(vm.activeDurationPreset).toBe('custom')
+    expect(vm.formattedDuration).toBe('20.0 ps')
+  })
+
+  it('auto-expands advanced parameters if validation fails on an advanced field', async () => {
+    model.schema = {
+      type: 'object',
+      required: ['nsteps', 'dt'],
+      properties: {
+        nsteps: { type: 'integer', default: 2500 },
+        dt: { type: 'number', default: 0.002, minimum: 0.0005, maximum: 0.005 }
+      }
+    }
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    expect(vm.advancedParamsOpen).toEqual([])
+    vm.formParams = { ...vm.formParams, dt: 0.5 }
+    await flushPromises()
+
+    await vm.handleSubmit()
+    await flushPromises()
+    expect(api.submitMdTask).not.toHaveBeenCalled()
+    expect(vm.advancedParamsOpen).toEqual(['advanced'])
   })
 })

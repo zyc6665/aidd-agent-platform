@@ -49,7 +49,8 @@ describe('设计流程参数按选中模型动态渲染', () => {
     const mdApi = source('src/api/md.ts')
     expect(mdPage).toContain('ModelParameterForm')
     expect(mdPage).toContain('selectedOption.value?.parameterSchema')
-    expect(mdPage).toContain(':schema="parameterSchema"')
+    expect(mdPage).toContain(':schema="coreParameterSchema"')
+    expect(mdPage).toContain(':schema="advancedParameterSchema"')
     expect(mdApi).toContain('protein_pdb: input.complexFileId')
   })
 
