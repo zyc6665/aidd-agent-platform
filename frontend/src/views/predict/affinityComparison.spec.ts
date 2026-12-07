@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { affinityIsLowerBetter, buildAffinityComparison, isAffinityDirectionColumn } from './affinityComparison'
+import {
+  affinityIsLowerBetter,
+  buildAffinityComparison,
+  isAffinityDirectionColumn,
+  readAffinityField,
+  readAffinityNumber
+} from './affinityComparison'
 import type { CsvPreviewRow } from '@/domain/tasks/csv-result'
 
 function row(index: number, affinity: number, moleculeId: string, ligand = 0, pocket = 0): CsvPreviewRow {
@@ -84,5 +90,63 @@ describe('isAffinityDirectionColumn', () => {
     expect(isAffinityDirectionColumn('pocket_to_ligand')).toBe(true)
     expect(isAffinityDirectionColumn('prediction.predicted_affinity')).toBe(false)
     expect(isAffinityDirectionColumn('molecule_id')).toBe(false)
+  })
+})
+
+describe('Boltz-2 affinity rows', () => {
+  function boltzRow(index: number, moleculeId: string, value: string, metrics: Record<string, string> = {}): CsvPreviewRow {
+    return {
+      __rowKey: String(index),
+      molecule_id: moleculeId,
+      smiles: 'CCO',
+      status: 'ok',
+      error: '',
+      affinity_pred_value: value,
+      affinity_probability_binary: metrics.probability ?? '',
+      confidence_score: metrics.confidence ?? '',
+      iptm: metrics.iptm ?? '',
+      ligand_iptm: metrics.ligandIptm ?? ''
+    }
+  }
+
+  it('maps confidence_score, iptm and ligand_iptm into the affinity candidate', () => {
+    const row = boltzRow(0, 'B1', '-0.56', { probability: '0.95', confidence: '0.88', iptm: '0.91', ligandIptm: '0.87' })
+    const result = buildAffinityComparison([row], row)
+
+    expect(result.current?.affinity).toBeCloseTo(-0.56)
+    expect(result.current?.probability).toBeCloseTo(0.95)
+    expect(result.current?.confidenceScore).toBeCloseTo(0.88)
+    expect(result.current?.iptm).toBeCloseTo(0.91)
+    expect(result.current?.ligandIptm).toBeCloseTo(0.87)
+    expect(result.lowerIsBetter).toBe(true)
+    expect(readAffinityNumber(row, 'confidenceScore')).toBeCloseTo(0.88)
+    expect(readAffinityField(row, 'iptm')).toBe('0.91')
+    expect(readAffinityField(row, 'ligandIptm')).toBe('0.87')
+    expect(readAffinityNumber(row, 'probability')).toBeCloseTo(0.95)
+  })
+
+  it('keeps absent Boltz-2 confidence metrics null instead of inventing values', () => {
+    const row = boltzRow(1, 'B2', '0.31', { probability: '0.42' })
+    const candidate = buildAffinityComparison([row], row).current
+
+    expect(candidate?.probability).toBeCloseTo(0.42)
+    expect(candidate?.confidenceScore).toBeNull()
+    expect(candidate?.iptm).toBeNull()
+    expect(candidate?.ligandIptm).toBeNull()
+    expect(readAffinityField(row, 'iptm')).toBe('')
+  })
+
+  it('ranks lower log(IC50) values first across Boltz-2 rows', () => {
+    const boltzCandidates = [
+      boltzRow(0, 'B1', '-0.56', { probability: '0.95' }),
+      boltzRow(1, 'B2', '-1.3', { probability: '0.4' }),
+      boltzRow(2, 'B3', '0.31', { probability: '0.2' })
+    ]
+    const result = buildAffinityComparison(boltzCandidates, boltzCandidates[1]!)
+
+    expect(result.lowerIsBetter).toBe(true)
+    expect(result.current?.moleculeId).toBe('B2')
+    expect(result.rank).toBe(1)
+    expect(result.candidates.map(candidate => candidate.moleculeId)).toEqual(['B2', 'B1', 'B3'])
   })
 })

@@ -5,7 +5,10 @@ export const AFFINITY_FIELD_ALIASES = {
   complexId: ['complex_id'],
   duration: ['duration_sec'],
   predictedAffinity: ['prediction.predicted_affinity', 'predicted_affinity', 'affinity_pred_value', 'log(IC50)', 'binding_energy', 'energy', 'pKd', 'pKi', 'affinity_probability_binary', 'probability'],
-  probability: ['affinity_probability_binary'],
+  probability: ['affinity_probability_binary', 'probability'],
+  confidenceScore: ['confidence_score', 'prediction.confidence_score'],
+  iptm: ['iptm', 'prediction.iptm'],
+  ligandIptm: ['ligand_iptm', 'prediction.ligand_iptm'],
   ligandToPocket: ['prediction.predicted_ligand_to_pocket', 'predicted_ligand_to_pocket', 'ligand_to_pocket'],
   pocketToLigand: ['prediction.predicted_pocket_to_ligand', 'predicted_pocket_to_ligand', 'pocket_to_ligand'],
   scale: ['prediction.scale', 'scale'],
@@ -36,6 +39,14 @@ export interface AffinityCandidate {
   rowKey: string
   moleculeId: string
   affinity: number
+  /** Boltz-2 binding probability (`affinity_probability_binary`), 0-1. */
+  probability: number | null
+  /** Boltz-2 complex confidence score (`confidence_score`). */
+  confidenceScore: number | null
+  /** Boltz-2 interface pTM (`iptm`). */
+  iptm: number | null
+  /** Boltz-2 ligand interface pTM (`ligand_iptm`). */
+  ligandIptm: number | null
   ligandToPocket: number | null
   pocketToLigand: number | null
   duration: number | null
@@ -128,6 +139,10 @@ function toCandidate(row: CsvPreviewRow): AffinityCandidate | null {
     rowKey,
     moleculeId: readAffinityField(row, 'moleculeId') || rowKey || '-',
     affinity,
+    probability: readAffinityNumber(row, 'probability'),
+    confidenceScore: readAffinityNumber(row, 'confidenceScore'),
+    iptm: readAffinityNumber(row, 'iptm'),
+    ligandIptm: readAffinityNumber(row, 'ligandIptm'),
     ligandToPocket: readAffinityNumber(row, 'ligandToPocket'),
     pocketToLigand: readAffinityNumber(row, 'pocketToLigand'),
     duration: readAffinityNumber(row, 'duration'),

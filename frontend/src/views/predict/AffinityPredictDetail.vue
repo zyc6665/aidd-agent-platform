@@ -54,6 +54,30 @@
       data-testid="affinity-summary"
     />
 
+    <section
+      v-if="confidenceItems.length"
+      class="affinity-panel affinity-panel--confidence"
+      data-testid="affinity-confidence-metrics"
+    >
+      <header class="affinity-panel__head">
+        <div>
+          <h3>{{ t('predict.result.affinityConfidenceTitle') }}</h3>
+          <p>{{ t('predict.result.affinityConfidenceHint') }}</p>
+        </div>
+      </header>
+      <div class="affinity-metric-grid">
+        <div
+          v-for="item in confidenceItems"
+          :key="item.key"
+          class="affinity-metric"
+          :data-testid="`affinity-metric-${item.key}`"
+        >
+          <span>{{ item.label }}</span>
+          <strong>{{ item.value }}</strong>
+        </div>
+      </div>
+    </section>
+
     <section class="affinity-panel affinity-panel--comparison">
       <header class="affinity-panel__head">
         <div>
@@ -95,8 +119,8 @@
 
       <a-collapse ghost class="affinity-technical" data-testid="affinity-technical-details">
         <a-collapse-panel key="technical" :header="t('predict.result.affinityTechnical')">
-          <p v-if="comparison.scale" class="affinity-scale">
-            {{ t('predict.result.detailFieldScale') }}：{{ comparison.scale }}
+          <p v-if="scaleText" class="affinity-scale">
+            {{ t('predict.result.detailFieldScale') }}：{{ scaleText }}
           </p>
           <div v-if="directionalItems.length" class="affinity-tech-grid affinity-tech-grid--scores">
             <div
@@ -109,8 +133,13 @@
               <strong>{{ item.value }}</strong>
             </div>
           </div>
-          <div class="affinity-tech-grid">
-            <div v-for="item in technicalItems" :key="item.label" class="affinity-tech-item">
+          <div v-if="technicalItems.length" class="affinity-tech-grid">
+            <div
+              v-for="item in technicalItems"
+              :key="item.key"
+              class="affinity-tech-item"
+              :data-testid="`affinity-tech-${item.key}`"
+            >
               <span>{{ item.label }}</span>
               <strong>{{ item.value }}</strong>
             </div>
@@ -135,6 +164,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   buildAffinityComparison,
+  findAffinityColumn,
   readAffinityField,
   readAffinityNumber,
   type AffinityCandidate
@@ -279,19 +309,78 @@ const directionalItems = computed(() => {
   return items
 })
 
-const technicalItems = computed(() => [
-  { label: t('predict.result.detailFieldPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'pocketAtoms')) },
-  { label: t('predict.result.detailFieldLigandAtoms'), value: formatNumber(readAffinityNumber(props.row, 'ligandAtoms')) },
-  { label: t('predict.result.detailFieldPocketBonds'), value: formatNumber(readAffinityNumber(props.row, 'pocketBonds')) },
-  { label: t('predict.result.detailFieldLigandBonds'), value: formatNumber(readAffinityNumber(props.row, 'ligandBonds')) },
-  { label: t('predict.result.detailFieldGeneratedPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'generatedPocketAtoms')) }
-])
+/**
+ * Boltz-2 reports confidence metrics instead of the MSIGN atom/bond counts.
+ * Only render the ones the current row actually carries, so a Boltz-2 result
+ * does not turn the technical block into a wall of dashes.
+ */
+const confidenceItems = computed(() => {
+  const current = comparison.value.current
+  if (!current) {
+    return []
+  }
+  const items: Array<{ key: string; label: string; value: string }> = []
+  if (current.probability !== null) {
+    items.push({
+      key: 'probability',
+      label: t('predict.result.detailFieldAffinityProbability'),
+      value: formatProbability(current.probability)
+    })
+  }
+  if (current.confidenceScore !== null) {
+    items.push({
+      key: 'confidenceScore',
+      label: t('predict.result.detailFieldConfidenceScore'),
+      value: formatNumber(current.confidenceScore)
+    })
+  }
+  if (current.iptm !== null) {
+    items.push({
+      key: 'iptm',
+      label: t('predict.result.detailFieldIptm'),
+      value: formatNumber(current.iptm)
+    })
+  }
+  if (current.ligandIptm !== null) {
+    items.push({
+      key: 'ligandIptm',
+      label: t('predict.result.detailFieldLigandIptm'),
+      value: formatNumber(current.ligandIptm)
+    })
+  }
+  return items
+})
+
+const technicalItems = computed(() =>
+  [
+    { key: 'pocketAtoms', label: t('predict.result.detailFieldPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'pocketAtoms')) },
+    { key: 'ligandAtoms', label: t('predict.result.detailFieldLigandAtoms'), value: formatNumber(readAffinityNumber(props.row, 'ligandAtoms')) },
+    { key: 'pocketBonds', label: t('predict.result.detailFieldPocketBonds'), value: formatNumber(readAffinityNumber(props.row, 'pocketBonds')) },
+    { key: 'ligandBonds', label: t('predict.result.detailFieldLigandBonds'), value: formatNumber(readAffinityNumber(props.row, 'ligandBonds')) },
+    { key: 'generatedPocketAtoms', label: t('predict.result.detailFieldGeneratedPocketAtoms'), value: formatNumber(readAffinityNumber(props.row, 'generatedPocketAtoms')) }
+  ].filter(item => item.value !== '-' && item.value !== '')
+)
+
+/** Boltz-2 CSV has no `scale` column; its affinity column is a log(IC50) value. */
+const scaleText = computed(() => {
+  if (comparison.value.scale) {
+    return comparison.value.scale
+  }
+  const column = findAffinityColumn(Object.keys(props.row)) ?? ''
+  const normalized = column.toLowerCase().replace(/[^a-z0-9]/g, '')
+  return normalized === 'affinitypredvalue' ? t('predict.result.affinityScaleLogIc50') : ''
+})
 
 function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return '-'
   }
   return String(Number(value.toFixed(3)))
+}
+
+function formatProbability(value: number): string {
+  const scaled = value >= 0 && value <= 1 ? value * 100 : value
+  return `${formatNumber(scaled)}%`
 }
 
 function rangeBounds(): { min: number; max: number } {
@@ -307,7 +396,8 @@ function scorePercent(value: number): number {
   if (max === min) {
     return 100
   }
-  return 12 + ((value - min) / (max - min)) * 88
+  const ratio = comparison.value.lowerIsBetter ? (max - value) / (max - min) : (value - min) / (max - min)
+  return 12 + ratio * 88
 }
 
 function candidateRowClass(record: AffinityCandidate): string {
@@ -527,6 +617,37 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
   margin-top: 12px;
 }
 
+.affinity-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.affinity-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--theme-border, rgba(255, 255, 255, 0.06));
+  border-radius: 10px;
+  background: var(--theme-bg-elevated, #1a1a21);
+}
+
+.affinity-metric span {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--theme-text-tertiary, #64748b);
+}
+
+.affinity-metric strong {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--theme-text-primary, #f1f5f9);
+}
+
 .affinity-tech-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -595,6 +716,10 @@ function candidateRow(record: AffinityCandidate): Record<string, unknown> {
 @media (max-width: 720px) {
   .affinity-kpis {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .affinity-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .affinity-tech-grid {
