@@ -41,7 +41,50 @@ logger = logging.getLogger(__name__)
 #: 适配器按 ``timestamps=true`` 拉日志时，每行前缀是 RFC3339 时间戳。
 #: 入库前要剥掉——``task_logs.timestamp`` 才是权威时间，留着会让页面上
 #: 时间显示两遍（一次来自列，一次来自正文）。
-TIMESTAMPED_LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s")
+_UTC_TIMESTAMP = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z"
+TIMESTAMPED_LOG_LINE = re.compile(rf"^({_UTC_TIMESTAMP})[ \t]")
+RUNTIME_LOG_META_KEY = "runtimeLog"
+
+
+def _timestamp_key(timestamp: str) -> tuple[str, str]:
+    seconds, _, fraction = timestamp[:-1].partition(".")
+    # RFC3339Nano may omit trailing zeros. Keep all nine digits for comparisons.
+    return seconds, fraction.ljust(9, "0")
+
+
+def incremental_k8s_logs(
+    content: str, cursor: str | None, cursor_lines: Any
+) -> tuple[str, str | None, int]:
+    """Filter an inclusive Pod log response and count consumed lines at its tail."""
+    boundary = _timestamp_key(cursor) if cursor and re.fullmatch(_UTC_TIMESTAMP, cursor) else None
+    # The response replays the boundary in append order. Skip by position so
+    # repeated message text still counts as new output after the consumed prefix.
+    # Legacy cursors only prove that at least one line at the boundary was read.
+    consumed = cursor_lines if type(cursor_lines) is int and cursor_lines > 0 else 1
+    remaining = consumed if boundary is not None else 0
+    tail = cursor if boundary is not None else None
+    tail_key, tail_lines = boundary, remaining
+    new_lines: list[str] = []
+
+    # Pod records are LF-delimited. Unicode separators may be part of a message.
+    for line in content.split("\n"):
+        match = TIMESTAMPED_LOG_LINE.match(line)
+        if match:
+            timestamp = match.group(1)
+            key = _timestamp_key(timestamp)
+            if boundary is not None:
+                if key < boundary:
+                    continue
+                if key == boundary and remaining:
+                    remaining -= 1
+                    continue
+            if key == tail_key:
+                tail_lines += 1
+            elif tail_key is None or key > tail_key:
+                tail, tail_key, tail_lines = timestamp, key, 1
+        new_lines.append(line)
+
+    return "\n".join(new_lines), tail, tail_lines
 
 
 def strip_log_timestamps(content: str) -> str:
@@ -149,19 +192,15 @@ def external_execution_id_from_extra(task: Any) -> str | None:
     return None
 
 
-def runtime_log_cursor(task: Any) -> str | None:
-    """读运行期同步存下的日志游标（``task.extra_data["runtimeLog"]["cursor"]``）。
-
-    与 ``runtime_log_sync.RUNTIME_LOG_META_KEY`` 同源；这里不 import 那边的常量，
-    是为了让 ``runtime_logs`` 保持零依赖——它被 ``runtime_log_sync`` 反向引用。
-    """
+def runtime_log_meta(task: Any) -> dict[str, Any]:
     extra = getattr(task, "extra_data", None)
-    if not isinstance(extra, dict):
-        return None
-    meta = extra.get("runtimeLog")
-    if not isinstance(meta, dict):
-        return None
-    cursor = meta.get("cursor")
+    meta = extra.get(RUNTIME_LOG_META_KEY) if isinstance(extra, dict) else None
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def runtime_log_cursor(task: Any) -> str | None:
+    """读运行期同步存下的日志游标（``task.extra_data["runtimeLog"]["cursor"]``）。"""
+    cursor = runtime_log_meta(task).get("cursor")
     return cursor if isinstance(cursor, str) and cursor else None
 
 
@@ -189,6 +228,7 @@ async def _collect_content(
     execution_id: str,
     max_bytes: int,
     cursor: str | None = None,
+    cursor_lines: Any = None,
 ) -> tuple[str, bool]:
     """按游标把日志拉完，返回（内容, 是否被截断）。
 
@@ -198,9 +238,13 @@ async def _collect_content(
     """
     pieces: list[str] = []
     total = 0
+    filter_boundary = adapter_type == DEFAULT_ADAPTER_TYPE and cursor is not None
     while True:
         chunk = await service.logs(adapter_type, execution_id, cursor)
         content = getattr(chunk, "content", "") or ""
+        if filter_boundary:
+            content, _, _ = incremental_k8s_logs(content, cursor, cursor_lines)
+            filter_boundary = False
         if content:
             total += len(content.encode("utf-8"))
             pieces.append(content)
@@ -260,6 +304,7 @@ async def harvest_task_runtime_logs(
             # 接上运行期同步的游标：那一部分已经写进日志表，再拉一遍会让用户
             # 看到每行都重复（真实缺陷，曾因为没有 live/final 之分而出现）。
             cursor=runtime_log_cursor(task),
+            cursor_lines=runtime_log_meta(task).get("cursorLines"),
         )
         if not content.strip():
             return 0

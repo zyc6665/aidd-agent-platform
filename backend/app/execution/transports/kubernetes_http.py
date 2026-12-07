@@ -109,6 +109,8 @@ class KubernetesHttpTransport:
         pod_name = await self._pod_name(external_id, config, credentials)
         params = {"timestamps": "true"}
         if cursor:
+            # sinceTime is inclusive. The runtime log services trim the consumed
+            # prefix using their persisted count at this timestamp.
             params["sinceTime"] = cursor
         response = await self._request(
             "GET",

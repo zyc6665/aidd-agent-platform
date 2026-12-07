@@ -114,6 +114,30 @@ async def test_http_transport_delegates_job_lifecycle_to_kubernetes_api():
 
 
 @pytest.mark.asyncio
+async def test_http_transport_passes_nanosecond_log_cursor_as_inclusive_since_time():
+    from app.execution.transports.kubernetes_http import KubernetesHttpTransport
+
+    cursor = "2026-11-10T09:00:04.123456789Z"
+    content = f"{cursor} replayed line\n{cursor} new line at the same timestamp\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pods"):
+            return httpx.Response(
+                200, json={"items": [{"metadata": {"name": "aidd-job-pod"}}]}
+            )
+        assert request.url.path.endswith("/pods/aidd-job-pod/log")
+        assert dict(request.url.params) == {"timestamps": "true", "sinceTime": cursor}
+        return httpx.Response(200, text=content)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        transport = KubernetesHttpTransport(client=client)
+        assert await transport.logs("model-jobs/job-1", cursor, _config(), _credentials()) == (
+            content,
+            None,
+        )
+
+
+@pytest.mark.asyncio
 async def test_http_transport_treats_duplicate_job_submission_as_idempotent():
     from app.execution.transports.kubernetes_http import KubernetesHttpTransport
 

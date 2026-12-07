@@ -204,8 +204,11 @@ async def test_sync_writes_logs_and_progress(db_session: AsyncSession, task: Tas
     assert rows[0].log_data["stream"] == RUNTIME_LOG_STREAM_LIVE
     assert rows[0].log_data["external_id"] == "job-abc"
     # 行首时间戳被剥掉：task_logs.timestamp 才是权威时间，正文里再留一份只会让人误读。
-    assert "2026-11-10T09:00:01" not in rows[0].message
-    assert "开始体系构建" in rows[0].message
+    assert rows[0].message == (
+        '开始体系构建\n__DRP_PROGRESS__ {"pct": 20, "message": "能量最小化"}\n'
+        '完成 1000 步\n__DRP_PROGRESS__ {"pct": 45, "message": "阶段 3/7：平衡"}\n'
+    )
+    assert service.calls[0][2] is None
 
     assert task.progress == 45.0
     assert task.progress_message == "阶段 3/7：平衡"
@@ -213,16 +216,65 @@ async def test_sync_writes_logs_and_progress(db_session: AsyncSession, task: Tas
 
 
 @pytest.mark.asyncio
-async def test_sync_forwards_stored_cursor_on_next_round(db_session: AsyncSession, task: Task):
+async def test_sync_skips_inclusive_replay_when_no_new_lines(db_session: AsyncSession, task: Task):
     task.extra_data = {"externalExecutionId": "job-abc"}
     service = FakeExecutionService(TIMESTAMPED_LOG)
 
     await sync_task_runtime_logs(db_session, task=task, execution_service=service)
-    await sync_task_runtime_logs(db_session, task=task, execution_service=service)
+    previous_meta = dict(task.extra_data[RUNTIME_LOG_META_KEY])
+    service.chunk = TIMESTAMPED_LOG.splitlines(keepends=True)[-1]
+    summary = await sync_task_runtime_logs(db_session, task=task, execution_service=service)
 
-    assert service.calls[0][2] is None
-    # 第二轮必须带上上一轮最后一行的时间戳，否则每轮都会把整段日志重写一遍。
     assert service.calls[1][2] == "2026-11-10T09:00:04.000000000Z"
+    assert summary["lines"] == 0
+    assert summary["progress"] is None
+    assert len(await _runtime_rows(db_session, task.id)) == 1
+    assert task.extra_data[RUNTIME_LOG_META_KEY] == previous_meta
+
+
+@pytest.mark.asyncio
+async def test_sync_preserves_new_lines_at_the_boundary_and_later(
+    db_session: AsyncSession, task: Task
+):
+    task.extra_data = {"externalExecutionId": "job-abc"}
+    boundary = "2026-11-10T09:00:04.000000010Z"
+    later = "2026-11-10T09:00:04.000000011Z"
+    first = f"{boundary} first\n"
+    second = f"{boundary} second\n"
+    service = FakeExecutionService(first + second)
+    await sync_task_runtime_logs(db_session, task=task, execution_service=service)
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursorLines"] == 2
+
+    # The third line has the same text and timestamp as the second line.
+    service.chunk += second
+    summary = await sync_task_runtime_logs(db_session, task=task, execution_service=service)
+    assert summary["lines"] == 1
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursor"] == boundary
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursorLines"] == 3
+
+    replay = service.chunk.replace(boundary, "2026-11-10T09:00:04.00000001Z")
+    service.chunk = f"2026-11-10T09:00:04Z older\n{replay}{later} later\n"
+    summary = await sync_task_runtime_logs(db_session, task=task, execution_service=service)
+    assert summary["lines"] == 1
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursor"] == later
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursorLines"] == 1
+    assert [row.message for row in await _runtime_rows(db_session, task.id)] == [
+        "first\nsecond\n", "second\n", "later\n"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_skips_replayed_line_from_legacy_timestamp_cursor(
+    db_session: AsyncSession, task: Task
+):
+    cursor = "2026-11-10T09:00:04Z"
+    task.extra_data = {"externalExecutionId": "job-abc", RUNTIME_LOG_META_KEY: {"cursor": cursor}}
+    service = FakeExecutionService(f"{cursor} already saved\n{cursor} new line\n")
+    summary = await sync_task_runtime_logs(db_session, task=task, execution_service=service)
+
+    assert summary["lines"] == 1
+    assert [row.message for row in await _runtime_rows(db_session, task.id)] == ["new line\n"]
+    assert task.extra_data[RUNTIME_LOG_META_KEY]["cursorLines"] == 2
 
 
 @pytest.mark.asyncio
@@ -315,9 +367,11 @@ async def test_terminal_harvest_continues_from_synced_cursor(
     assert synced_cursor == "2026-11-10T09:00:04.000000000Z"
     assert summary["lines"] == 1
 
-    # 终态归档：适配器这边只会返回运行期同步之后的尾巴。
+    # 终态归档也会收到 sinceTime 闭区间中的最后一行。
     tail = FakeExecutionService(
-        '2026-11-10T09:10:00.000000000Z __DRP_PROGRESS__ {"pct": 100, "message": "完成"}\n',
+        TIMESTAMPED_LOG.splitlines(keepends=True)[-1]
+        + f'{synced_cursor} 同时间戳的新行\n'
+        + '2026-11-10T09:10:00.000000000Z __DRP_PROGRESS__ {"pct": 100, "message": "完成"}\n',
         next_cursor=None,
     )
     rows = await harvest_task_runtime_logs(
@@ -342,4 +396,4 @@ async def test_terminal_harvest_continues_from_synced_cursor(
         ).scalars()
         if (row.log_data or {}).get("stream") == "final"
     ]
-    assert final_messages == ['__DRP_PROGRESS__ {"pct": 100, "message": "完成"}\n']
+    assert final_messages == ['同时间戳的新行\n__DRP_PROGRESS__ {"pct": 100, "message": "完成"}\n']

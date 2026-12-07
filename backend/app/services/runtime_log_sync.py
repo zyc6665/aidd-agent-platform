@@ -46,11 +46,15 @@ from app.config import settings
 from app.execution.records import task_execution_record_external_id
 from app.models.tasks import Task, TaskLog, TaskStatus
 from app.services.runtime_logs import (
+    DEFAULT_ADAPTER_TYPE,
+    RUNTIME_LOG_META_KEY,
     RUNTIME_LOG_SOURCE,
     RUNTIME_LOG_STREAM_LIVE,
     external_execution_id_from_extra,
+    incremental_k8s_logs,
     last_log_timestamp,
     resolve_adapter_type,
+    runtime_log_meta,
     split_log_content,
     strip_log_timestamps,
 )
@@ -59,9 +63,6 @@ logger = logging.getLogger(__name__)
 
 #: 执行侧打印进度标记用的前缀（见 deploy/model-images/k8s/gromacs/gromacs_platform.py）。
 PROGRESS_MARKER = "__DRP_PROGRESS__"
-
-#: 游标与已有行数的存放位置（``task.extra_data`` 内的键）。
-RUNTIME_LOG_META_KEY = "runtimeLog"
 
 #: 只有这些状态需要同步：排队与终态都不需要拉运行日志。
 SYNCABLE_STATUSES = {TaskStatus.RUNNING.value}
@@ -121,12 +122,6 @@ def _coerce_pct(value: Any) -> float | None:
     return round(pct, 2)
 
 
-def _meta(task: Task) -> dict[str, Any]:
-    extra = task.extra_data if isinstance(task.extra_data, dict) else {}
-    meta = extra.get(RUNTIME_LOG_META_KEY)
-    return dict(meta) if isinstance(meta, dict) else {}
-
-
 def _set_meta(task: Task, meta: dict[str, Any]) -> None:
     extra = dict(task.extra_data) if isinstance(task.extra_data, dict) else {}
     extra[RUNTIME_LOG_META_KEY] = meta
@@ -155,12 +150,17 @@ async def sync_task_runtime_logs(
 
         execution_service = get_execution_service()
 
-    meta = _meta(task)
+    meta = runtime_log_meta(task)
     cursor = meta.get("cursor") if isinstance(meta.get("cursor"), str) else None
     adapter_type = await resolve_adapter_type(db, task=task)
 
     chunk = await execution_service.logs(adapter_type, execution_id, cursor)
     content = getattr(chunk, "content", "") or ""
+    boundary, boundary_lines = None, 0
+    if adapter_type == DEFAULT_ADAPTER_TYPE:
+        content, boundary, boundary_lines = incremental_k8s_logs(
+            content, cursor, meta.get("cursorLines")
+        )
     if not content.strip():
         return summary
 
@@ -192,9 +192,11 @@ async def sync_task_runtime_logs(
         )
         summary["lines"] += 1
 
-    new_cursor = last_log_timestamp(content) or getattr(chunk, "next_cursor", None)
+    new_cursor = boundary or last_log_timestamp(content) or getattr(chunk, "next_cursor", None)
     if new_cursor:
         meta["cursor"] = new_cursor
+    if boundary_lines:
+        meta["cursorLines"] = boundary_lines
     meta["updatedAt"] = datetime.now(timezone.utc).isoformat()
     _set_meta(task, meta)
     await db.flush()
