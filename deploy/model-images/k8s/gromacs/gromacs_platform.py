@@ -59,6 +59,43 @@ _LIGAND_EXTS = (".sdf", ".mol", ".mol2", ".pdb")
 _PROTEIN_EXTS = (".pdb", ".cif")
 _CUSTOM_EXTS = (".zip", ".itp", ".gro", ".prm", ".rtp")
 
+# Solvent, counterion and crystallisation-buffer residue names that a receptor
+# PDB may legitimately contain and that can be dropped silently.
+_SOLVENT_ION_RESNAMES = frozenset({
+    "HOH", "WAT", "SOL", "TIP", "TIP3", "DOD",
+    "NA", "NA1", "CL", "K", "K1",
+    "SO4", "PO4", "GOL", "EDO", "DMS", "ACE", "NME", "ACT",
+    "CIT", "PEG", "MPD",
+})
+# Catalytic / structural metal ions that are stripped during receptor
+# sanitization and must be surfaced explicitly in metadata, report and stdout.
+_STRUCTURAL_METAL_ION_RESNAMES = frozenset({
+    "MG", "MG2", "CA", "CA2", "SR", "BA",
+    "MN", "MN2", "FE", "FE2", "FE3",
+    "CO", "CO2", "NI", "NI2",
+    "CU", "CU1", "CU2",
+    "ZN", "ZN2", "CD", "HG",
+    "AL", "GA", "IN", "TL", "PB",
+    "MO", "W", "PT", "AU", "AG",
+})
+# Canonical cofactor / coenzyme residue names; mirrored from
+# deploy/model-images/k8s/vina/vina_platform.py (COFACTOR_RESNAMES) to keep
+# gromacs_platform.py standalone for its Docker image.
+COFACTOR_RESNAMES = frozenset({
+    "HEM", "HEC", "HEA", "FAD", "FMN", "NAD", "NAP", "NDP", "NAI",
+    "PLP", "PMP", "TPP", "ATP", "ADP", "AMP", "GTP", "GDP", "ANP", "ACP",
+    "SAM", "SAH", "COA", "BTN", "FES", "SF4",
+})
+# A stripped HETATM group with fewer heavy atoms is far more likely to be an
+# ion, crystallisation additive or fragment than an organic ligand.
+_MIN_ORGANIC_HETATM_HEAVY_ATOMS = 6
+# A ligand that is entirely outside this band is either an undocked free
+# conformer or a severe steric clash, not a usable complex pose.
+_MIN_LIGAND_RECEPTOR_DISTANCE_ANGSTROM = 0.5
+_MAX_LIGAND_RECEPTOR_DISTANCE_ANGSTROM = 8.0
+# Heavy-atom distance cutoff used to cluster fragments when bond records are absent.
+_DISTANCE_CLUSTER_BOND_CUTOFF_ANGSTROM = 2.1
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -226,19 +263,159 @@ def run(cmd: list[str], cwd: Path, stdin_text: str | None = None) -> str:
     return result.stdout + result.stderr
 
 
-def sanitize_pdb(source: Path, target: Path) -> None:
-    """Keep protein/peptide ATOM records and TER; drop solvent/hetero records."""
+def _pdb_atom_element(line: str) -> str:
+    """Return the element for a PDB atom line, falling back to the atom name.
+
+    Crystallographic files often have blank element columns.  The first letter
+    of the atom name is the standard fallback for protein atoms (``CA`` is the
+    alpha carbon, not calcium), which is enough to separate heavy atoms from
+    hydrogens.
+    """
+    if len(line) >= 78:
+        symbol = line[76:78].strip()
+        if symbol:
+            return symbol[0].upper() + symbol[1:].lower()
+    letters = ""
+    for char in line[12:16].strip():
+        if char.isalpha():
+            letters += char
+        elif letters:
+            break
+    return letters[0].upper() if letters else ""
+
+
+def _is_hydrogen(element: str) -> bool:
+    return element.strip().upper() in ("H", "D")
+
+
+def _classify_dropped_hetatm(
+    hetatm_lines: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Classify dropped HETATM records into organic ligands, structural ions, and cofactors."""
+    groups: dict[tuple[str, str, str], list[int]] = {}
+    for line in hetatm_lines:
+        resname = line[17:20].strip().upper()
+        if not resname:
+            continue
+        key = (resname, line[21:22].strip(), line[22:26].strip())
+        counts = groups.setdefault(key, [0, 0])
+        counts[1] += 1
+        if not _is_hydrogen(_pdb_atom_element(line)):
+            counts[0] += 1
+
+    ligands: list[dict[str, Any]] = []
+    ions: list[dict[str, Any]] = []
+    cofactors: list[dict[str, Any]] = []
+    for (resname, chain, resseq), (heavy, total) in groups.items():
+        if resname in _SOLVENT_ION_RESNAMES:
+            continue
+        if resname in _STRUCTURAL_METAL_ION_RESNAMES:
+            ions.append(
+                {"resname": resname, "chain": chain, "resseq": resseq, "count": heavy or total}
+            )
+        elif resname in COFACTOR_RESNAMES:
+            cofactors.append(
+                {"resname": resname, "chain": chain, "resseq": resseq, "heavy_atoms": heavy}
+            )
+        elif heavy >= _MIN_ORGANIC_HETATM_HEAVY_ATOMS:
+            ligands.append(
+                {"resname": resname, "chain": chain, "resseq": resseq, "heavy_atoms": heavy}
+            )
+
+    sort_key = lambda item: (item["chain"], item["resseq"], item["resname"])
+    return (
+        sorted(ligands, key=sort_key),
+        sorted(ions, key=sort_key),
+        sorted(cofactors, key=sort_key),
+    )
+
+
+def _dropped_organic_ligands(hetatm_lines: Sequence[str]) -> list[dict[str, Any]]:
+    """Group dropped HETATM records and flag likely organic small molecules."""
+    ligands, _, _ = _classify_dropped_hetatm(hetatm_lines)
+    return ligands
+
+
+def sanitize_pdb(source: Path, target: Path) -> dict[str, Any]:
+    """Keep protein/peptide ATOM records and TER; drop solvent/hetero records.
+
+    Returns a summary so callers can warn about organic HETATM ligands,
+    structural metal ions, and cofactors that were deliberately stripped.
+    The return value is additive: callers that only rely on the file side
+    effect keep working unchanged.
+    """
     lines: list[str] = []
+    dropped_hetatm: list[str] = []
     for line in source.read_text(encoding="utf-8", errors="ignore").splitlines():
         record = line[:6].strip()
         if record in ("ATOM", "TER"):
             lines.append(line)
+        elif record == "HETATM":
+            dropped_hetatm.append(line)
         elif record == "END":
             break
     if not any(line.startswith("ATOM") for line in lines):
         raise SystemExit("input PDB contains no ATOM records")
     lines.append("END")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    dropped_ligands, dropped_ions, dropped_cofactors = _classify_dropped_hetatm(dropped_hetatm)
+    return {
+        "dropped_hetatm_count": len(dropped_hetatm),
+        "dropped_hetero_ligands": dropped_ligands,
+        "dropped_ions": dropped_ions,
+        "dropped_cofactors": dropped_cofactors,
+    }
+
+
+def hetero_ligand_apo_warnings(dropped_hetero_ligands: Sequence[dict[str, Any]]) -> list[str]:
+    """Build the actionable apo-MD warning for stripped co-crystallised ligands."""
+    if not dropped_hetero_ligands:
+        return []
+    detail = "; ".join(
+        f"{item['resname']} (chain {item['chain'] or '?'}, residue "
+        f"{item['resseq'] or '?'}, {item['heavy_atoms']} heavy atoms)"
+        for item in dropped_hetero_ligands
+    )
+    return [
+        "The receptor PDB contained co-crystallized small molecule ligand(s) that were "
+        f"stripped for apo (protein-only) MD: {detail}. If complex MD is intended, run "
+        "it with the ligand supplied separately via the ligand_sdf input."
+    ]
+
+
+def structural_ion_warnings(dropped_ions: Sequence[dict[str, Any]]) -> list[str]:
+    """Build warning when catalytic/structural metal ions are removed during sanitization."""
+    if not dropped_ions:
+        return []
+    total = sum(int(item.get("count") or 0) for item in dropped_ions)
+    detail = "; ".join(
+        f"{item['resname']} (chain {item['chain'] or '?'}, residue "
+        f"{item['resseq'] or '?'}, count {item['count']})"
+        for item in dropped_ions
+    )
+    return [
+        f"{total} structural metal ion(s) were removed from the receptor PDB during "
+        f"sanitization: {detail}. If these metal ions are catalytically or structurally "
+        "required, supply metal-containing parameters via custom_itp or use a prepared "
+        "holo topology."
+    ]
+
+
+def cofactor_warnings(dropped_cofactors: Sequence[dict[str, Any]]) -> list[str]:
+    """Build warning when receptor cofactors are removed during sanitization."""
+    if not dropped_cofactors:
+        return []
+    detail = "; ".join(
+        f"{item['resname']} (chain {item['chain'] or '?'}, residue "
+        f"{item['resseq'] or '?'}, {item['heavy_atoms']} heavy atoms)"
+        for item in dropped_cofactors
+    )
+    return [
+        "The receptor PDB contained cofactor(s) that were removed during "
+        f"sanitization: {detail}. Cofactors require specialized force-field "
+        "parameters; if they are required for the simulation, provide a custom "
+        "ITP (custom_itp) or a prepared holo topology."
+    ]
 
 
 def energy_interval(output_interval: int) -> int:
@@ -889,6 +1066,577 @@ def _ligand_elements_from_sdf(template_sdf: Path | None) -> list[str] | None:
     return [atom.GetSymbol().strip() for atom in mol.GetAtoms()]
 
 
+def _find_sdf_counts_index(lines: Sequence[str]) -> int | None:
+    """Locate the CTfile counts line at index 3 (4th line), with small tolerance (3..5)."""
+    for index in (3, 4, 5):
+        if index < len(lines) and ("V2000" in lines[index] or "V3000" in lines[index]):
+            return index
+    return None
+
+
+def _parse_sdf_dimension(lines: Sequence[str]) -> str | None:
+    """Read the CTfile 2D/3D dimension code from SDF/MOL header line 2 (index 1)."""
+    if len(lines) < 2:
+        return None
+    header_line = lines[1]
+    if len(header_line) >= 22:
+        code = header_line[20:22].strip().upper()
+        if code in ("2D", "3D"):
+            return code
+    for token in header_line.upper().split():
+        if token in ("2D", "3D"):
+            return token
+    return None
+
+
+def _parse_sdf_structure(
+    path: Path,
+) -> tuple[list[tuple[str, float, float, float]], list[tuple[int, int]], str | None]:
+    """Read atoms, bonds, and 2D/3D header flag from the first V2000/V3000 SDF/MOL record."""
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    dimension = _parse_sdf_dimension(lines)
+    counts_index = _find_sdf_counts_index(lines)
+    if counts_index is None:
+        raise SystemExit(f"cannot find an SDF/MOL counts line in {path}")
+    counts_line = lines[counts_index]
+    atoms: list[tuple[str, float, float, float]] = []
+    bonds: list[tuple[int, int]] = []
+    if "V3000" in counts_line:
+        in_atom_block = False
+        in_bond_block = False
+        atom_id_map: dict[int, int] = {}
+        for line in lines[counts_index + 1:]:
+            stripped = line.strip()
+            upper = stripped.upper()
+            if upper.startswith("M  V30 BEGIN ATOM"):
+                in_atom_block = True
+                in_bond_block = False
+                continue
+            if upper.startswith("M  V30 END ATOM"):
+                in_atom_block = False
+                continue
+            if upper.startswith("M  V30 BEGIN BOND"):
+                in_bond_block = True
+                in_atom_block = False
+                continue
+            if upper.startswith("M  V30 END BOND"):
+                in_bond_block = False
+                break
+            if upper.startswith("M  END") or stripped == "$$$$":
+                break
+            if not upper.startswith("M  V30"):
+                continue
+            tokens = stripped[6:].split()
+            if in_atom_block:
+                if len(tokens) < 5 or not tokens[0].isdigit():
+                    continue
+                atom_id = int(tokens[0])
+                symbol = tokens[1].strip("[]")
+                x, y, z = (float(value) for value in tokens[2:5])
+                atom_id_map[atom_id] = len(atoms)
+                atoms.append((symbol, x, y, z))
+            elif in_bond_block:
+                if len(tokens) < 4 or not tokens[2].isdigit() or not tokens[3].isdigit():
+                    continue
+                idx1 = atom_id_map.get(int(tokens[2]))
+                idx2 = atom_id_map.get(int(tokens[3]))
+                if idx1 is not None and idx2 is not None and idx1 != idx2:
+                    bonds.append((idx1, idx2))
+        return atoms, bonds, dimension
+
+    try:
+        atom_count = int(counts_line[0:3])
+    except ValueError as exc:
+        raise SystemExit(f"cannot parse the atom count in {path}: {counts_line!r}") from exc
+    bond_field = counts_line[3:6].strip()
+    try:
+        bond_count = int(bond_field) if bond_field else 0
+    except ValueError:
+        bond_count = 0
+    for line in lines[counts_index + 1:counts_index + 1 + atom_count]:
+        try:
+            x = float(line[0:10])
+            y = float(line[10:20])
+            z = float(line[20:30])
+        except (ValueError, IndexError) as exc:
+            raise SystemExit(f"cannot parse an SDF/MOL atom line in {path}: {line!r}") from exc
+        tokens = line[30:].split()
+        symbol = tokens[0] if tokens else ""
+        atoms.append((symbol, x, y, z))
+    bond_start = counts_index + 1 + atom_count
+    for line in lines[bond_start:bond_start + bond_count]:
+        try:
+            a1 = int(line[0:3]) - 1
+            a2 = int(line[3:6]) - 1
+        except (ValueError, IndexError):
+            continue
+        if 0 <= a1 < len(atoms) and 0 <= a2 < len(atoms) and a1 != a2:
+            bonds.append((a1, a2))
+    return atoms, bonds, dimension
+
+
+def _parse_sdf_atoms(path: Path) -> list[tuple[str, float, float, float]]:
+    """Read atom coordinates from the first V2000/V3000 SDF or MOL record."""
+    atoms, _, _ = _parse_sdf_structure(path)
+    return atoms
+
+
+def _parse_mol2_structure(
+    path: Path,
+) -> tuple[list[tuple[str, float, float, float]], list[tuple[int, int]], str | None]:
+    atoms: list[tuple[str, float, float, float]] = []
+    bonds: list[tuple[int, int]] = []
+    atom_id_map: dict[int, int] = {}
+    section = ""
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("@<TRIPOS>"):
+            section = stripped.upper()
+            continue
+        if not stripped:
+            continue
+        if section == "@<TRIPOS>ATOM":
+            parts = stripped.split()
+            if len(parts) < 6:
+                continue
+            try:
+                atom_id = int(parts[0])
+                x, y, z = (float(value) for value in parts[2:5])
+            except ValueError:
+                continue
+            atom_type = parts[5].split(".")[0]
+            symbol = atom_type if atom_type[:1].isalpha() else parts[1]
+            atom_id_map[atom_id] = len(atoms)
+            atoms.append((symbol, x, y, z))
+        elif section == "@<TRIPOS>BOND":
+            parts = stripped.split()
+            if len(parts) < 3:
+                continue
+            try:
+                idx1 = atom_id_map.get(int(parts[1]))
+                idx2 = atom_id_map.get(int(parts[2]))
+            except ValueError:
+                continue
+            if idx1 is not None and idx2 is not None and idx1 != idx2:
+                bonds.append((idx1, idx2))
+    return atoms, bonds, None
+
+
+def _parse_mol2_atoms(path: Path) -> list[tuple[str, float, float, float]]:
+    atoms, _, _ = _parse_mol2_structure(path)
+    return atoms
+
+
+def _parse_pdb_ligand_structure(
+    path: Path,
+) -> tuple[list[tuple[str, float, float, float]], list[tuple[int, int]], str | None]:
+    atoms: list[tuple[str, float, float, float]] = []
+    bonds: list[tuple[int, int]] = []
+    serial_map: dict[int, int] = {}
+    conect_lines: list[str] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        record = line[:6].strip()
+        if record in ("ATOM", "HETATM"):
+            try:
+                x = float(line[30:38])
+                y = float(line[38:46])
+                z = float(line[46:54])
+            except (ValueError, IndexError):
+                continue
+            try:
+                serial = int(line[6:11])
+            except ValueError:
+                serial = None
+            if serial is not None:
+                serial_map[serial] = len(atoms)
+            atoms.append((_pdb_atom_element(line), x, y, z))
+        elif record == "CONECT":
+            conect_lines.append(line)
+    for line in conect_lines:
+        fixed_fields = [line[pos:pos + 5].strip() for pos in range(6, min(len(line), 31), 5)]
+        tokens = [field for field in fixed_fields if field] if any(fixed_fields) else line[6:].split()
+        serials: list[int] = []
+        for token in tokens:
+            try:
+                serials.append(int(token))
+            except ValueError:
+                continue
+        if len(serials) < 2:
+            continue
+        src = serial_map.get(serials[0])
+        if src is None:
+            continue
+        for neighbor_serial in serials[1:]:
+            dst = serial_map.get(neighbor_serial)
+            if dst is not None and dst != src:
+                bonds.append((src, dst))
+    return atoms, bonds, None
+
+
+def _parse_pdb_ligand_atoms(path: Path) -> list[tuple[str, float, float, float]]:
+    atoms, _, _ = _parse_pdb_ligand_structure(path)
+    return atoms
+
+
+def parse_ligand_structure(
+    path: Path,
+) -> tuple[list[tuple[str, float, float, float]], list[tuple[int, int]], str | None]:
+    """Parse ligand atoms, bond graph, and optional CTfile 2D/3D dimension flag."""
+    suffix = path.suffix.lower()
+    if suffix in (".sdf", ".mol"):
+        atoms, bonds, dimension = _parse_sdf_structure(path)
+    elif suffix == ".mol2":
+        atoms, bonds, dimension = _parse_mol2_structure(path)
+    elif suffix == ".pdb":
+        atoms, bonds, dimension = _parse_pdb_ligand_structure(path)
+    else:
+        raise SystemExit(f"unsupported ligand coordinate format: {suffix}")
+    if not atoms:
+        raise SystemExit(f"ligand file contains no atom coordinates: {path}")
+    return atoms, bonds, dimension
+
+
+def parse_ligand_atoms(path: Path) -> list[tuple[str, float, float, float]]:
+    """Parse ligand coordinates in pure Python so the guard works without RDKit."""
+    atoms, _, _ = parse_ligand_structure(path)
+    return atoms
+
+
+def parse_ligand_heavy_atoms(path: Path) -> list[tuple[str, float, float, float]]:
+    return [atom for atom in parse_ligand_atoms(path) if not _is_hydrogen(atom[0])]
+
+
+def _connected_components(node_count: int, edges: Sequence[tuple[int, int]]) -> list[list[int]]:
+    adjacency: list[list[int]] = [[] for _ in range(node_count)]
+    for u, v in edges:
+        if 0 <= u < node_count and 0 <= v < node_count and u != v:
+            adjacency[u].append(v)
+            adjacency[v].append(u)
+    visited = [False] * node_count
+    components: list[list[int]] = []
+    for start in range(node_count):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        component: list[int] = []
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for neighbor in adjacency[node]:
+                if not visited[neighbor]:
+                    visited[neighbor] = True
+                    stack.append(neighbor)
+        components.append(sorted(component))
+    return components
+
+
+def _distance_clustered_fragments(
+    coordinates: Sequence[tuple[float, float, float]],
+    cutoff: float = _DISTANCE_CLUSTER_BOND_CUTOFF_ANGSTROM,
+) -> list[list[tuple[float, float, float]]]:
+    """Fallback spatial clustering when a ligand file carries no bond records."""
+    if not coordinates:
+        return []
+    cell = float(cutoff)
+    cutoff_sq = cell * cell
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    for index, (x, y, z) in enumerate(coordinates):
+        key = (math.floor(x / cell), math.floor(y / cell), math.floor(z / cell))
+        grid.setdefault(key, []).append(index)
+    edges: list[tuple[int, int]] = []
+    for index, (x, y, z) in enumerate(coordinates):
+        base = (math.floor(x / cell), math.floor(y / cell), math.floor(z / cell))
+        for ox in (-1, 0, 1):
+            for oy in (-1, 0, 1):
+                for oz in (-1, 0, 1):
+                    for other in grid.get((base[0] + ox, base[1] + oy, base[2] + oz), ()):
+                        if other <= index:
+                            continue
+                        ox_, oy_, oz_ = coordinates[other]
+                        if (ox_ - x) ** 2 + (oy_ - y) ** 2 + (oz_ - z) ** 2 <= cutoff_sq:
+                            edges.append((index, other))
+    return [
+        [coordinates[idx] for idx in component]
+        for component in _connected_components(len(coordinates), edges)
+    ]
+
+
+def extract_ligand_heavy_fragments(
+    path: Path,
+    atoms: Sequence[tuple[str, float, float, float]],
+    bonds: Sequence[tuple[int, int]],
+) -> list[list[tuple[float, float, float]]]:
+    """Split ligand heavy atoms into connected molecular fragments.
+
+    Uses RDKit ``Chem.GetMolFrags`` when RDKit is importable and bond
+    connectivity is present, falls back to pure-Python connected components on
+    parsed bonds, and uses spatial distance clustering when bond records are
+    absent.
+    """
+    if bonds:
+        frag_index_groups: list[list[int]] | None = None
+        if path.suffix.lower() in (".sdf", ".mol"):
+            try:
+                from rdkit import Chem
+
+                mol = Chem.MolFromMolFile(str(path), removeHs=False, sanitize=False)
+                if mol is not None and mol.GetNumAtoms() == len(atoms) and mol.GetNumBonds() > 0:
+                    frag_index_groups = [list(group) for group in Chem.GetMolFrags(mol)]
+            except Exception:  # noqa: BLE001 - pure-Python fallback is authoritative
+                frag_index_groups = None
+        if frag_index_groups is None:
+            frag_index_groups = _connected_components(len(atoms), bonds)
+        fragments: list[list[tuple[float, float, float]]] = []
+        for group in frag_index_groups:
+            heavy_coords = [
+                (atoms[idx][1], atoms[idx][2], atoms[idx][3])
+                for idx in group
+                if not _is_hydrogen(atoms[idx][0])
+            ]
+            if heavy_coords:
+                fragments.append(heavy_coords)
+        return fragments
+
+    heavy_coords = [(x, y, z) for sym, x, y, z in atoms if not _is_hydrogen(sym)]
+    return _distance_clustered_fragments(heavy_coords)
+
+
+def _pdb_heavy_atoms(path: Path) -> list[tuple[float, float, float]]:
+    atoms: list[tuple[float, float, float]] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line[:6].strip() != "ATOM":
+            continue
+        try:
+            x = float(line[30:38])
+            y = float(line[38:46])
+            z = float(line[46:54])
+        except (ValueError, IndexError):
+            continue
+        if not all(math.isfinite(value) for value in (x, y, z)):
+            continue
+        if _is_hydrogen(_pdb_atom_element(line)):
+            continue
+        atoms.append((x, y, z))
+    return atoms
+
+
+def validate_ligand_3d(
+    heavy_atoms: Sequence[tuple[str, float, float, float]],
+    *,
+    dimension: str | None = None,
+) -> None:
+    """Reject empty, degenerate, all-zero and flat 2D ligand conformers."""
+    if not heavy_atoms:
+        raise SystemExit(
+            "ligand has no heavy-atom coordinates; supply a non-empty 3D ligand structure"
+        )
+    coordinates = [(x, y, z) for _, x, y, z in heavy_atoms]
+    if any(not math.isfinite(value) for coordinate in coordinates for value in coordinate):
+        raise SystemExit("ligand contains non-finite 3D coordinates")
+    if all(abs(value) < 1e-6 for coordinate in coordinates for value in coordinate):
+        raise SystemExit(
+            "ligand coordinates are all zero; an actual 3D conformer is required"
+        )
+    xs = [coordinate[0] for coordinate in coordinates]
+    ys = [coordinate[1] for coordinate in coordinates]
+    zs = [coordinate[2] for coordinate in coordinates]
+    x_span, y_span, z_span = max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)
+    if len(coordinates) >= 2 and x_span < 1e-3 and y_span < 1e-3 and z_span < 1e-3:
+        raise SystemExit("ligand heavy atoms are degenerate (all at the same point)")
+    dim = (dimension or "").strip().upper() or None
+    if dim == "2D" and z_span < 1e-3:
+        raise SystemExit(
+            "ligand file is marked as 2D with flat coordinates (all heavy atoms share "
+            "the same z); generate a 3D conformer or dock the ligand before running complex MD"
+        )
+    if len(coordinates) >= 4 and z_span < 1e-3 and max(x_span, y_span) > 1.0:
+        if dim == "3D":
+            print(
+                "[gromacs] NOTE: ligand is planar (z_span < 1e-3 Å) but explicitly declared 3D; "
+                "allowing planar 3D conformer.",
+                flush=True,
+            )
+            return
+        if all(abs(z) < 1e-6 for _, _, z in coordinates):
+            raise SystemExit(
+                "ligand coordinates are flat/2D (all heavy atoms have z = 0); "
+                "generate a 3D conformer or dock the ligand before running complex MD"
+            )
+
+
+def _exact_min_heavy_atom_distance(
+    protein_atoms: Sequence[tuple[float, float, float]],
+    ligand_atoms: Sequence[tuple[float, float, float]],
+) -> float | None:
+    best_squared = math.inf
+    for x, y, z in ligand_atoms:
+        for px, py, pz in protein_atoms:
+            squared = (px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2
+            if squared < best_squared:
+                best_squared = squared
+    return math.sqrt(best_squared) if best_squared != math.inf else None
+
+
+def min_heavy_atom_distance(
+    protein_atoms: Sequence[tuple[float, float, float]],
+    ligand_atoms: Sequence[tuple[float, float, float]],
+    cutoff: float = _MAX_LIGAND_RECEPTOR_DISTANCE_ANGSTROM,
+) -> float | None:
+    """Minimum heavy-atom distance, or ``None`` when nothing is within ``cutoff``.
+
+    The grid is sized to the cutoff, so checking the 27 neighbouring cells still
+    finds the true minimum whenever it is <= cutoff and avoids an O(N*M) scan
+    over a large receptor.
+    """
+    if not protein_atoms or not ligand_atoms:
+        return None
+    cell = float(cutoff)
+    grid: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+    for x, y, z in protein_atoms:
+        key = (math.floor(x / cell), math.floor(y / cell), math.floor(z / cell))
+        grid.setdefault(key, []).append((x, y, z))
+    best_squared = math.inf
+    for x, y, z in ligand_atoms:
+        base = (math.floor(x / cell), math.floor(y / cell), math.floor(z / cell))
+        for offset_x in (-1, 0, 1):
+            for offset_y in (-1, 0, 1):
+                for offset_z in (-1, 0, 1):
+                    for px, py, pz in grid.get(
+                        (base[0] + offset_x, base[1] + offset_y, base[2] + offset_z), ()
+                    ):
+                        squared = (px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2
+                        if squared < best_squared:
+                            best_squared = squared
+    return math.sqrt(best_squared) if best_squared != math.inf else None
+
+
+def check_receptor_ligand_geometry(protein_pdb: Path, ligand_path: Path) -> dict[str, Any]:
+    """Fail fast when a supplied ligand (or any of its fragments) cannot form a sensible complex pose."""
+    protein_atoms = _pdb_heavy_atoms(protein_pdb)
+    if not protein_atoms:
+        raise SystemExit(f"receptor PDB has no heavy ATOM coordinates: {protein_pdb}")
+    all_atoms, bonds, dimension = parse_ligand_structure(ligand_path)
+    ligand_atoms = [atom for atom in all_atoms if not _is_hydrogen(atom[0])]
+    validate_ligand_3d(ligand_atoms, dimension=dimension)
+    fragments = extract_ligand_heavy_fragments(ligand_path, all_atoms, bonds)
+    if not fragments:
+        raise SystemExit(
+            "ligand has no heavy-atom coordinates; supply a non-empty 3D ligand structure"
+        )
+
+    raw_distances: list[float | None] = [
+        min_heavy_atom_distance(protein_atoms, frag_coords)
+        for frag_coords in fragments
+    ]
+    fragment_distances: list[float] = []
+    for frag_index, (frag_coords, frag_distance) in enumerate(
+        zip(fragments, raw_distances), start=1
+    ):
+        if frag_distance is None or frag_distance > _MAX_LIGAND_RECEPTOR_DISTANCE_ANGSTROM:
+            exact = (
+                _exact_min_heavy_atom_distance(protein_atoms, frag_coords)
+                if frag_distance is None
+                else frag_distance
+            )
+            observed = (
+                "no receptor heavy atom within "
+                f"{_MAX_LIGAND_RECEPTOR_DISTANCE_ANGSTROM:.1f} Å"
+                if exact is None
+                else f"{exact:.3f} Å"
+            )
+            frag_label = (
+                f"ligand fragment {frag_index}/{len(fragments)}"
+                if len(fragments) > 1
+                else "ligand"
+            )
+            summary_suffix = ""
+            if len(fragments) > 1:
+                all_exact = [
+                    round(
+                        d if d is not None else (_exact_min_heavy_atom_distance(protein_atoms, fc) or math.inf),
+                        3,
+                    )
+                    for fc, d in zip(fragments, raw_distances)
+                ]
+                summary_suffix = f"; fragment distances: {all_exact} Å"
+            raise SystemExit(
+                f"{frag_label} is not positioned in the receptor binding pocket "
+                f"(minimum heavy-atom distance {observed}; limit "
+                f"{_MAX_LIGAND_RECEPTOR_DISTANCE_ANGSTROM:.1f} Å{summary_suffix}). "
+                "The ligand may be an undocked free conformer: run molecular docking "
+                "first or verify the complex coordinates."
+            )
+        if frag_distance < _MIN_LIGAND_RECEPTOR_DISTANCE_ANGSTROM:
+            frag_label = (
+                f"ligand fragment {frag_index}/{len(fragments)}"
+                if len(fragments) > 1
+                else "ligand"
+            )
+            raise SystemExit(
+                f"{frag_label} and receptor heavy atoms overlap (minimum distance "
+                f"{frag_distance:.3f} Å < {_MIN_LIGAND_RECEPTOR_DISTANCE_ANGSTROM:.1f} Å); "
+                "check for a severe steric clash in the complex coordinates."
+            )
+        fragment_distances.append(round(frag_distance, 3))
+
+    return {
+        "min_distance_angstrom": min(fragment_distances),
+        "fragment_min_distances_angstrom": fragment_distances,
+        "ligand_heavy_atoms": len(ligand_atoms),
+        "receptor_heavy_atoms": len(protein_atoms),
+    }
+
+
+def evaluate_input_guards(
+    clean_pdb: Path,
+    sanitize_summary: dict[str, Any],
+    *,
+    ligand_sdf: Path | None = None,
+    custom_itp: Path | None = None,
+    custom_prm: Path | None = None,
+    custom_gro: Path | None = None,
+    custom_zip: Path | None = None,
+) -> dict[str, Any]:
+    """Apply HETATM/ion/cofactor warnings and the receptor-ligand geometry pre-check."""
+    dropped = list(sanitize_summary.get("dropped_hetero_ligands") or [])
+    dropped_ions = list(sanitize_summary.get("dropped_ions") or [])
+    dropped_cofactors = list(sanitize_summary.get("dropped_cofactors") or [])
+    custom_topology = any(
+        item is not None for item in (custom_itp, custom_prm, custom_gro, custom_zip)
+    )
+    has_ligand = ligand_sdf is not None or custom_topology
+    warnings: list[str] = []
+    if not has_ligand:
+        warnings.extend(hetero_ligand_apo_warnings(dropped))
+    if not custom_topology:
+        warnings.extend(structural_ion_warnings(dropped_ions))
+        warnings.extend(cofactor_warnings(dropped_cofactors))
+    for warning in warnings:
+        print(f"[gromacs] WARNING: {warning}", flush=True)
+
+    min_distance = None
+    fragment_min_distances: list[float] | None = None
+    if ligand_sdf is not None and not custom_topology:
+        progress(3, "validate ligand-receptor geometry")
+        geometry = check_receptor_ligand_geometry(clean_pdb, ligand_sdf)
+        min_distance = geometry["min_distance_angstrom"]
+        fragment_min_distances = geometry["fragment_min_distances_angstrom"]
+        print(
+            "[gromacs] ligand-receptor minimum heavy-atom distance: "
+            f"{min_distance} Å (fragments: {fragment_min_distances})",
+            flush=True,
+        )
+    return {
+        "warnings": warnings,
+        "dropped_hetero_ligands": dropped,
+        "dropped_ions": dropped_ions,
+        "dropped_cofactors": dropped_cofactors,
+        "ligand_receptor_min_distance_angstrom": min_distance,
+        "ligand_fragment_min_distances_angstrom": fragment_min_distances,
+    }
+
+
 def run_pipeline(
     protein: Path,
     work: Path,
@@ -924,7 +1672,16 @@ def run_pipeline(
             validate_force_field_for_gaff2(force_field)
 
     clean = work / "protein_clean.pdb"
-    sanitize_pdb(protein, clean)
+    sanitize_summary = sanitize_pdb(protein, clean)
+    guards = evaluate_input_guards(
+        clean,
+        sanitize_summary,
+        ligand_sdf=ligand_sdf,
+        custom_itp=custom_itp,
+        custom_prm=custom_prm,
+        custom_gro=custom_gro,
+        custom_zip=custom_zip,
+    )
 
     progress(5, "pdb2gmx")
     run([GMX, "pdb2gmx", "-f", str(clean), "-o", "processed.gro", "-water", water_model,
@@ -1059,6 +1816,16 @@ def run_pipeline(
         "trajectory_gro": str(gro_path),
         "device": actual_device,
         "ligand": param_lig,
+        "warnings": guards["warnings"],
+        "dropped_hetero_ligands": guards["dropped_hetero_ligands"],
+        "dropped_ions": guards["dropped_ions"],
+        "dropped_cofactors": guards["dropped_cofactors"],
+        "ligand_receptor_min_distance_angstrom": guards[
+            "ligand_receptor_min_distance_angstrom"
+        ],
+        "ligand_fragment_min_distances_angstrom": guards[
+            "ligand_fragment_min_distances_angstrom"
+        ],
     }
 
 
@@ -1313,6 +2080,12 @@ def main() -> int:
         }
     )
 
+    input_warnings = list(info.get("warnings") or [])
+    dropped_hetero_ligands = list(info.get("dropped_hetero_ligands") or [])
+    dropped_ions = list(info.get("dropped_ions") or [])
+    dropped_cofactors = list(info.get("dropped_cofactors") or [])
+    ligand_min_distance = info.get("ligand_receptor_min_distance_angstrom")
+    ligand_fragment_min_distances = info.get("ligand_fragment_min_distances_angstrom")
     metadata = {
         "source_task_id": args.task_id,
         "force_field": force_field,
@@ -1330,8 +2103,14 @@ def main() -> int:
         "ligand_resname": effective_resname if param_lig is not None else None,
         "interaction_mode": interaction_summary.get("mode"),
         "interaction_engine": interaction_summary.get("engine"),
+        "dropped_hetero_ligands": dropped_hetero_ligands,
+        "dropped_ions": dropped_ions,
+        "dropped_cofactors": dropped_cofactors,
+        "ligand_receptor_min_distance_angstrom": ligand_min_distance,
+        "ligand_fragment_min_distances_angstrom": ligand_fragment_min_distances,
         **_movie_metadata_fields(effective_movie_summary),
         **({"movie_warnings": movie_warnings} if movie_warnings else {}),
+        **({"warnings": input_warnings} if input_warnings else {}),
     }
     write_json(out / "metadata.json", metadata)
     report = {
@@ -1349,6 +2128,12 @@ def main() -> int:
         "interaction_engine": interaction_summary.get("engine"),
         "contacts_count": int((interaction_summary.get("summary") or {}).get("total_interactions") or 0),
         "movie_frames": metadata["movie_frames"],
+        "dropped_hetero_ligands": dropped_hetero_ligands,
+        "dropped_ions": dropped_ions,
+        "dropped_cofactors": dropped_cofactors,
+        "ligand_receptor_min_distance_angstrom": ligand_min_distance,
+        "ligand_fragment_min_distances_angstrom": ligand_fragment_min_distances,
+        **({"warnings": input_warnings} if input_warnings else {}),
     }
     write_json(out / "report.json", report)
 
