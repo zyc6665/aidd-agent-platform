@@ -39,7 +39,14 @@ function makeArtifact(overrides: Record<string, unknown>) {
 }
 
 type MdSubmitVm = {
-  form: { projectId?: string; targetId?: string; proteinId?: string; structureId?: string }
+  form: {
+    projectId?: string
+    targetId?: string
+    proteinId?: string
+    structureId?: string
+    keepStructuralIons: boolean
+    protonateZnCys: boolean
+  }
   structures: typeof structure[]
   proteinSource: 'project' | 'upload'
   uploadedProteinFileId: string | null
@@ -50,6 +57,7 @@ type MdSubmitVm = {
   projectArtifacts: ReturnType<typeof makeArtifact>[]
   ligandArtifactOptions: Array<{ value: string }>
   clearProteinUpload: () => void
+  resetForm: () => void
   handleProteinBeforeUpload: (file: File) => Promise<boolean>
   handleLigandBeforeUpload: (file: File) => Promise<boolean>
   handleLigandArtifactDropdownOpen: (open: boolean) => void
@@ -81,6 +89,11 @@ function makeWrapper() {
         'a-radio-button': slot,
         'a-divider': true,
         'a-alert': true,
+        'a-switch': {
+          props: ['checked', 'disabled'],
+          emits: ['update:checked'],
+          template: '<input type="checkbox" :checked="checked" :disabled="disabled" @change="$emit(\'update:checked\', $event.target.checked)" />'
+        },
         'a-button': { template: '<button><slot /></button>' },
         ModelSelect: true
       }
@@ -332,5 +345,77 @@ describe('MdSubmit', () => {
     vm.ligandSource = 'upload'
     await flushPromises()
     expect(vm.ligandArtifactId).toBeUndefined()
+  })
+
+  it('defaults structural ion retention switches to false and hides protonateZnCys', async () => {
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    expect(vm.form.keepStructuralIons).toBe(false)
+    expect(vm.form.protonateZnCys).toBe(false)
+    const keepSwitch = wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]')
+    expect(keepSwitch.element.checked).toBe(false)
+    expect(wrapper.find('[data-testid="md-protonate-zn-cys-switch"]').exists()).toBe(false)
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenCalledWith(expect.objectContaining({ params: {} }))
+  })
+
+  it('reveals protonateZnCys when keepStructuralIons is enabled and submits selected ion flags', async () => {
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
+    await flushPromises()
+    expect(vm.form.keepStructuralIons).toBe(true)
+    const protonateSwitch = wrapper.get<HTMLInputElement>('[data-testid="md-protonate-zn-cys-switch"]')
+    expect(protonateSwitch.element.checked).toBe(false)
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { keep_structural_ions: true } })
+    )
+
+    await protonateSwitch.setValue(true)
+    await flushPromises()
+    expect(vm.form.protonateZnCys).toBe(true)
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { keep_structural_ions: true, protonate_zn_cys: true } })
+    )
+  })
+
+  it('resets protonateZnCys when keepStructuralIons is turned off and on form reset', async () => {
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
+    await flushPromises()
+    await wrapper.get<HTMLInputElement>('[data-testid="md-protonate-zn-cys-switch"]').setValue(true)
+    await flushPromises()
+    expect(vm.form.keepStructuralIons).toBe(true)
+    expect(vm.form.protonateZnCys).toBe(true)
+
+    await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(false)
+    await flushPromises()
+    expect(vm.form.keepStructuralIons).toBe(false)
+    expect(vm.form.protonateZnCys).toBe(false)
+    expect(wrapper.find('[data-testid="md-protonate-zn-cys-switch"]').exists()).toBe(false)
+
+    await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
+    await flushPromises()
+    await wrapper.get<HTMLInputElement>('[data-testid="md-protonate-zn-cys-switch"]').setValue(true)
+    await flushPromises()
+    vm.resetForm()
+    await flushPromises()
+    expect(vm.form.keepStructuralIons).toBe(false)
+    expect(vm.form.protonateZnCys).toBe(false)
   })
 })

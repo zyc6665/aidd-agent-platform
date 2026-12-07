@@ -208,6 +208,38 @@
             :disabled="submitting"
           />
 
+          <div class="md-submit__ion-options">
+            <a-form-item class="md-submit__ion-item">
+              <div class="md-submit__ion-row">
+                <a-switch
+                  v-model:checked="form.keepStructuralIons"
+                  :disabled="submitting"
+                  data-testid="md-keep-structural-ions-switch"
+                />
+                <span class="md-submit__ion-label">{{ t('md.submit.keepStructuralIonsLabel') }}</span>
+              </div>
+              <p class="md-submit__hint md-submit__ion-help">{{ t('md.submit.keepStructuralIonsHelp') }}</p>
+            </a-form-item>
+
+            <a-form-item v-if="form.keepStructuralIons" class="md-submit__ion-item md-submit__ion-suboption">
+              <div class="md-submit__ion-row">
+                <a-switch
+                  v-model:checked="form.protonateZnCys"
+                  :disabled="submitting"
+                  data-testid="md-protonate-zn-cys-switch"
+                />
+                <span class="md-submit__ion-label">{{ t('md.submit.protonateZnCysLabel') }}</span>
+              </div>
+              <a-alert
+                type="warning"
+                show-icon
+                class="md-submit__ion-warning"
+                :message="t('md.submit.protonateZnCysHelp')"
+                data-testid="md-protonate-zn-cys-help"
+              />
+            </a-form-item>
+          </div>
+
           <a-alert
             type="info"
             show-icon
@@ -330,34 +362,50 @@
     targetId: string | undefined
     proteinId: string | undefined
     structureId: string | undefined
+    keepStructuralIons: boolean
+    protonateZnCys: boolean
   }>({
     projectId: undefined,
     targetId: undefined,
     proteinId: undefined,
-    structureId: undefined
+    structureId: undefined,
+    keepStructuralIons: false,
+    protonateZnCys: false
   })
   const params = ref<ParameterValues>({})
   const parameterSchema = computed(() => {
     const schema = selectedOption.value?.parameterSchema ?? null
-    const forceField = schema?.properties.force_field
-    if (!schema || !forceField) return schema
+    if (!schema) return null
 
-    // GAFF2 ligand parameters require an AMBER protein force field.
-    const amberOptions = (forceField.enum ?? []).filter(
-      (option): option is string => typeof option === 'string' && /^amber/i.test(option)
-    )
-    return {
-      ...schema,
-      properties: {
-        ...schema.properties,
-        force_field: {
-          ...forceField,
-          enum: amberOptions,
-          default: amberOptions[0],
-          hidden: forceField.hidden || amberOptions.length === 0
-        }
+    const properties = { ...schema.properties }
+    let changed = false
+
+    const forceField = properties.force_field
+    if (forceField) {
+      // GAFF2 ligand parameters require an AMBER protein force field.
+      const amberOptions = (forceField.enum ?? []).filter(
+        (option): option is string => typeof option === 'string' && /^amber/i.test(option)
+      )
+      properties.force_field = {
+        ...forceField,
+        enum: amberOptions,
+        default: amberOptions[0],
+        hidden: forceField.hidden || amberOptions.length === 0
       }
+      changed = true
     }
+
+    // Rendered with dedicated coupled controls and guidance below ModelParameterForm.
+    if (properties.keep_structural_ions && !properties.keep_structural_ions.hidden) {
+      properties.keep_structural_ions = { ...properties.keep_structural_ions, hidden: true }
+      changed = true
+    }
+    if (properties.protonate_zn_cys && !properties.protonate_zn_cys.hidden) {
+      properties.protonate_zn_cys = { ...properties.protonate_zn_cys, hidden: true }
+      changed = true
+    }
+
+    return changed ? { ...schema, properties } : schema
   })
   const parameterMemory = useParameterMemory({ scope: 'md', slug: selectedSlug, schema: parameterSchema })
   const formParams = computed({
@@ -638,6 +686,13 @@
     }
   })
 
+  watch(
+    () => form.keepStructuralIons,
+    enabled => {
+      if (!enabled) form.protonateZnCys = false
+    }
+  )
+
   watch(ligandSource, source => {
     if (source === 'upload') {
       resetLigandArtifacts()
@@ -822,6 +877,8 @@
     form.targetId = undefined
     form.proteinId = undefined
     form.structureId = undefined
+    form.keepStructuralIons = false
+    form.protonateZnCys = false
     proteinSource.value = 'project'
     clearProteinUpload()
     ligandSource.value = 'upload'
@@ -853,6 +910,12 @@
     const values = formParams.value
     if (validateParameters(schema, values).length > 0) return
     const params2 = normalizeParameters(schema, values) as unknown as MdSubmitParams
+    if (form.keepStructuralIons) {
+      params2.keep_structural_ions = true
+      if (form.protonateZnCys) {
+        params2.protonate_zn_cys = true
+      }
+    }
     submitting.value = true
     const snapshot = {
       projectId: form.projectId,
@@ -964,6 +1027,36 @@
 
   .md-submit__estimate {
     margin: @spacing-md 0;
+  }
+
+  .md-submit__ion-options {
+    margin-top: @spacing-sm;
+  }
+
+  .md-submit__ion-item {
+    margin-bottom: @spacing-sm;
+  }
+
+  .md-submit__ion-row {
+    display: flex;
+    align-items: center;
+    gap: @spacing-sm;
+  }
+
+  .md-submit__ion-label {
+    font-weight: 500;
+  }
+
+  .md-submit__ion-help {
+    margin: @spacing-xs 0 0;
+  }
+
+  .md-submit__ion-suboption {
+    padding-left: @spacing-lg;
+  }
+
+  .md-submit__ion-warning {
+    margin-top: @spacing-xs;
   }
 
   .md-submit__estimate-note {

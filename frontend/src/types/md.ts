@@ -23,6 +23,8 @@ export interface MdSubmitParams {
   charge_method?: 'bcc' | 'gas'
   net_charge?: number
   analysis_stride?: number
+  keep_structural_ions?: boolean
+  protonate_zn_cys?: boolean
 }
 
 /**
