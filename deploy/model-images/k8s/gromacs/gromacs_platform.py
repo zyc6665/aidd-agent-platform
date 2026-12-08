@@ -1153,29 +1153,175 @@ def _stage_ligand_topology_into_work(work: Path, param_lig: Any) -> tuple[str | 
     return atomtypes_name, ligand_target.name, posre_name
 
 
-def center_pbc_trajectory(work: Path) -> tuple[Path, Path]:
-    """Run ``gmx trjconv -pbc mol -center`` so complex/protein stays whole and centered.
+def _parse_ndx_groups(ndx_path: Path) -> list[str]:
+    """Return all ``[ group_name ]`` headers from a GROMACS ``.ndx`` file in order."""
+    groups: list[str] = []
+    for raw_line in ndx_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            name = stripped[1:-1].strip()
+            if name:
+                groups.append(name)
+    return groups
 
-    Falls back cleanly to raw ``md.xtc`` / ``md.gro`` if centering fails (e.g. non-standard groups).
+
+def _build_pbc_center_index(work: Path, ligand_resname: str) -> tuple[Path | None, str]:
+    """Build ``pbc_index.ndx`` with a combined ``Protein | r <ligand_resname>`` group.
+
+    Returns ``(ndx_path, center_group_name)`` on success, or ``(None, "Protein")``
+    if ``make_ndx`` fails or the ligand residue is absent from the topology.
     """
-    xtc_out = work / "md_pbc.xtc"
-    gro_out = work / "md_pbc.gro"
+    clean_resname = ligand_resname.strip()
+    if not clean_resname:
+        return None, "Protein"
+    ndx_out = work / "pbc_index.ndx"
     try:
         run(
-            [GMX, "trjconv", "-s", "md.tpr", "-f", "md.xtc", "-o", str(xtc_out.name), "-pbc", "mol", "-center"],
+            [GMX, "make_ndx", "-f", "md.tpr", "-o", ndx_out.name],
             work,
-            stdin_text="Protein\nSystem\n",
+            stdin_text=f'"Protein" | r {clean_resname}\nq\n',
         )
+        if not ndx_out.is_file():
+            print(
+                f"[gromacs] PBC custom index not created for {clean_resname}, falling back to Protein centering",
+                flush=True,
+            )
+            return None, "Protein"
+        groups = _parse_ndx_groups(ndx_out)
+        target_lower = clean_resname.lower()
+        for group_name in reversed(groups):
+            lower = group_name.lower()
+            if (
+                "protein" in lower
+                and target_lower in lower
+                and lower not in {"protein", target_lower}
+            ):
+                return ndx_out, group_name
+        print(
+            f"[gromacs] PBC custom index missing combined Protein+{clean_resname} group, "
+            "falling back to Protein centering",
+            flush=True,
+        )
+    except (SystemExit, Exception) as exc:  # noqa: BLE001
+        print(
+            f"[gromacs] PBC custom index failed for {clean_resname}, "
+            f"falling back to Protein centering: {exc}",
+            flush=True,
+        )
+    return None, "Protein"
+
+
+def center_pbc_trajectory(
+    work: Path,
+    *,
+    ligand_resname: str | None = None,
+) -> tuple[Path, Path]:
+    """Run standard 3-step PBC unwrapping and centering: ``whole -> nojump -> center``.
+
+    Step 1 (``-pbc whole``) repairs molecules broken across periodic boundaries.
+    Step 2 (``-pbc nojump``) removes frame-to-frame periodic jumps so multimers and
+    bound ligands remain continuously associated.
+    Step 3 (``-center`` without ``-pbc mol``) centers the receptor (or combined
+    receptor + ligand group for complexes) in the box without re-splitting dimers
+    or bound ligands across periodic walls.
+
+    Falls back cleanly to raw ``md.xtc`` / ``md.gro`` if any step fails.
+    """
+    xtc_whole = work / "md_whole.xtc"
+    xtc_nojump = work / "md_nojump.xtc"
+    xtc_out = work / "md_pbc.xtc"
+    gro_whole = work / "md_whole.gro"
+    gro_out = work / "md_pbc.gro"
+
+    ndx_path: Path | None = None
+    center_group = "Protein"
+    if ligand_resname and ligand_resname.strip():
+        ndx_path, center_group = _build_pbc_center_index(work, ligand_resname)
+
+    try:
+        # Step 1: make all molecules whole across periodic boundaries.
         run(
-            [GMX, "trjconv", "-s", "md.tpr", "-f", "md.gro", "-o", str(gro_out.name), "-pbc", "mol", "-center"],
+            [GMX, "trjconv", "-s", "md.tpr", "-f", "md.xtc", "-o", xtc_whole.name, "-pbc", "whole"],
             work,
-            stdin_text="Protein\nSystem\n",
+            stdin_text="System\n",
         )
+        # Step 2: remove periodic jumps across frames.
+        run(
+            [GMX, "trjconv", "-s", "md.tpr", "-f", xtc_whole.name, "-o", xtc_nojump.name, "-pbc", "nojump"],
+            work,
+            stdin_text="System\n",
+        )
+        # Step 3: center without -pbc mol so unwrapped complexes/dimers stay intact.
+        xtc_center_cmd = [
+            GMX, "trjconv", "-s", "md.tpr", "-f", xtc_nojump.name, "-o", xtc_out.name, "-center",
+        ]
+        if ndx_path is not None:
+            xtc_center_cmd.extend(["-n", ndx_path.name])
+        run(xtc_center_cmd, work, stdin_text=f"{center_group}\nSystem\n")
+
+        # Produce matching md_pbc.gro via whole -> center.
+        run(
+            [GMX, "trjconv", "-s", "md.tpr", "-f", "md.gro", "-o", gro_whole.name, "-pbc", "whole"],
+            work,
+            stdin_text="System\n",
+        )
+        gro_center_cmd = [
+            GMX, "trjconv", "-s", "md.tpr", "-f", gro_whole.name, "-o", gro_out.name, "-center",
+        ]
+        if ndx_path is not None:
+            gro_center_cmd.extend(["-n", ndx_path.name])
+        run(gro_center_cmd, work, stdin_text=f"{center_group}\nSystem\n")
+
         if xtc_out.is_file() and gro_out.is_file():
             return xtc_out, gro_out
-    except SystemExit as exc:
+    except (SystemExit, Exception) as exc:  # noqa: BLE001
         print(f"[gromacs] PBC centering skipped, using raw trajectory: {exc}", flush=True)
+    finally:
+        for tmp_file in (xtc_whole, xtc_nojump, gro_whole):
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return work / "md.xtc", work / "md.gro"
+
+
+def prepare_movie_trajectory(work: Path, source_xtc: Path) -> tuple[Path, bool]:
+    """Run ``gmx trjconv -fit rot+trans`` on ``Backbone``/``System`` for smooth 3D playback.
+
+    Returns ``(md_movie_fit.xtc, True)`` on success, or falls back to
+    ``(source_xtc, False)`` without aborting the MD run.
+    """
+    movie_fit_xtc = work / "md_movie_fit.xtc"
+    source_arg = source_xtc.name if source_xtc.parent == work else str(source_xtc)
+    try:
+        run(
+            [
+                GMX,
+                "trjconv",
+                "-s",
+                "md.tpr",
+                "-f",
+                source_arg,
+                "-o",
+                movie_fit_xtc.name,
+                "-fit",
+                "rot+trans",
+            ],
+            work,
+            stdin_text="Backbone\nSystem\n",
+        )
+        if movie_fit_xtc.is_file():
+            return movie_fit_xtc, True
+    except (SystemExit, Exception) as exc:  # noqa: BLE001
+        print(
+            f"[gromacs] movie rot+trans fit skipped, using {source_xtc.name}: {exc}",
+            flush=True,
+        )
+        try:
+            movie_fit_xtc.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return source_xtc, False
 
 
 def run_interactions_postprocess(
@@ -2246,7 +2392,11 @@ def run_pipeline(
     actual_device = run_mdrun(work, device)
 
     progress(86, "convert trajectory")
-    xtc_path, gro_path = center_pbc_trajectory(work)
+    xtc_path, gro_path = center_pbc_trajectory(
+        work,
+        ligand_resname=param_lig.ligand_resname if param_lig is not None else None,
+    )
+    pbc_mode = "whole_nojump_center" if xtc_path.name == "md_pbc.xtc" else "raw"
     # GROMACS trjconv 不直接写 DCD；用 mdtraj 把 XTC 转为标准 DCD。
     # 200 ns 轨迹可达上百 GB / 二十万帧，禁止 md.load() 整文件入内存：
     # 分块 iterload 顺序写出，峰值内存只与 chunk 大小有关。
@@ -2260,7 +2410,7 @@ def run_pipeline(
     ).topology
     check_disk_budget(
         work,
-        estimate_dcd_bytes(_topology.natoms, nsteps // output_interval + 1),
+        estimate_dcd_bytes(_topology.n_atoms, nsteps // output_interval + 1),
         "trajectory conversion",
     )
     with DCDTrajectoryFile(str(work / "trajectory.dcd"), "w") as _dcd:
@@ -2300,6 +2450,7 @@ def run_pipeline(
         "duration_ns": nsteps * dt / 1000.0,
         "trajectory_xtc": str(xtc_path),
         "trajectory_gro": str(gro_path),
+        "pbc_mode": pbc_mode,
         "device": actual_device,
         "ligand": param_lig,
         "warnings": guards["warnings"],
@@ -2546,6 +2697,7 @@ def main() -> int:
     movie_warnings: list[str] = []
     movie_summary = _empty_movie_summary(movie_warnings)
     movie_ref: dict[str, str] | None = None
+    movie_rot_trans_fit = False
     # A retry can find the previous attempt's movie under artifacts. Drop it before
     # any early exit (e.g. a failing mkdtemp) so an unreferenced or unreadable file
     # can never block the uploader from publishing this run's result.json.
@@ -2557,10 +2709,12 @@ def main() -> int:
     except OSError as exc:
         movie_warnings.append(f"trajectory movie failed: {exc}")
     else:
+        movie_xtc_path = xtc_path
         try:
+            movie_xtc_path, movie_rot_trans_fit = prepare_movie_trajectory(work, xtc_path)
             movie_summary = run_trajectory_movie_postprocess(
                 work / "topology.pdb",
-                xtc_path,
+                movie_xtc_path,
                 staging_dir,
                 ligand_resname=effective_resname,
                 ligand_template_sdf=param_lig.template_sdf if param_lig is not None else None,
@@ -2577,6 +2731,11 @@ def main() -> int:
                 output_dir, staging_dir / "trajectory_movie.pdb", movie_summary, movie_warnings,
             )
         finally:
+            if movie_rot_trans_fit and movie_xtc_path != xtc_path:
+                try:
+                    movie_xtc_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             shutil.rmtree(staging_dir, ignore_errors=True)
     effective_movie_summary = (
         movie_summary
@@ -2602,6 +2761,10 @@ def main() -> int:
     converted_cym_residues = list(info.get("converted_cym_residues") or [])
     ligand_min_distance = info.get("ligand_receptor_min_distance_angstrom")
     ligand_fragment_min_distances = info.get("ligand_fragment_min_distances_angstrom")
+    pbc_mode = str(
+        info.get("pbc_mode")
+        or ("whole_nojump_center" if xtc_path.name == "md_pbc.xtc" else "raw")
+    )
     metadata = {
         "source_task_id": args.task_id,
         "force_field": force_field,
@@ -2619,6 +2782,8 @@ def main() -> int:
         "ligand_resname": effective_resname if param_lig is not None else None,
         "interaction_mode": interaction_summary.get("mode"),
         "interaction_engine": interaction_summary.get("engine"),
+        "pbc_mode": pbc_mode,
+        "movie_rot_trans_fit": movie_rot_trans_fit,
         "keep_structural_ions": effective_keep_ions,
         "protonate_zn_cys": effective_protonate_cys,
         "retained_ions": retained_ions,
@@ -2648,6 +2813,8 @@ def main() -> int:
         "interaction_engine": interaction_summary.get("engine"),
         "contacts_count": int((interaction_summary.get("summary") or {}).get("total_interactions") or 0),
         "movie_frames": metadata["movie_frames"],
+        "pbc_mode": pbc_mode,
+        "movie_rot_trans_fit": movie_rot_trans_fit,
         "keep_structural_ions": effective_keep_ions,
         "protonate_zn_cys": effective_protonate_cys,
         "retained_ions": retained_ions,
