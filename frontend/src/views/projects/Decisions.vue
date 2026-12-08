@@ -150,7 +150,13 @@
               <span class="decisions-record__meta-item">
                 {{ t('decisions.timeline.subject') }}:
                 {{ t(resolveDecisionSubjectLabel(record).typeKey) }}
-                <span :title="record.subject_id">{{ resolveSubjectText(record) }}</span>
+                <span
+                  class="decisions-record__subject"
+                  :title="record.subject_id"
+                  data-testid="decisions-record-subject"
+                >
+                  {{ resolveSubjectText(record) }}
+                </span>
               </span>
               <a-tag color="green">
                 {{ t('decisions.timeline.selected', { count: recordCounts(record).selected }) }}
@@ -191,8 +197,20 @@
               >
                 <template #bodyCell="{ column, record: item }">
                   <template v-if="column.key === 'candidate_id'">
-                    <span class="decisions-snapshot__candidate">
-                      {{ snapshotCandidateId(item) }}
+                    <span
+                      class="decisions-snapshot__candidate"
+                      :title="snapshotCandidateTitle(item)"
+                      data-testid="decisions-snapshot-candidate"
+                    >
+                      <span class="decisions-snapshot__candidate-name">
+                        {{ snapshotCandidateLabel(item) }}
+                      </span>
+                      <span
+                        v-if="snapshotCandidateSubLabel(item)"
+                        class="decisions-snapshot__candidate-sub"
+                      >
+                        {{ snapshotCandidateSubLabel(item) }}
+                      </span>
                     </span>
                   </template>
                   <template v-else-if="column.key === 'verdict'">
@@ -235,8 +253,13 @@
               </p>
               <ul v-else class="decisions-detail__tasks">
                 <li v-for="taskId in record.basis_task_ids" :key="taskId">
-                  <router-link :to="`/tasks/${taskId}`" class="decisions-detail__task-link">
-                    {{ taskId }}
+                  <router-link
+                    :to="`/tasks/${taskId}`"
+                    class="decisions-detail__task-link"
+                    :title="taskId"
+                    data-testid="decisions-basis-task"
+                  >
+                    {{ taskDisplayText(taskId) }}
                   </router-link>
                 </li>
               </ul>
@@ -446,7 +469,7 @@
   import SkeletonList from '@/components/common/SkeletonList.vue'
   import { createProjectDecision, getProjectStage, listProjectDecisions } from '@/api/decisions'
   import { buildProjectCandidateViewTabs } from '@/domain/projects'
-  import { listCandidateSetItems, listCandidateSets } from '@/api/compounds'
+  import { listCandidateSetItems, listCandidateSets, listCandidates } from '@/api/compounds'
   import { getTaskList } from '@/api/tasks'
   import { getTaskStatusTextKey } from '@/domain/tasks/status'
   import type { Task } from '@/types/models'
@@ -476,7 +499,7 @@
     type DecisionDraft
   } from '@/domain/decisions'
   import type { DecisionItem, DecisionPoint, DecisionRecord, ProjectStage } from '@/types/decisions'
-  import type { CandidateSetItem } from '@/types/compounds'
+  import type { Candidate, CandidateSetItem } from '@/types/compounds'
   import { SCORE_SOURCE_MISSING } from '@/types/decisions'
 
   const route = useRoute()
@@ -551,7 +574,17 @@
 
   /* 快照行：模板里拿到的 `record` 是 antd 表格的松类型，统一在脚本里收窄。 */
 
-  function snapshotCandidateId(row: unknown): string {
+  function snapshotCandidateLabel(row: unknown): string {
+    const candidateId = (row as DecisionItem).candidate_id
+    return candidateLabels.value[candidateId]?.label || fallbackCandidateId(candidateId)
+  }
+
+  function snapshotCandidateSubLabel(row: unknown): string {
+    const candidateId = (row as DecisionItem).candidate_id
+    return candidateLabels.value[candidateId]?.subLabel ?? ''
+  }
+
+  function snapshotCandidateTitle(row: unknown): string {
     return (row as DecisionItem).candidate_id
   }
 
@@ -608,6 +641,88 @@
   const subjectNames = ref<Record<string, string>>({})
   // 抽屉里的对象选择器复用同一份列表，不再单独请求。
   const candidateSets = ref<{ id: string; name: string }[]>([])
+  // 快照行只存 candidate_id；按项目候选物列表补一层「id → 可读名称」。
+  // 查询失败或候选物已删除时，页面回退到短 ID，绝不因为展示增强而整体报错。
+  const candidateLabels = ref<Record<string, { label: string; subLabel?: string }>>({})
+  const CANDIDATE_LOOKUP_PAGE_SIZE = 200
+  const CANDIDATE_LOOKUP_MAX_PAGES = 5
+  const TASK_PAGE_SIZE = 100
+
+  function fallbackCandidateId(id: string): string {
+    return id ? `${id.slice(0, 8)}…` : placeHolder
+  }
+
+  function candidateDisplayLabel(candidate: Candidate): { label: string; subLabel?: string } {
+    const name = candidate.name?.trim() || ''
+    const compoundName = candidate.compound?.name?.trim() || ''
+    const code = candidate.code?.trim() || ''
+    const sequence = candidate.peptide_sequence?.trim() || ''
+    const label = name || compoundName || code || sequence || shortIdOf(candidate.id)
+    const subLabel = code && code !== label ? code : undefined
+    return subLabel ? { label, subLabel } : { label }
+  }
+
+  function collectCandidateLookupIds(records: readonly DecisionRecord[]): string[] {
+    const ids = new Set<string>()
+    for (const record of records) {
+      // 当前枚举没有「单个候选物」对象，但后端若直接以候选物为对象，同样复用这张表。
+      if (String(record.subject_type) === 'CANDIDATE' && record.subject_id) {
+        ids.add(record.subject_id)
+      }
+      for (const item of record.items ?? []) {
+        if (item.candidate_id) {
+          ids.add(item.candidate_id)
+        }
+      }
+    }
+    return [...ids]
+  }
+
+  /**
+   * 按项目候选物列表解析快照里的 candidate_id。
+   *
+   * 单页上限 200，按页拿到目标 id 全部命中为止（最多 5 页）——多页只在项目候选物
+   * 超过 200 且快照引用较老候选物时发生，避免为每个候选物单独发请求。
+   */
+  async function loadCandidateLabels(candidateIds: string[]): Promise<void> {
+    if (!projectId.value) {
+      return
+    }
+    const wanted = new Set(
+      candidateIds.filter(candidateId => candidateId && !candidateLabels.value[candidateId])
+    )
+    if (wanted.size === 0) {
+      return
+    }
+
+    const resolved: Record<string, { label: string; subLabel?: string }> = {}
+    try {
+      let page = 1
+      while (wanted.size > 0 && page <= CANDIDATE_LOOKUP_MAX_PAGES) {
+        const response = await listCandidates(projectId.value, {
+          page,
+          page_size: CANDIDATE_LOOKUP_PAGE_SIZE
+        })
+        for (const candidate of response.data.items) {
+          if (wanted.has(candidate.id)) {
+            resolved[candidate.id] = candidateDisplayLabel(candidate)
+            wanted.delete(candidate.id)
+          }
+        }
+        const totalPages = Math.max(1, response.data.total_pages || 1)
+        if (page >= totalPages) {
+          break
+        }
+        page += 1
+      }
+    } catch {
+      // 静默降级：名称只是展示增强，短 ID 仍是可追溯的兜底。
+    } finally {
+      if (Object.keys(resolved).length > 0) {
+        candidateLabels.value = { ...candidateLabels.value, ...resolved }
+      }
+    }
+  }
 
   async function loadCandidateSets(): Promise<void> {
     if (!projectId.value) {
@@ -633,6 +748,11 @@
     const name = subjectNames.value[record.subject_id]
     if (name) {
       return name
+    }
+    // 对象类型若直接指向单个候选物，复用快照的候选物名称表；否则退化为短 ID。
+    const candidate = candidateLabels.value[record.subject_id]
+    if (candidate) {
+      return candidate.label
     }
     return record.subject_id ? `${record.subject_id.slice(0, 8)}…` : placeHolder
   }
@@ -670,6 +790,7 @@
       })
       records.value = response.data.items
       total.value = response.data.total
+      void loadCandidateLabels(collectCandidateLookupIds(response.data.items))
     } catch {
       loadError.value = true
       records.value = []
@@ -682,6 +803,7 @@
   function loadAll(): void {
     void loadStage()
     void loadCandidateSets()
+    void loadTaskLabels()
     void loadDecisions()
   }
 
@@ -781,8 +903,10 @@
    * 比让人去任务中心翻 UUID 现实得多。拉不到就退回手填输入。
    */
   const taskOptions = ref<{ value: string; label: string }[]>([])
+  // 依据任务在记录里只存 id；按项目任务列表补一层「id → 任务名」，
+  // 拉取失败就回退到短 ID，页面仍可正常展开。
+  const taskLabels = ref<Record<string, string>>({})
   const tasksLoading = ref(false)
-  const TASK_PAGE_SIZE = 100
 
   const basisTaskIds = computed<string[]>({
     get: () => parseIdList(draft.basisTaskIdsText),
@@ -791,8 +915,39 @@
     }
   })
 
+  function taskDisplayName(task: Task): string {
+    return task.name?.trim() || task.tool_name?.trim() || ''
+  }
+
+  function taskDisplayText(taskId: string): string {
+    return taskLabels.value[taskId] || shortIdOf(taskId)
+  }
+
+  async function loadTaskLabels(): Promise<void> {
+    if (!projectId.value) {
+      return
+    }
+    try {
+      const response = await getTaskList({
+        project_id: projectId.value,
+        page: 1,
+        page_size: TASK_PAGE_SIZE
+      })
+      const mapping = { ...taskLabels.value }
+      for (const task of response.data.items) {
+        const name = taskDisplayName(task)
+        if (name) {
+          mapping[task.id] = name
+        }
+      }
+      taskLabels.value = mapping
+    } catch {
+      // 静默降级：依据任务仍能以短 ID 回到任务详情。
+    }
+  }
+
   function taskLabel(task: Task): string {
-    const name = task.name || task.tool_name || shortIdOf(task.id)
+    const name = taskDisplayName(task) || shortIdOf(task.id)
     const status = t(getTaskStatusTextKey(task.status))
     return `${name} · ${status}`
   }
@@ -805,10 +960,16 @@
         page: 1,
         page_size: TASK_PAGE_SIZE
       })
-      taskOptions.value = response.data.items.map(task => ({
-        value: task.id,
-        label: taskLabel(task)
-      }))
+      const mapping = { ...taskLabels.value }
+      taskOptions.value = response.data.items.map(task => {
+        const name = taskDisplayName(task) || shortIdOf(task.id)
+        mapping[task.id] = name
+        return {
+          value: task.id,
+          label: taskLabel(task)
+        }
+      })
+      taskLabels.value = mapping
     } catch {
       taskOptions.value = []
     } finally {
@@ -1113,8 +1274,14 @@
   }
 
   .decisions-snapshot__candidate {
-    font-family: @font-family-mono;
+    display: inline-flex;
+    flex-direction: column;
     font-size: @font-size-xs;
+  }
+
+  .decisions-snapshot__candidate-sub {
+    color: @text-tertiary;
+    font-family: @font-family-mono;
   }
 
   .decisions-snapshot__missing {

@@ -7,6 +7,7 @@ const listProjectDecisionsMock = vi.fn()
 const createProjectDecisionMock = vi.fn()
 const getProjectStageMock = vi.fn()
 const listCandidateSetsMock = vi.fn()
+const listCandidatesMock = vi.fn()
 const getTaskListMock = vi.fn()
 
 vi.mock('@/api/decisions', () => ({
@@ -19,7 +20,8 @@ vi.mock('@/api/decisions', () => ({
 // 不会因为「本机有没有后端」而抖动。
 vi.mock('@/api/compounds', () => ({
   listCandidateSets: (...args: unknown[]) => listCandidateSetsMock(...args),
-  listCandidateSetItems: () => Promise.reject(new Error('not used'))
+  listCandidateSetItems: () => Promise.reject(new Error('not used')),
+  listCandidates: (...args: unknown[]) => listCandidatesMock(...args)
 }))
 
 vi.mock('@/api/tasks', () => ({
@@ -211,6 +213,25 @@ function decisionRecord(): DecisionRecord {
   }
 }
 
+function candidateFixture(id: string, name: string, code: string) {
+  return {
+    id,
+    project_id: 'project-1',
+    candidate_type: 'SMALL_MOLECULE',
+    compound_id: null,
+    peptide_sequence: null,
+    name,
+    code,
+    source: 'IMPORT',
+    design_score: null,
+    task_id: null,
+    attrs: {},
+    created_at: '2026-10-01T00:00:00',
+    updated_at: '2026-10-01T00:00:00',
+    compound: null
+  }
+}
+
 async function mountPage() {
   const wrapper = mount(ProjectDecisions, { global: { stubs } })
   await flushPromises()
@@ -223,12 +244,18 @@ describe('决策记录页 P-39', () => {
     createProjectDecisionMock.mockReset()
     getProjectStageMock.mockReset()
     listCandidateSetsMock.mockReset()
+    listCandidatesMock.mockReset()
     getTaskListMock.mockReset()
 
     listCandidateSetsMock.mockResolvedValue({
       code: 0,
       message: 'ok',
       data: { items: [], total: 0, page: 1, page_size: 100, total_pages: 0 }
+    })
+    listCandidatesMock.mockResolvedValue({
+      code: 0,
+      message: 'ok',
+      data: { items: [], total: 0, page: 1, page_size: 200, total_pages: 0 }
     })
     getTaskListMock.mockResolvedValue({
       code: 0,
@@ -261,7 +288,19 @@ describe('决策记录页 P-39', () => {
     expect(recordText).toContain('淘汰 1')
   })
 
-  it('展开记录后渲染成员快照：missing 显示「未记录」，0 分显示 0', async () => {
+  it('展开记录后渲染成员快照：候选物显示可读名称，未解析的显示短 ID', async () => {
+    listCandidatesMock.mockResolvedValue({
+      code: 0,
+      message: 'ok',
+      data: {
+        items: [candidateFixture('candidate-1', '候选 A', 'CPD-001')],
+        total: 1,
+        page: 1,
+        page_size: 200,
+        total_pages: 1
+      }
+    })
+
     const wrapper = await mountPage()
 
     await wrapper.get('[data-testid="decisions-record-toggle"]').trigger('click')
@@ -271,12 +310,103 @@ describe('决策记录页 P-39', () => {
     const rows = table.findAll('.a-table-row')
     expect(rows).toHaveLength(2)
 
-    expect(rows[0]!.text()).toContain('candidate-1')
+    expect(listCandidatesMock).toHaveBeenCalledWith('project-1', {
+      page: 1,
+      page_size: 200
+    })
+
+    const resolvedCell = rows[0]!.get('[data-testid="decisions-snapshot-candidate"]')
+    expect(resolvedCell.text()).toContain('候选 A')
+    expect(resolvedCell.text()).toContain('CPD-001')
+    expect(resolvedCell.text()).not.toContain('candidate-1')
+    expect(resolvedCell.attributes('title')).toBe('candidate-1')
     expect(rows[0]!.text()).toContain('0')
     expect(rows[0]!.text()).not.toContain('未记录')
 
-    expect(rows[1]!.text()).toContain('candidate-2')
+    const unresolvedCell = rows[1]!.get('[data-testid="decisions-snapshot-candidate"]')
+    expect(unresolvedCell.text()).toBe(`${'candidate-2'.slice(0, 8)}…`)
+    expect(unresolvedCell.text()).not.toContain('candidate-2')
+    expect(unresolvedCell.attributes('title')).toBe('candidate-2')
     expect(rows[1]!.text()).toContain('未记录')
+  })
+
+  it('候选物名称查询失败时回退到短 ID，快照仍然渲染', async () => {
+    listCandidatesMock.mockRejectedValueOnce(new Error('Network Error'))
+
+    const wrapper = await mountPage()
+    await wrapper.get('[data-testid="decisions-record-toggle"]').trigger('click')
+    await flushPromises()
+
+    const cell = wrapper.findAll('[data-testid="decisions-snapshot-candidate"]')[0]!
+    expect(cell.text()).toBe(`${'candidate-1'.slice(0, 8)}…`)
+    expect(cell.attributes('title')).toBe('candidate-1')
+  })
+
+  it('决策对象显示候选集名称而不是 UUID', async () => {
+    listCandidateSetsMock.mockResolvedValue({
+      code: 0,
+      message: 'ok',
+      data: {
+        items: [{ id: 'set-1', name: '活性候选集' }],
+        total: 1,
+        page: 1,
+        page_size: 100,
+        total_pages: 1
+      }
+    })
+
+    const wrapper = await mountPage()
+    const subject = wrapper.get('[data-testid="decisions-record-subject"]')
+
+    expect(subject.text()).toBe('活性候选集')
+    expect(subject.attributes('title')).toBe('set-1')
+  })
+
+  it('依据任务显示任务名称，完整 ID 留在 title', async () => {
+    const taskId = '11111111-1111-1111-1111-111111111111'
+    getTaskListMock.mockResolvedValue({
+      code: 0,
+      message: 'ok',
+      data: {
+        items: [{ id: taskId, name: '分子对接复核', tool_name: 'vina', status: 'success' }],
+        total: 1,
+        page: 1,
+        page_size: 100,
+        total_pages: 1
+      }
+    })
+    listProjectDecisionsMock.mockResolvedValue({
+      code: 0,
+      message: 'ok',
+      data: {
+        items: [{ ...decisionRecord(), basis_task_ids: [taskId] }],
+        total: 1,
+        page: 1,
+        page_size: 20,
+        total_pages: 1
+      }
+    })
+
+    const wrapper = await mountPage()
+    await wrapper.get('[data-testid="decisions-record-toggle"]').trigger('click')
+    await flushPromises()
+
+    const link = wrapper.get('[data-testid="decisions-basis-task"]')
+    expect(link.text()).toBe('分子对接复核')
+    expect(link.attributes('title')).toBe(taskId)
+    expect(link.attributes('href')).toContain(taskId)
+  })
+
+  it('决策记录保持只读：记录与明细里没有编辑/删除入口', async () => {
+    const wrapper = await mountPage()
+    await wrapper.get('[data-testid="decisions-record-toggle"]').trigger('click')
+    await flushPromises()
+
+    const record = wrapper.get('[data-testid="decisions-record"]')
+    const buttonTexts = record.findAll('button').map(button => button.text())
+    expect(buttonTexts.every(text => !/编辑|删除|edit|delete/i.test(text))).toBe(true)
+    expect(wrapper.find('[data-testid="decisions-record-edit"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="decisions-record-delete"]').exists()).toBe(false)
   })
 
   it('没有决策记录时给出空态与新建入口，点击后打开新建抽屉', async () => {
