@@ -59,6 +59,9 @@ type MdSubmitVm = {
   advancedParamsOpen: string[]
   activeDurationPreset: 'quick' | 'short' | 'standard' | 'custom'
   formattedDuration: string
+  targetFrames: number
+  effectiveOutputInterval: number
+  estimatedSavedFrames: number
   formParams: Record<string, unknown>
   clearProteinUpload: () => void
   resetForm: () => void
@@ -86,7 +89,12 @@ function makeWrapper() {
           props: ['options', 'value'],
           template: '<select :value="value"><option v-for="option in options" :key="option.value" :value="option.value">{{ option.label }}</option></select>'
         },
-        'a-input-number': true,
+        'a-input-number': {
+          props: ['value', 'min', 'max', 'precision', 'step', 'disabled'],
+          emits: ['update:value'],
+          template:
+            '<input type="number" :value="value" :min="min" :max="max" :step="step" :disabled="disabled" @input="$emit(\'update:value\', Number($event.target.value))" />'
+        },
         'a-upload': slot,
         'a-tag': slot,
         'a-radio-group': {
@@ -512,7 +520,7 @@ describe('MdSubmit', () => {
         box_distance: { type: 'number', default: 1.0 },
         water_model: { type: 'string', enum: ['tip3p', 'spce'], default: 'tip3p' },
         device: { type: 'string', enum: ['auto', 'gpu', 'cpu'], default: 'auto' },
-        trajectory_stride: { type: 'integer', default: 500 },
+        output_interval: { type: 'integer', minimum: 1, maximum: 100000, default: 500 },
         keep_structural_ions: { type: 'boolean', default: false },
         protonate_zn_cys: { type: 'boolean', default: false }
       }
@@ -523,27 +531,32 @@ describe('MdSubmit', () => {
     await flushPromises()
     const vm = wrapper.vm as unknown as MdSubmitVm
 
-    // Core params are visible immediately; advanced params and ion switches stay hidden until expanded.
+    // Core params are visible immediately; advanced params, target frames, and ion switches stay hidden until expanded.
     expect(wrapper.find('[data-testid="model-parameter-nsteps"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="model-parameter-temperature"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="model-parameter-force_field"]').exists()).toBe(true)
     expect(vm.advancedParamsOpen).toEqual([])
     expect(wrapper.find('[data-testid="model-parameter-dt"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="model-parameter-water_model"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="md-target-frames-input"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="md-keep-structural-ions-switch"]').exists()).toBe(false)
 
-    // Summary reflects current advanced defaults.
+    // Summary reflects current advanced defaults including target frames summary.
     expect(wrapper.get('[data-testid="md-advanced-params-summary"]').text()).toBe(
-      'dt 0.002 ps · tip3p · box 1 nm · auto'
+      'dt 0.002 ps · tip3p · box 1 nm · auto · md.submit.targetFramesSummary'
     )
 
-    // Expanding Advanced Parameters reveals expert fields and ion switches, and submits them cleanly.
+    // Expanding Advanced Parameters reveals expert fields, target frames control, and ion switches (hiding raw output_interval).
     await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
     await flushPromises()
     expect(vm.advancedParamsOpen).toEqual(['advanced'])
     expect(wrapper.find('[data-testid="model-parameter-dt"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="model-parameter-water_model"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="model-parameter-box_distance"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="model-parameter-output_interval"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="md-target-frames-input"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="md-target-frames-hint"]').exists()).toBe(true)
+    expect(vm.targetFrames).toBe(5)
     expect(wrapper.find('[data-testid="md-keep-structural-ions-switch"]').exists()).toBe(true)
 
     await wrapper.get<HTMLInputElement>('[data-testid="md-keep-structural-ions-switch"]').setValue(true)
@@ -559,23 +572,23 @@ describe('MdSubmit', () => {
           water_model: 'tip3p',
           box_distance: 1,
           device: 'auto',
-          trajectory_stride: 500,
+          output_interval: 500,
           keep_structural_ions: true
         })
       })
     )
   })
 
-  it('applies duration presets, updates nsteps and trajectory_stride, and switches to custom on manual edits', async () => {
+  it('applies duration presets, updates nsteps and output_interval, and switches to custom on manual edits', async () => {
     model.schema = {
       type: 'object',
       required: ['nsteps'],
       properties: {
-        nsteps: { type: 'integer', default: 2500 },
+        nsteps: { type: 'integer', default: 2500, minimum: 1, maximum: 100000000 },
         dt: { type: 'number', default: 0.002 },
         temperature: { type: 'number', default: 300 },
         force_field: { type: 'string', enum: ['amber99sb-ildn'], default: 'amber99sb-ildn' },
-        trajectory_stride: { type: 'integer', default: 500 }
+        output_interval: { type: 'integer', minimum: 1, maximum: 100000, default: 500 }
       }
     }
     nav.query = { project_id: 'p1', structure_id: 's1' }
@@ -587,27 +600,31 @@ describe('MdSubmit', () => {
     expect(wrapper.find('[data-testid="md-duration-presets"]').exists()).toBe(true)
     expect(vm.activeDurationPreset).toBe('quick')
     expect(vm.formattedDuration).toBe('5.0 ps')
+    expect(vm.targetFrames).toBe(5)
+    expect(vm.formParams.output_interval).toBe(500)
 
     await wrapper.get('[data-testid="md-duration-preset-short"]').trigger('click')
     await flushPromises()
     expect(vm.activeDurationPreset).toBe('short')
     expect(vm.formattedDuration).toBe('1.0 ns')
     expect(vm.formParams.nsteps).toBe(500000)
-    expect(vm.formParams.trajectory_stride).toBe(5000)
+    expect(vm.formParams.output_interval).toBe(5000)
+    expect(vm.targetFrames).toBe(100)
 
     await wrapper.get('[data-testid="md-duration-preset-standard"]').trigger('click')
     await flushPromises()
     expect(vm.activeDurationPreset).toBe('standard')
     expect(vm.formattedDuration).toBe('10.0 ns')
     expect(vm.formParams.nsteps).toBe(5000000)
-    expect(vm.formParams.trajectory_stride).toBe(50000)
+    expect(vm.formParams.output_interval).toBe(50000)
+    expect(vm.targetFrames).toBe(100)
 
     await vm.handleSubmit()
     expect(api.submitMdTask).toHaveBeenLastCalledWith(
       expect.objectContaining({
         params: expect.objectContaining({
           nsteps: 5000000,
-          trajectory_stride: 50000
+          output_interval: 50000
         })
       })
     )
@@ -617,9 +634,10 @@ describe('MdSubmit', () => {
     expect(vm.activeDurationPreset).toBe('quick')
     expect(vm.formattedDuration).toBe('5.0 ps')
     expect(vm.formParams.nsteps).toBe(2500)
-    expect(vm.formParams.trajectory_stride).toBe(500)
+    expect(vm.formParams.output_interval).toBe(500)
+    expect(vm.targetFrames).toBe(5)
 
-    // Custom dt: preset derives nsteps and trajectory_stride dynamically from dt.
+    // Custom dt: preset derives nsteps and output_interval dynamically from dt.
     vm.formParams = { ...vm.formParams, dt: 0.004 }
     await flushPromises()
     expect(vm.activeDurationPreset).toBe('custom')
@@ -630,7 +648,8 @@ describe('MdSubmit', () => {
     expect(vm.activeDurationPreset).toBe('short')
     expect(vm.formattedDuration).toBe('1.0 ns')
     expect(vm.formParams.nsteps).toBe(250000)
-    expect(vm.formParams.trajectory_stride).toBe(2500)
+    expect(vm.formParams.output_interval).toBe(2500)
+    expect(vm.targetFrames).toBe(100)
 
     vm.formParams = { ...vm.formParams, dt: 0.001 }
     await flushPromises()
@@ -642,13 +661,107 @@ describe('MdSubmit', () => {
     expect(vm.activeDurationPreset).toBe('standard')
     expect(vm.formattedDuration).toBe('10.0 ns')
     expect(vm.formParams.nsteps).toBe(10000000)
-    expect(vm.formParams.trajectory_stride).toBe(100000)
+    expect(vm.formParams.output_interval).toBe(100000)
+    expect(vm.targetFrames).toBe(100)
 
-    // Manual edit to non-preset nsteps switches active preset to custom.
+    // Manual edit to non-preset nsteps switches active preset to custom and preserves targetFrames.
     vm.formParams = { ...vm.formParams, dt: 0.002, nsteps: 10000 }
     await flushPromises()
     expect(vm.activeDurationPreset).toBe('custom')
     expect(vm.formattedDuration).toBe('20.0 ps')
+    expect(vm.targetFrames).toBe(100)
+    expect(vm.formParams.output_interval).toBe(100)
+  })
+
+  it('syncs targetFrames edits with output_interval, preserves frames when nsteps changes, and resets cleanly', async () => {
+    model.schema = {
+      type: 'object',
+      required: ['nsteps'],
+      properties: {
+        nsteps: { type: 'integer', default: 2500, minimum: 1, maximum: 100000000 },
+        dt: { type: 'number', default: 0.002 },
+        temperature: { type: 'number', default: 300 },
+        force_field: { type: 'string', enum: ['amber99sb-ildn'], default: 'amber99sb-ildn' },
+        output_interval: { type: 'integer', minimum: 1, maximum: 100000, default: 500 }
+      }
+    }
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    // Switch to 1 ns preset (500,000 steps, 100 frames, output_interval 5000).
+    await wrapper.get('[data-testid="md-duration-preset-short"]').trigger('click')
+    await flushPromises()
+    expect(vm.formParams.nsteps).toBe(500000)
+    expect(vm.formParams.output_interval).toBe(5000)
+    expect(vm.targetFrames).toBe(100)
+
+    // Expand Advanced Parameters and set targetFrames to 200 -> output_interval becomes 2500.
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
+    const framesInput = wrapper.get<HTMLInputElement>('[data-testid="md-target-frames-input"]')
+    await framesInput.setValue('200')
+    await flushPromises()
+    expect(vm.targetFrames).toBe(200)
+    expect(vm.formParams.output_interval).toBe(2500)
+    expect(vm.effectiveOutputInterval).toBe(2500)
+    expect(vm.estimatedSavedFrames).toBe(200)
+
+    await vm.handleSubmit()
+    expect(api.submitMdTask).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({
+          nsteps: 500000,
+          output_interval: 2500
+        })
+      })
+    )
+
+    // Manually changing nsteps from 500000 to 1000000 keeps targetFrames=200 and updates output_interval to 5000.
+    vm.formParams = { ...vm.formParams, nsteps: 1000000 }
+    await flushPromises()
+    expect(vm.targetFrames).toBe(200)
+    expect(vm.formParams.output_interval).toBe(5000)
+    expect(vm.effectiveOutputInterval).toBe(5000)
+    expect(vm.estimatedSavedFrames).toBe(200)
+
+    // Reset restores default nsteps, output_interval, and targetFrames.
+    vm.resetForm()
+    await flushPromises()
+    expect(vm.formParams.nsteps).toBe(2500)
+    expect(vm.formParams.output_interval).toBe(500)
+    expect(vm.targetFrames).toBe(5)
+  })
+
+  it('derives targetFrames from restored parameter memory and supports legacy trajectory_stride key', async () => {
+    model.schema = {
+      type: 'object',
+      required: ['nsteps'],
+      properties: {
+        nsteps: { type: 'integer', default: 2500 },
+        dt: { type: 'number', default: 0.002 },
+        trajectory_stride: { type: 'integer', default: 500 }
+      }
+    }
+    localStorage.setItem(memoryKey, JSON.stringify({ v: 1, params: { nsteps: 500000, trajectory_stride: 2500 } }))
+    nav.query = { project_id: 'p1', structure_id: 's1' }
+
+    const wrapper = makeWrapper()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as MdSubmitVm
+
+    expect(vm.targetFrames).toBe(200)
+    await wrapper.get('[data-testid="md-advanced-params-header"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="model-parameter-trajectory_stride"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="md-target-frames-input"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="md-duration-preset-short"]').trigger('click')
+    await flushPromises()
+    expect(vm.formParams.trajectory_stride).toBe(5000)
+    expect(vm.targetFrames).toBe(100)
   })
 
   it('auto-expands advanced parameters if validation fails on an advanced field', async () => {

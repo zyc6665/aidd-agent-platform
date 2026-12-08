@@ -262,6 +262,35 @@
                 :disabled="submitting"
               />
 
+              <a-form-item
+                v-if="outputIntervalKey"
+                :label="t('md.submit.targetFramesLabel')"
+                class="md-submit__target-frames"
+                data-testid="md-target-frames-item"
+              >
+                <div class="md-submit__target-frames-row">
+                  <a-input-number
+                    :value="targetFrames"
+                    :min="TARGET_FRAMES_MIN"
+                    :max="TARGET_FRAMES_MAX"
+                    :precision="0"
+                    :step="10"
+                    :disabled="submitting"
+                    class="md-submit__target-frames-input"
+                    data-testid="md-target-frames-input"
+                    @update:value="handleTargetFramesChange"
+                  />
+                  <span class="md-submit__target-frames-hint" data-testid="md-target-frames-hint">
+                    {{
+                      t('md.submit.targetFramesHint', {
+                        interval: effectiveOutputInterval,
+                        frames: estimatedSavedFrames
+                      })
+                    }}
+                  </span>
+                </div>
+              </a-form-item>
+
               <div class="md-submit__ion-options">
                 <a-form-item class="md-submit__ion-item">
                   <div class="md-submit__ion-row">
@@ -342,6 +371,7 @@
     buildDefaultValues,
     normalizeParameters,
     validateParameters,
+    type ParameterValue,
     type ParameterValues
   } from '@/domain/tools/parameterSchema'
   import { estimateMdRuntimeHours } from './analysis'
@@ -353,6 +383,10 @@
 
   const CORE_PARAM_ORDER = ['nsteps', 'temperature', 'force_field'] as const
   const CORE_PARAM_KEYS = new Set<string>(CORE_PARAM_ORDER)
+  const OUTPUT_INTERVAL_KEYS = new Set<string>(['output_interval', 'trajectory_stride'])
+  const TARGET_FRAMES_MIN = 1
+  const TARGET_FRAMES_MAX = 5000
+  const DEFAULT_TARGET_FRAMES = 5
 
   type DurationPresetKey = 'quick' | 'short' | 'standard' | 'custom'
   interface DurationPreset {
@@ -497,6 +531,9 @@
       required: schema.required?.filter(key => key in properties)
     }
   })
+  const outputIntervalKey = computed<'output_interval' | 'trajectory_stride' | null>(() =>
+    resolveOutputIntervalKey(parameterSchema.value)
+  )
   const advancedParameterSchema = computed<ToolSchema | null>(() => {
     const schema = parameterSchema.value
     if (!schema) return null
@@ -504,8 +541,9 @@
     let hasVisible = false
     for (const [key, prop] of Object.entries(schema.properties)) {
       if (CORE_PARAM_KEYS.has(key)) continue
-      properties[key] = prop
-      if (!prop.hidden) hasVisible = true
+      const effectiveProp = OUTPUT_INTERVAL_KEYS.has(key) ? { ...prop, hidden: true } : prop
+      properties[key] = effectiveProp
+      if (!effectiveProp.hidden) hasVisible = true
     }
     if (!hasVisible) return null
     return {
@@ -525,16 +563,72 @@
     set: (values: ParameterValues) => { params.value = values }
   })
   const advancedParamsOpen = ref<string[]>([])
+  const targetFrames = ref<number>(DEFAULT_TARGET_FRAMES)
+  let lastSyncedNsteps: ParameterValue = undefined
+
+  function resolveOutputIntervalKey(schema: ToolSchema | null): 'output_interval' | 'trajectory_stride' | null {
+    const props = schema?.properties
+    if (props?.output_interval && !props.output_interval.hidden) return 'output_interval'
+    if (props?.trajectory_stride && !props.trajectory_stride.hidden) return 'trajectory_stride'
+    return null
+  }
+
+  function computeOutputInterval(nsteps: number, frames: number, prop?: SchemaProperty): number {
+    const safeSteps = Number.isFinite(nsteps) && nsteps > 0 ? nsteps : 1
+    const safeFrames = Number.isFinite(frames) && frames > 0 ? frames : 1
+    let interval = Math.max(1, Math.round(safeSteps / safeFrames))
+    if (typeof prop?.minimum === 'number' && Number.isFinite(prop.minimum)) {
+      interval = Math.max(prop.minimum, interval)
+    }
+    if (typeof prop?.maximum === 'number' && Number.isFinite(prop.maximum)) {
+      interval = Math.min(prop.maximum, interval)
+    }
+    return interval
+  }
+
+  function deriveTargetFrames(values: ParameterValues, schema: ToolSchema | null): number {
+    const key = resolveOutputIntervalKey(schema)
+    if (!key) return DEFAULT_TARGET_FRAMES
+    const nsteps = Number(values.nsteps ?? schema?.properties.nsteps?.default)
+    const interval = Number(values[key] ?? schema?.properties[key]?.default)
+    if (!Number.isFinite(nsteps) || nsteps <= 0 || !Number.isFinite(interval) || interval <= 0) {
+      return DEFAULT_TARGET_FRAMES
+    }
+    return Math.max(TARGET_FRAMES_MIN, Math.min(TARGET_FRAMES_MAX, Math.round(nsteps / interval)))
+  }
 
   const hasNstepsParam = computed(() => {
     const prop = parameterSchema.value?.properties.nsteps
     return Boolean(prop && !prop.hidden)
   })
 
+  const effectiveNsteps = computed(() => {
+    const raw = formParams.value.nsteps ?? parameterSchema.value?.properties.nsteps?.default ?? 0
+    const num = Number(raw)
+    return Number.isFinite(num) && num > 0 ? num : 0
+  })
+
   const effectiveDtPs = computed(() => {
     const raw = formParams.value.dt ?? parameterSchema.value?.properties.dt?.default ?? 0.002
     const num = Number(raw)
     return Number.isFinite(num) && num > 0 ? num : 0.002
+  })
+
+  const effectiveOutputInterval = computed(() => {
+    const key = outputIntervalKey.value
+    if (!key) return 1
+    const prop = parameterSchema.value?.properties[key]
+    const raw = formParams.value[key] ?? prop?.default
+    const num = Number(raw)
+    if (Number.isFinite(num) && num >= 1) return Math.round(num)
+    return computeOutputInterval(effectiveNsteps.value, targetFrames.value, prop)
+  })
+
+  const estimatedSavedFrames = computed(() => {
+    const steps = effectiveNsteps.value
+    const interval = effectiveOutputInterval.value
+    if (steps <= 0 || interval <= 0) return targetFrames.value
+    return Math.max(1, Math.round(steps / interval))
   })
 
   const durationPs = computed(() => {
@@ -574,11 +668,55 @@
       ...formParams.value,
       nsteps
     }
-    if (parameterSchema.value?.properties.trajectory_stride) {
-      next.trajectory_stride = Math.max(1, Math.round(nsteps / preset.targetFrames))
+    const key = outputIntervalKey.value
+    if (key) {
+      const prop = parameterSchema.value?.properties[key]
+      next[key] = computeOutputInterval(nsteps, preset.targetFrames, prop)
+      targetFrames.value = preset.targetFrames
     }
+    lastSyncedNsteps = nsteps
     formParams.value = next
   }
+
+  function handleTargetFramesChange(value: number | string | null | undefined): void {
+    if (value === null || value === '' || value === undefined) return
+    const parsed = Number(value)
+    if (!Number.isFinite(parsed)) return
+    const clamped = Math.max(TARGET_FRAMES_MIN, Math.min(TARGET_FRAMES_MAX, Math.round(parsed)))
+    targetFrames.value = clamped
+    const key = outputIntervalKey.value
+    if (!key) return
+    const nsteps = effectiveNsteps.value
+    if (nsteps <= 0) return
+    const prop = parameterSchema.value?.properties[key]
+    const nextInterval = computeOutputInterval(nsteps, clamped, prop)
+    if (formParams.value[key] !== nextInterval) {
+      formParams.value = {
+        ...formParams.value,
+        [key]: nextInterval
+      }
+    }
+  }
+
+  watch(
+    () => formParams.value.nsteps,
+    newVal => {
+      if (newVal === lastSyncedNsteps) return
+      lastSyncedNsteps = newVal
+      const key = outputIntervalKey.value
+      if (!key) return
+      const nsteps = Number(newVal)
+      if (!Number.isFinite(nsteps) || nsteps <= 0) return
+      const prop = parameterSchema.value?.properties[key]
+      const nextInterval = computeOutputInterval(nsteps, targetFrames.value, prop)
+      if (formParams.value[key] !== nextInterval) {
+        formParams.value = {
+          ...formParams.value,
+          [key]: nextInterval
+        }
+      }
+    }
+  )
 
   const advancedSummaryText = computed(() => {
     const parts: string[] = []
@@ -599,6 +737,9 @@
     const device = values.device ?? props?.device?.default
     if (device !== undefined && device !== null && device !== '') {
       parts.push(String(device))
+    }
+    if (outputIntervalKey.value) {
+      parts.push(t('md.submit.targetFramesSummary', { frames: estimatedSavedFrames.value }))
     }
     if (form.keepStructuralIons) {
       parts.push('CA/MG/ZN')
@@ -1074,6 +1215,8 @@
     resetLigandArtifacts()
     clearLigand()
     params.value = buildDefaultValues(parameterSchema.value)
+    targetFrames.value = deriveTargetFrames(params.value, parameterSchema.value)
+    lastSyncedNsteps = params.value.nsteps
     targets.value = []
     proteins.value = []
     structures.value = []
@@ -1100,6 +1243,7 @@
     const validationErrors = validateParameters(schema, values)
     if (validationErrors.length > 0) {
       const advancedKeys = new Set(Object.keys(advancedParameterSchema.value?.properties ?? {}))
+      if (outputIntervalKey.value) advancedKeys.add(outputIntervalKey.value)
       const hasAdvancedError = validationErrors.some(err => {
         const separator = err.lastIndexOf(':')
         const key = separator >= 0 ? err.slice(0, separator) : err
@@ -1154,7 +1298,10 @@
   watch(
     parameterSchema,
     schema => {
-      params.value = schema ? parameterMemory.restore(schema).values : {}
+      const restored = schema ? parameterMemory.restore(schema).values : {}
+      params.value = restored
+      targetFrames.value = deriveTargetFrames(restored, schema)
+      lastSyncedNsteps = restored.nsteps
     },
     { immediate: true }
   )
@@ -1266,6 +1413,27 @@
     color: @text-color-light-secondary;
     font-size: @font-size-sm;
     font-weight: 400;
+  }
+
+  .md-submit__target-frames {
+    margin-top: @spacing-xs;
+    margin-bottom: @spacing-sm;
+  }
+
+  .md-submit__target-frames-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: @spacing-sm;
+  }
+
+  .md-submit__target-frames-input {
+    width: 140px;
+  }
+
+  .md-submit__target-frames-hint {
+    color: @text-color-light-secondary;
+    font-size: @font-size-sm;
   }
 
   .md-submit__ion-options {
