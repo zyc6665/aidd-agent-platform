@@ -38,7 +38,7 @@ from app.models.artifacts import (
 )
 from app.models.tasks import Task
 from app.models.users import User
-from app.schemas.artifacts import ArtifactMetadata
+from app.schemas.artifacts import ArtifactMetadata, ArtifactUpdate
 from app.services.artifacts import (
     create_artifact,
     create_artifact_version,
@@ -560,6 +560,43 @@ async def get_artifact(
         db, project_id=artifact.project_id, user_id=current_user.id
     )
     return success_response(data=artifact_data(artifact, include_versions=True))
+
+
+@router.patch("/artifacts/{artifact_id}", response_model=dict)
+async def update_artifact(
+    artifact_id: str,
+    data: ArtifactUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    artifact = await load_artifact(db, artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Artifact 不存在")
+    await require_project_role(
+        db,
+        project_id=artifact.project_id,
+        user=current_user,
+        allowed_roles={"owner", "editor", "runner"},
+    )
+    if not data.model_fields_set:
+        raise ValidationException("至少需要提供 name 或 description")
+    if "name" in data.model_fields_set:
+        name = (data.name or "").strip()
+        if not name:
+            raise ValidationException("Artifact 名称不能为空")
+        if len(name) > 255:
+            raise ValidationException("Artifact 名称长度不能超过 255 个字符")
+        artifact.name = name
+    if "description" in data.model_fields_set:
+        description = data.description
+        if isinstance(description, str):
+            description = description.strip() or None
+        artifact.description = description
+    await db.commit()
+    return success_response(
+        data=artifact_data(artifact, include_versions=True),
+        message="Artifact 已更新",
+    )
 
 
 @router.get("/artifacts/{artifact_id}/versions/{version_id}/download")

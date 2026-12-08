@@ -42,3 +42,17 @@ class ArtifactMetadata(BaseModel):
         if (self.standard_type is None) != (self.standard_version is None):
             raise ValueError("standard_type and standard_version must be provided together")
         return self
+
+
+class ArtifactUpdate(BaseModel):
+    """Partial update of an Artifact's mutable metadata.
+
+    Only ``name`` and ``description`` are editable here; versions, files and
+    lineage are immutable. Presence is checked via ``model_fields_set`` in the
+    route so that an explicitly supplied ``null`` differs from an omitted field.
+    """
+
+    name: str | None = None
+    description: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
