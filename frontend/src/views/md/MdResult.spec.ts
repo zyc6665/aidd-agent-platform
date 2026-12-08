@@ -74,6 +74,12 @@ const stubs = {
   'a-empty': true,
   'a-progress': true,
   'a-tag': { template: '<span><slot /></span>' },
+  'a-switch': {
+    props: ['checked', 'size'],
+    emits: ['update:checked'],
+    template:
+      '<input type="checkbox" :checked="checked" @change="$emit(\'update:checked\', !checked)" />',
+  },
   'a-table': true,
   'a-result': { template: '<div><slot /><slot name="extra" /></div>' },
 }
@@ -383,5 +389,46 @@ describe('MD result chart sampling', () => {
       occupancy: 1,
       min_distance_nm: 0.2783
     })
+  })
+
+  it('renders potential energy chart, residue occupancy chart, categorized timeline, and VdW toggle', async () => {
+    vi.mocked(fetchProtectedFileText).mockImplementation(async (url: string) => {
+      if (url.includes('analysis_csv')) {
+        return 'time_ps,rmsd_nm,rmsf_nm,rg_nm,temperature_k,potential_kj_mol\n0,0.0,0.0,1.5,300,-120000\n1,0.1,0.05,1.52,301,-119500\n'
+      }
+      if (url.includes('contacts_csv')) {
+        return [
+          'residue_chain,residue_seq,residue_icode,residue_name,interaction_type,occupancy,contact_frames,total_frames,min_distance_nm,mean_distance_nm',
+          'A,102,,GLN,hbond_donor,0.8333,5,6,0.275,0.298',
+          'A,102,,GLN,vdw_contact,1.0000,6,6,0.238,0.278',
+          'A,84,,LEU,hydrophobic,1.0000,6,6,0.424,0.438'
+        ].join('\n')
+      }
+      if (url.includes('interactions_json')) {
+        return JSON.stringify({
+          mode: 'protein_ligand',
+          engine: 'prolif',
+          summary: { total_interactions: 3, residue_count: 2 },
+          timeline: [
+            { frame: 0, time_ps: 0, total_contacts: 3, hbond_count: 1, hydrophobic_count: 1, salt_bridge_count: 0, other_count: 1 },
+            { frame: 1, time_ps: 1, total_contacts: 2, hbond_count: 1, hydrophobic_count: 1, salt_bridge_count: 0, other_count: 0 }
+          ]
+        })
+      }
+      return JSON.stringify({ movie_time_ps: [0, 1] })
+    })
+
+    const wrapper = await mountWithFiles([
+      'analysis_csv',
+      'contacts_csv',
+      'interactions_json',
+      'metadata_json',
+      'trajectory_movie_pdb'
+    ])
+
+    expect(wrapper.find('[data-testid="md-chart-potential-energy"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="md-interaction-residue-chart"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="md-interaction-timeline-chart"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="md-interaction-exclude-vdw"]').exists()).toBe(true)
   })
 })

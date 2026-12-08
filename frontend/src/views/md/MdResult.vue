@@ -55,6 +55,9 @@
         <a-col :xs="24" :lg="12"><a-card :bordered="false" :title="t('md.result.charts.temperature')" size="small">
           <md-echart v-if="temperatureOption" :option="temperatureOption" /><a-empty v-else :description="t('md.result.chartEmpty')" />
         </a-card></a-col>
+        <a-col v-if="potentialEnergyOption" :xs="24" :lg="24"><a-card :bordered="false" :title="t('md.result.charts.potentialEnergy')" size="small" data-testid="md-chart-potential-energy">
+          <md-echart :option="potentialEnergyOption" />
+        </a-card></a-col>
       </a-row>
       <a-row :gutter="16" class="md-result__grid">
         <a-col :xs="24" :lg="12"><a-card :bordered="false" :title="t('md.result.outputs')" size="small">
@@ -122,10 +125,52 @@
           :message="interactionsSummary.warnings.join('; ')"
         />
 
-        <div v-if="interactionTimelineOption" class="md-result__timeline">
-          <h4 class="md-result__subchart-title">{{ t('md.result.interactionsTimeline') }}</h4>
-          <md-echart :option="interactionTimelineOption" />
-        </div>
+        <a-row
+          v-if="residueOccupancyOption || interactionTimelineOption"
+          :gutter="16"
+          class="md-result__interaction-charts"
+        >
+          <a-col
+            v-if="residueOccupancyOption"
+            key="residue-occupancy"
+            :xs="24"
+            :xl="interactionTimelineOption ? 13 : 24"
+          >
+            <div class="md-result__subchart-header">
+              <h4 class="md-result__subchart-title">{{ t('md.result.interactionsResidueChart') }}</h4>
+              <label v-if="canToggleVdw" class="md-result__vdw-toggle">
+                <span>{{ t('md.result.interactionsExcludeVdw') }}</span>
+                <a-switch
+                  v-model:checked="excludeVdw"
+                  size="small"
+                  data-testid="md-interaction-exclude-vdw"
+                />
+              </label>
+            </div>
+            <md-echart
+              key="residue-occupancy-chart"
+              :option="residueOccupancyOption"
+              height="340px"
+              data-testid="md-interaction-residue-chart"
+            />
+          </a-col>
+          <a-col
+            v-if="interactionTimelineOption"
+            key="interaction-timeline"
+            :xs="24"
+            :xl="residueOccupancyOption ? 11 : 24"
+          >
+            <div class="md-result__subchart-header">
+              <h4 class="md-result__subchart-title">{{ t('md.result.interactionsTimeline') }}</h4>
+            </div>
+            <md-echart
+              key="interaction-timeline-chart"
+              :option="interactionTimelineOption"
+              height="340px"
+              data-testid="md-interaction-timeline-chart"
+            />
+          </a-col>
+        </a-row>
 
         <a-table
           v-if="contactRows.length"
@@ -136,7 +181,15 @@
           size="small"
           class="md-result__contacts-table"
           data-testid="md-contacts-table"
-        />
+        >
+          <template #bodyCell="{ column, record }">
+            <template v-if="column.key === 'interaction_type'">
+              <a-tag :color="getInteractionTypeColor(record.interaction_type)">
+                {{ getInteractionTypeLabel(record.interaction_type, t) }}
+              </a-tag>
+            </template>
+          </template>
+        </a-table>
         <a-empty v-else :description="t('md.result.interactionsEmpty')" />
       </a-card>
     </template>
@@ -162,6 +215,13 @@
   import { openTaskEventStream } from '@/api/task-events'
   import { fetchProtectedFileText, triggerProtectedFileDownload } from '@/utils/protected-file-access'
   import { buildAnalysisRows, buildContactRows, buildRmsfRows, downsampleSeries, findOutputByStandardType } from './analysis'
+  import {
+    buildInteractionTimelineOption,
+    buildResidueOccupancyChartOption,
+    formatResidueLabel,
+    getInteractionTypeColor,
+    getInteractionTypeLabel
+  } from './interaction-charts'
   import { describeLigandResidue, describeSimulationType } from './simulation-type'
   import type { DescriptionSection } from '@/components/common/AppDescriptionList.vue'
   import type { ArtifactVersionFile, TypedArtifact } from '@/types/artifacts'
@@ -228,10 +288,7 @@
     {
       title: t('md.result.interactionsColumns.residue'),
       key: 'residue',
-      customRender: ({ record }: { record: MdContactRow }) => {
-        const chainPrefix = record.residue_chain ? `${record.residue_chain}:` : ''
-        return `${chainPrefix}${record.residue_name}${record.residue_seq}${record.residue_icode}`
-      }
+      customRender: ({ record }: { record: MdContactRow }) => formatResidueLabel(record)
     },
     { title: t('md.result.interactionsColumns.interactionType'), dataIndex: 'interaction_type', key: 'interaction_type' },
     {
@@ -269,24 +326,24 @@
     return `${row.residue_chain}:${row.residue_seq}${row.residue_icode}:${row.residue_name}:${row.interaction_type}`
   }
 
-  const interactionTimelineOption = computed<EChartsOption | null>(() => {
-    const timeline = interactionsSummary.value?.timeline ?? []
-    if (!timeline.length) return null
-    return {
-      grid: { left: 48, right: 16, top: 24, bottom: 36 },
-      tooltip: { trigger: 'axis' },
-      xAxis: { type: 'value', name: t('md.result.chartXAxis'), nameLocation: 'middle', nameGap: 24 },
-      yAxis: { type: 'value', name: 'Contacts', minInterval: 1 },
-      series: [
-        {
-          type: 'line',
-          smooth: true,
-          showSymbol: false,
-          data: timeline.map((pt) => [pt.time_ps, pt.total_contacts])
-        }
-      ]
-    }
+  const excludeVdw = ref(false)
+  const canToggleVdw = computed(() => {
+    const hasVdw = contactRows.value.some((row) => row.interaction_type === 'vdw_contact')
+    const hasNonVdw = contactRows.value.some((row) => row.interaction_type !== 'vdw_contact')
+    return hasVdw && hasNonVdw
   })
+
+  const residueOccupancyOption = computed<EChartsOption | null>(() =>
+    buildResidueOccupancyChartOption(contactRows.value, {
+      t,
+      maxResidues: 15,
+      includeVdw: !(canToggleVdw.value && excludeVdw.value)
+    })
+  )
+
+  const interactionTimelineOption = computed<EChartsOption | null>(() =>
+    buildInteractionTimelineOption(interactionsSummary.value?.timeline ?? [], { t })
+  )
   const status = computed(() => result.value?.status ?? task.value?.status ?? '')
   const isRunning = computed(() => ['running', 'pending', 'queued'].includes(status.value))
   const statusColor = computed(() => ({ success: 'green', running: 'blue', pending: 'blue', queued: 'blue', failure: 'red', canceled: 'orange' } as Record<string, string>)[status.value] ?? 'default')
@@ -319,6 +376,7 @@
   })
   const rgOption = computed(() => buildChartOption('rg_nm', 'Rg (nm)'))
   const temperatureOption = computed(() => buildChartOption('temperature_k', 'T (K)'))
+  const potentialEnergyOption = computed(() => buildChartOption('potential_kj_mol', 'E (kJ/mol)'))
 
   async function loadAnalysisAndMetadata(sequence: number): Promise<void> {
     analysisRows.value = []; rmsfRows.value = []; contactRows.value = []; interactionsSummary.value = null; metadata.value = {}; analysisLoadErrors.value = []
@@ -390,7 +448,7 @@
   async function handleExportMovie(): Promise<void> {
     await downloadRole('trajectory_movie_pdb')
   }
-  watch(taskId, () => { result.value = null; task.value = null; artifact.value = null; artifactVersionLoaded = null; analysisRows.value = []; rmsfRows.value = []; contactRows.value = []; interactionsSummary.value = null; metadata.value = {}; analysisLoadErrors.value = []; void reload() }, { immediate: true })
+  watch(taskId, () => { result.value = null; task.value = null; artifact.value = null; artifactVersionLoaded = null; analysisRows.value = []; rmsfRows.value = []; contactRows.value = []; interactionsSummary.value = null; metadata.value = {}; analysisLoadErrors.value = []; excludeVdw.value = false; void reload() }, { immediate: true })
   onMounted(() => { disposed = false })
   onBeforeUnmount(() => { disposed = true; requestSequence += 1; stopStream() })
   const overviewSections = computed<DescriptionSection[]>(() => [{ key: 'overview', fields: [
@@ -416,7 +474,9 @@
   .md-result__viewer-note { margin: @spacing-xs 0 0; color: @text-color-light-secondary; font-size: @font-size-xs; }
   .md-result__interactions { margin-top: @spacing-md; border-radius: @border-radius-lg; }
   .md-result__interaction-tags { display: flex; flex-wrap: wrap; gap: @spacing-xs; margin-bottom: @spacing-sm; }
-  .md-result__timeline { margin: @spacing-sm 0 @spacing-md; }
-  .md-result__subchart-title { margin: 0 0 @spacing-xs; font-size: @font-size-sm; font-weight: 600; }
+  .md-result__interaction-charts { margin: @spacing-sm 0 @spacing-md; }
+  .md-result__subchart-header { display: flex; align-items: center; justify-content: space-between; gap: @spacing-sm; margin-bottom: @spacing-xs; min-height: 24px; }
+  .md-result__subchart-title { margin: 0; font-size: @font-size-sm; font-weight: 600; }
+  .md-result__vdw-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: @font-size-xs; color: @text-color-light-secondary; cursor: pointer; }
   .md-result__contacts-table { margin-top: @spacing-sm; }
 </style>

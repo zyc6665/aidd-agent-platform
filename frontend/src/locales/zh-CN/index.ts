@@ -3246,7 +3246,29 @@ export default {
       downloadInteractions: '下载相互作用详情 (JSON)',
       interactionsTitle: '蛋白-小分子相互作用分析',
       interactionsEmpty: '暂无相互作用接触记录',
-      interactionsTimeline: '相互作用随时间变化',
+      interactionsResidueChart: '关键残基相互作用占据率（Top 15）',
+      interactionsTimeline: '相互作用随时间变化（按类型）',
+      interactionsExcludeVdw: '隐藏 VdW 接触',
+      interactionsOccupancyAxis: '占据率',
+      interactionsContactsAxis: '接触数',
+      interactionTypes: {
+        hbond_donor: '氢键供体',
+        hbond_acceptor: '氢键受体',
+        salt_bridge: '盐桥',
+        water_bridge: '水桥',
+        hydrophobic: '疏水作用',
+        pi_stacking: 'π-π 堆积',
+        cation_pi: '阳离子-π',
+        halogen: '卤键',
+        vdw_contact: '范德华接触'
+      },
+      interactionTimelineSeries: {
+        hbond: '氢键',
+        saltBridge: '盐桥',
+        hydrophobic: '疏水',
+        other: '其他 / VdW',
+        total: '总接触数'
+      },
       interactionsSummaryMode: '模式：{mode}',
       interactionsSummaryEngine: '引擎：{engine}',
       interactionsSummaryTotal: '接触条数：{count}',
@@ -3272,7 +3294,8 @@ export default {
         rmsd: 'RMSD',
         rmsf: 'RMSF',
         rg: '回转半径 Rg',
-        temperature: '温度'
+        temperature: '温度',
+        potentialEnergy: '体系势能'
       },
       chartXAxis: '时间 (ps)',
       chartResidueAxis: '残基序号',

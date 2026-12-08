@@ -3271,7 +3271,29 @@ export default {
       downloadInteractions: 'Download interaction summary (JSON)',
       interactionsTitle: 'Protein-Ligand Interaction Analysis',
       interactionsEmpty: 'No interaction contacts detected',
-      interactionsTimeline: 'Interactions over simulation time',
+      interactionsResidueChart: 'Key Residue Interaction Fraction (Top 15)',
+      interactionsTimeline: 'Interactions Over Time (By Type)',
+      interactionsExcludeVdw: 'Hide VdW contacts',
+      interactionsOccupancyAxis: 'Occupancy',
+      interactionsContactsAxis: 'Contacts',
+      interactionTypes: {
+        hbond_donor: 'H-Bond Donor',
+        hbond_acceptor: 'H-Bond Acceptor',
+        salt_bridge: 'Salt Bridge',
+        water_bridge: 'Water Bridge',
+        hydrophobic: 'Hydrophobic',
+        pi_stacking: 'π-π Stacking',
+        cation_pi: 'Cation-π',
+        halogen: 'Halogen Bond',
+        vdw_contact: 'VdW Contact'
+      },
+      interactionTimelineSeries: {
+        hbond: 'H-Bond',
+        saltBridge: 'Salt Bridge',
+        hydrophobic: 'Hydrophobic',
+        other: 'Other / VdW',
+        total: 'Total Contacts'
+      },
       interactionsSummaryMode: 'Mode: {mode}',
       interactionsSummaryEngine: 'Engine: {engine}',
       interactionsSummaryTotal: 'Contacts: {count}',
@@ -3297,7 +3319,8 @@ export default {
         rmsd: 'RMSD',
         rmsf: 'RMSF',
         rg: 'Radius of gyration (Rg)',
-        temperature: 'Temperature'
+        temperature: 'Temperature',
+        potentialEnergy: 'Potential Energy'
       },
       chartXAxis: 'Time (ps)',
       chartResidueAxis: 'Residue index',
