@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy import select, func
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import selectinload
 from typing import Any, AsyncIterator, Optional
 
@@ -15,6 +16,7 @@ from app.models.files import File as FileModel
 from app.models.users import User
 from app.models.tools import Tool, ToolVersion
 from app.models.tasks import Task, TaskLog, TaskStatus
+from app.models.prediction_results import PredictionResult
 from app.tasks.attempts import (
     get_execution_attempt_id,
     is_task_cancellation_pending,
@@ -993,6 +995,11 @@ async def delete_task(
             return success_response(message="运行中任务已发起取消，记录保留")
     else:
         await release_task_resource_reservation(task, reason="task_deleted")
+    # 预测结果按 task_id 外键挂在任务上，数据库层没有 ON DELETE CASCADE，
+    # 必须先清掉引用行，否则删任务会被外键阻断（或留下悬空指标）。
+    await db.execute(
+        sa_delete(PredictionResult).where(PredictionResult.task_id == task_id)
+    )
     await db.delete(task)
     await db.commit()
 

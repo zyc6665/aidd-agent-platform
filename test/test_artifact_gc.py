@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.common.time import utcnow
 from app.database.base import Base
+from app.models.activities import ImportBatch
 from app.models.artifacts import Artifact, ArtifactVersion, ArtifactVersionFile
 from app.models.files import File
 from app.models.projects import Organization, Project
@@ -231,6 +232,245 @@ async def test_collect_keeps_tool_output_referenced_by_task(
     assert removed == 0
     assert deleted == []
     assert await gc_db.scalar(select(File).where(File.id == output.id)) is not None
+
+
+@pytest.mark.asyncio
+async def test_collect_keeps_tool_output_referenced_by_import_batch(
+    gc_db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """回归：``ImportBatch.file_id`` 引用的 tool_output 不能被 GC 回收。
+
+    外键只能拦住删行，而 GC 是先删对象字节再删行；一旦漏检，批次追溯链会
+    指向一个已被清空的文件。必须在删对象之前按 ``ImportBatch.file_id`` 跳过。
+    """
+    from app.services import artifact_gc
+
+    user, project = await _seed_project(gc_db)
+    old = utcnow() - timedelta(days=40)
+    output = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="import-batch-referenced.bin",
+        created_at=old,
+        source_type="tool_output",
+    )
+    gc_db.add(output)
+    await gc_db.flush()
+    gc_db.add(
+        ImportBatch(
+            project_id=project.id,
+            file_id=output.id,
+            batch_no="gc-batch-1",
+            business_type="ACTIVITY",
+            status="SUCCEEDED",
+        )
+    )
+    await gc_db.commit()
+
+    deleted: list[str] = []
+
+    async def fake_delete(record, storage_backend=None):
+        deleted.append(record.storage_path)
+
+    monkeypatch.setattr(artifact_gc, "delete_stored_content", fake_delete)
+
+    removed = await artifact_gc.collect_orphan_files(gc_db, retention_days=30)
+
+    assert removed == 0
+    assert deleted == []
+    assert await gc_db.scalar(select(File).where(File.id == output.id)) is not None
+
+
+@pytest.mark.asyncio
+async def test_collect_rechecks_reference_under_file_lock_before_deleting_blob(
+    gc_db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """回归：初次候选快照之后新增的 ``ImportBatch`` 引用必须被锁内复核拦截。
+
+    模拟 GC 初次 ``_referenced_file_ids`` 查询之后、真正删对象之前，另一个
+    事务插入引用 ``file_id`` 的导入批次；锁住 File 行后的第二次复核必须看到
+    新引用并跳过，绝不能先删对象字节。
+    """
+    from app.services import artifact_gc
+
+    user, project = await _seed_project(gc_db)
+    old = utcnow() - timedelta(days=40)
+    output = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="race-referenced.bin",
+        created_at=old,
+        source_type="tool_output",
+    )
+    gc_db.add(output)
+    await gc_db.commit()
+    output_id = output.id
+
+    original = artifact_gc._referenced_file_ids
+    calls = {"count": 0}
+
+    async def racing_reference_check(db, file_ids):
+        result = await original(db, file_ids)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            # 初次快照返回后、锁内复核前，另一个事务已插入批次引用。
+            db.add(
+                ImportBatch(
+                    project_id=project.id,
+                    file_id=output_id,
+                    batch_no="race-batch-1",
+                    business_type="ACTIVITY",
+                    status="SUCCEEDED",
+                )
+            )
+            await db.flush()
+            return result
+        return await original(db, file_ids)
+
+    deleted: list[str] = []
+
+    async def fake_delete(record, storage_backend=None):
+        deleted.append(record.storage_path)
+
+    monkeypatch.setattr(artifact_gc, "_referenced_file_ids", racing_reference_check)
+    monkeypatch.setattr(artifact_gc, "delete_stored_content", fake_delete)
+
+    removed = await artifact_gc.collect_orphan_files(gc_db, retention_days=30)
+
+    assert calls["count"] >= 2, "删除前必须再做一次锁内引用复核"
+    assert removed == 0
+    assert deleted == []
+    assert await gc_db.scalar(select(File).where(File.id == output_id)) is not None
+
+
+@pytest.mark.asyncio
+async def test_collect_reclaims_soft_deleted_files_without_starving_batch(
+    gc_db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """回归：软删的过期 tool_output 不能被跳过，且不能占住 batch_size 名额。
+
+    候选查询本身不过滤 ``deleted_at``；若锁内复核把软删文件当成“已变化”跳过，
+    每轮都会反复选中同一条最老记录，``batch_size=1`` 时后面的可回收文件永远
+    轮不到。这里放两条软删记录 + 一条普通过期记录，逐轮验证回收顺序。
+    """
+    from app.services import artifact_gc
+
+    user, project = await _seed_project(gc_db)
+    now = utcnow()
+    old = now - timedelta(days=40)
+    soft_deleted_first = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="soft-deleted-first.bin",
+        created_at=old - timedelta(days=2),
+    )
+    soft_deleted_second = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="soft-deleted-second.bin",
+        created_at=old - timedelta(days=1),
+    )
+    later_eligible = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="later-eligible.bin",
+        created_at=old,
+    )
+    soft_deleted_first.deleted_at = now - timedelta(days=10)
+    soft_deleted_second.deleted_at = now - timedelta(days=5)
+    gc_db.add_all([soft_deleted_first, soft_deleted_second, later_eligible])
+    await gc_db.commit()
+
+    deleted: list[str] = []
+
+    async def fake_delete(record, storage_backend=None):
+        deleted.append(record.filename)
+
+    monkeypatch.setattr(artifact_gc, "delete_stored_content", fake_delete)
+
+    removed_counts = [
+        await artifact_gc.collect_orphan_files(
+            gc_db,
+            retention_days=30,
+            batch_size=1,
+            now=now,
+        )
+        for _ in range(4)
+    ]
+
+    assert removed_counts == [1, 1, 1, 0]
+    assert deleted == [
+        "soft-deleted-first.bin",
+        "soft-deleted-second.bin",
+        "later-eligible.bin",
+    ]
+    assert (await gc_db.execute(select(File))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_collect_batch_skips_import_reference_before_limit(
+    gc_db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """回归：已知引用必须在 ``LIMIT`` 前排除，不能饿死后面的可回收文件。
+
+    最老的过期 tool_output 仍被 ``ImportBatch.file_id`` 引用；若候选查询先取
+    ``batch_size=1`` 再在 Python 里跳过它，每轮都会重复选中同一条，较新的
+    无引用文件永远轮不到。候选查询必须在 LIMIT 前按引用来源过滤。
+    """
+    from app.services import artifact_gc
+
+    user, project = await _seed_project(gc_db)
+    old = utcnow() - timedelta(days=40)
+    retained = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="import-linked-oldest.bin",
+        created_at=old - timedelta(days=2),
+    )
+    eligible = _file(
+        project_id=project.id,
+        owner_id=user.id,
+        name="newer-eligible.bin",
+        created_at=old - timedelta(days=1),
+    )
+    gc_db.add_all([retained, eligible])
+    await gc_db.flush()
+    gc_db.add(
+        ImportBatch(
+            project_id=project.id,
+            file_id=retained.id,
+            batch_no="gc-starvation-batch",
+            business_type="ACTIVITY",
+            status="SUCCEEDED",
+        )
+    )
+    await gc_db.commit()
+
+    deleted: list[str] = []
+
+    async def fake_delete(record, storage_backend=None):
+        deleted.append(record.filename)
+
+    monkeypatch.setattr(artifact_gc, "delete_stored_content", fake_delete)
+
+    first_removed = await artifact_gc.collect_orphan_files(
+        gc_db, retention_days=30, batch_size=1
+    )
+    assert first_removed == 1
+    assert deleted == ["newer-eligible.bin"]
+    assert await gc_db.scalar(select(File).where(File.id == retained.id)) is not None
+    assert await gc_db.scalar(select(File).where(File.id == eligible.id)) is None
+
+    # 保留的旧文件仍被引用，后续轮次也不能被删；可回收文件已清空。
+    second_removed = await artifact_gc.collect_orphan_files(
+        gc_db, retention_days=30, batch_size=1
+    )
+    assert second_removed == 0
+    assert deleted == ["newer-eligible.bin"]
 
 
 @pytest.mark.asyncio

@@ -91,6 +91,9 @@ class AuditLog(Base, UUIDMixin):
         # 只有单列 action 索引时数据库要回表再排一遍（12 万行实测 51.07ms）；
         # 复合后顺序扫描取前 50 行即止（0.69ms）。见 docs/20 §1/§4.1。
         Index("ix_audit_logs_action_created", "action", "created_at"),
+        # 项目维度审计：按项目筛选 + 按时间倒序翻页走同一条复合索引。
+        # ``audit_logs`` 的索引预算 ≤7（见 test_index_governance.py），这是最后一个。
+        Index("ix_audit_logs_project_created", "project_id", "created_at"),
     )
 
     actor = Column(String(64), nullable=False)
@@ -99,6 +102,8 @@ class AuditLog(Base, UUIDMixin):
     result = Column(String(16), nullable=False, default="SUCCESS")
     resource_type = Column(String(64), nullable=True)
     resource_id = Column(String(64), nullable=True, index=True)
+    # 项目维度（可空）：审计事件能确认归属项目时写入，便于按项目回溯。
+    project_id = Column(String(40), nullable=True)
     resource_name = Column(String(255), nullable=True)
     detail = Column(JSON, nullable=False, default=dict)
     ip = Column(String(64), nullable=True)

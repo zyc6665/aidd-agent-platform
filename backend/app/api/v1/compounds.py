@@ -37,6 +37,7 @@ from app.models.compounds import (
     CandidateSetItem,
     Compound,
 )
+from app.models.project_data_grants import COMPOUND_REF_SOURCE_MANUAL
 from app.models.files import File as FileModel
 from app.models.projects import Project
 from app.models.users import User
@@ -51,6 +52,7 @@ from app.schemas.compounds import (
     CompoundImportRequest,
 )
 from app.services import domain_compounds
+from app.services import project_data_grants as project_data_grants_service
 from app.services.audit_exports import record_export
 from app.services.project_access import load_project_membership, require_project_role
 
@@ -107,13 +109,15 @@ async def list_project_compounds(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """化合物的项目视图：只列本项目候选物引用到的分子（docs/06 P-12 数据资产 Tab）。"""
-    await load_project_membership(db, project_id=project_id, user_id=current_user.id)
+    """化合物的项目视图：候选物引用、项目引用与有效授权三者的并集。
 
-    referenced = select(Candidate.compound_id).where(
-        Candidate.project_id == project_id, Candidate.compound_id.is_not(None)
+    不再只按 ``candidates`` 反查（docs/06 P-12 数据资产 Tab）：导入 / 手工新增
+    的分子即使还没有候选物也应出现在项目里，其他项目通过 ``project_data_grant``
+    共享过来的分子对目标项目同样可见。``PRIVATE`` 引用仅引用所有者可见。
+    """
+    conditions = await project_data_grants_service.project_compound_visibility_conditions(
+        db, project_id=project_id, user=current_user
     )
-    conditions = [Compound.id.in_(referenced)]
     if keyword:
         pattern = like_pattern(keyword)
         conditions.append(
@@ -152,6 +156,13 @@ async def create_project_compound(
     )
     compound, created = await domain_compounds.upsert_compound(
         db, smiles=data.smiles, name=data.name, user=current_user
+    )
+    await domain_compounds.record_project_compound_ref(
+        db,
+        project_id=project_id,
+        compound_id=compound.id,
+        user=current_user,
+        source_type=COMPOUND_REF_SOURCE_MANUAL,
     )
     await db.commit()
     return success_response(
@@ -195,6 +206,7 @@ async def import_project_compounds(
         name_column=data.name_column,
         dedupe_strategy=data.dedupe_strategy,
         on_error=data.on_error,
+        source_id=record.id,
     )
     await db.commit()
     return success_response(
@@ -238,6 +250,11 @@ async def list_project_candidates(
             select(Compound).where(Compound.id.in_(compound_ids))
         )
         compounds = {item.id: item for item in compound_result.scalars().all()}
+        # 同项目里别人的 PRIVATE 引用对非管理员隐藏分子结构，候选物行本身保留。
+        hidden = await domain_compounds.hidden_compounds_for_user(
+            db, project_id=project_id, user=current_user
+        )
+        compounds = {cid: record for cid, record in compounds.items() if cid not in hidden}
 
     items = [
         domain_compounds.serialize_candidate(
@@ -411,6 +428,12 @@ async def get_candidate(
     await domain_compounds.require_candidate_read_access(
         db, candidate=candidate, user=current_user
     )
+    if compound is not None:
+        hidden = await domain_compounds.hidden_compounds_for_user(
+            db, project_id=str(candidate.project_id), user=current_user
+        )
+        if compound.id in hidden:
+            compound = None
     return success_response(
         data=domain_compounds.serialize_candidate(candidate, compound=compound)
     )
@@ -447,7 +470,10 @@ async def compare_candidates(
     """候选物并排比较（M3-FR-08，≤6 个）。``project_id`` 用于权限与归属校验。"""
     await load_project_membership(db, project_id=project_id, user_id=current_user.id)
     rows = await domain_compounds.compare_candidates(
-        db, project_id=project_id, candidate_ids=data.candidate_ids
+        db,
+        project_id=project_id,
+        candidate_ids=data.candidate_ids,
+        user=current_user,
     )
     return success_response(data={"items": rows, "count": len(rows)})
 
@@ -608,6 +634,12 @@ async def list_candidate_set_items(
                 select(Compound).where(Compound.id.in_(compound_ids))
             )
             compounds = {item.id: item for item in compound_result.scalars().all()}
+            # 与候选物列表同一口径：同项目里别人的 PRIVATE 引用对非管理员隐藏
+            # 分子结构，候选集项本身保留，只摘掉 compound 数据。
+            hidden = await domain_compounds.hidden_compounds_for_user(
+                db, project_id=str(candidate_set.project_id), user=current_user
+            )
+            compounds = {cid: record for cid, record in compounds.items() if cid not in hidden}
 
     payload = []
     for item in items:
@@ -691,6 +723,11 @@ async def export_candidate_set(
             select(Compound).where(Compound.id.in_(compound_ids))
         )
         compounds = {item.id: item for item in compound_result.scalars().all()}
+        # 导出同样受 PRIVATE 可见性约束：别人的私有分子不得经 CSV 带出。
+        hidden = await domain_compounds.hidden_compounds_for_user(
+            db, project_id=str(candidate_set.project_id), user=current_user
+        )
+        compounds = {cid: record for cid, record in compounds.items() if cid not in hidden}
 
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")

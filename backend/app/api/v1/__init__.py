@@ -3,6 +3,7 @@
 
 from fastapi import APIRouter
 from app.api.v1 import (
+    activities,
     admin_audit,
     artifacts,
     auth,
@@ -28,6 +29,10 @@ from app.api.v1 import (
     image_assets,
     datasets,
     data_versions,
+    data_resources,
+    exclusions,
+    prediction_results,
+    project_data_grants,
     project_quotas,
     uploads,
 )
@@ -74,3 +79,31 @@ api_router.include_router(project_quotas.router, prefix="/compute", tags=["项�
 api_router.include_router(uploads.router, tags=["分片上传"])
 api_router.include_router(image_assets.router, prefix="/admin/image-assets", tags=["管理员镜像资产"])
 api_router.include_router(admin_audit.router, prefix="/admin/audit-logs", tags=["管理员审计日志"])
+# 专业数据资源目录（DATA-04）：平台级 `/resources` + 项目级 `/projects/{id}/resources`。
+api_router.include_router(
+    data_resources.project_router, prefix="/projects", tags=["数据资源目录"]
+)
+api_router.include_router(
+    data_resources.router, prefix="/resources", tags=["数据资源目录"]
+)
+# 专利 / 既有分子排除清单（MOL-02-7 / G2）：项目级 `/projects/{id}/exclusion-lists`
+# + `/exclusion-lists/...` 清单、条目与相似性过滤。
+api_router.include_router(
+    exclusions.project_router, prefix="/projects", tags=["排除清单"]
+)
+api_router.include_router(exclusions.router, tags=["排除清单"])
+# 项目间数据授权与化合物项目引用（DATA-01-5 / G7）：项目级
+# `/projects/{id}/data-grants` 与 `/projects/{id}/compound-refs`。
+api_router.include_router(
+    project_data_grants.project_router, prefix="/projects", tags=["数据授权"]
+)
+# 预测结果（ADMET-05 / G3 / D-05 / D-08）：项目级
+# `/projects/{id}/prediction-results` 写入、查询与多指标筛查。
+api_router.include_router(
+    prediction_results.project_router, prefix="/projects", tags=["预测结果"]
+)
+# 活性数据与导入批次（DATA-02-3 / DATA-03-4）：项目级
+# `/projects/{id}/activities` 与 `/projects/{id}/import-batches`。
+api_router.include_router(
+    activities.project_router, prefix="/projects", tags=["活性数据"]
+)

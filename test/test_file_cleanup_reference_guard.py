@@ -26,6 +26,7 @@ from app.common.time import utcnow
 from app.database.base import Base
 from app.files.file_records import file_storage_path
 from app.files.lifecycle_manager import FileLifecycleManager
+from app.models.activities import ImportBatch
 from app.models.artifacts import Artifact, ArtifactVersion, ArtifactVersionFile
 from app.models.files import File, FileSourceType
 from app.models.projects import Organization, Project
@@ -125,6 +126,59 @@ async def test_expired_file_referenced_by_artifact_version_is_kept(db: AsyncSess
     result = await FileLifecycleManager(db).cleanup_expired_files()
 
     assert result.scanned == 1
+    assert result.skipped_referenced == 1
+    assert result.soft_deleted == 0
+    refreshed = await db.get(File, expired_id)
+    assert refreshed is not None
+    assert refreshed.deleted_at is None
+
+
+async def _seed_import_batch(db: AsyncSession, *, file_id: str) -> ImportBatch:
+    """创建一条引用 ``file_id`` 的导入批次（含最小项目父子链）。"""
+    user = User(
+        email="import-batch@example.com",
+        password_hash="hashed",
+        display_name="import-batch",
+        role=UserRole.USER.value,
+        status=UserStatus.ACTIVE.value,
+    )
+    organization = Organization(name="Import Batch Lab", slug="import-batch-lab")
+    db.add_all([user, organization])
+    await db.flush()
+    project = Project(
+        organization_id=organization.id,
+        created_by=user.id,
+        name="Import Batch Project",
+        status="active",
+    )
+    db.add(project)
+    await db.flush()
+    batch = ImportBatch(
+        project_id=project.id,
+        file_id=file_id,
+        batch_no="cleanup-batch-1",
+        business_type="ACTIVITY",
+        status="SUCCEEDED",
+    )
+    db.add(batch)
+    await db.flush()
+    return batch
+
+
+@pytest.mark.asyncio
+async def test_expired_file_referenced_by_import_batch_is_kept(
+    db: AsyncSession,
+) -> None:
+    """②c 被 ``ImportBatch.file_id``（外键）引用的过期文件不软删。"""
+    expired = _file("import-batch.bin")
+    db.add(expired)
+    await db.flush()
+    await _seed_import_batch(db, file_id=expired.id)
+    await db.commit()
+    expired_id = expired.id
+
+    result = await FileLifecycleManager(db).cleanup_expired_files()
+
     assert result.skipped_referenced == 1
     assert result.soft_deleted == 0
     refreshed = await db.get(File, expired_id)

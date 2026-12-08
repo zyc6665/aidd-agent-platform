@@ -71,6 +71,7 @@ def serialize_audit_log(row: AuditLog) -> dict[str, Any]:
         "resource_type": row.resource_type,
         "resource_id": row.resource_id,
         "resource_name": row.resource_name,
+        "project_id": row.project_id,
         "detail": row.detail or {},
         "ip": row.ip,
         "user_agent": row.user_agent,
@@ -86,6 +87,9 @@ async def list_audit_logs(
     result: str | None = Query(default=None, description="success/failure/denied/error"),
     resource_type: str | None = Query(default=None, description="资源类型，见 ResourceType"),
     resource_id: str | None = Query(default=None, description="资源 ID（精确匹配）"),
+    project_id: str | None = Query(
+        default=None, max_length=40, description="归属项目 ID（精确匹配）"
+    ),
     request_id: str | None = Query(default=None, description="请求 ID（精确匹配）"),
     start_time: datetime | None = Query(default=None, description="起始时间（含）"),
     end_time: datetime | None = Query(default=None, description="结束时间（含）"),
@@ -131,6 +135,8 @@ async def list_audit_logs(
         query = query.where(AuditLog.resource_type == resource_type)
     if resource_id:
         query = query.where(AuditLog.resource_id == resource_id)
+    if project_id:
+        query = query.where(AuditLog.project_id == project_id)
     if request_id:
         query = query.where(AuditLog.request_id == request_id)
     if start_time:

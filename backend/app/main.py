@@ -4,6 +4,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
+import math
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -200,13 +201,24 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ):
-    """请求体/参数校验失败统一为 422 信封（计划 §3.3）。"""
+    """请求体/参数校验失败统一为 422 信封（计划 §3.3）。
+
+    校验错误会回显原始输入值；当输入是 ``NaN`` / ``Infinity`` 时（例如把
+    ``metric_value`` 传成非有限数），Starlette 的 ``JSONResponse`` 用
+    ``allow_nan=False`` 序列化会直接抛错，把本该 422 的请求变成 500。
+    这里先把非有限浮点转成字符串，保证错误信封始终可序列化。
+    """
     return JSONResponse(
         status_code=422,
         content=error_response(
             message="请求参数校验失败",
             code=422,
-            detail=jsonable_encoder(exc.errors()),
+            detail=jsonable_encoder(
+                exc.errors(),
+                custom_encoder={
+                    float: lambda value: value if math.isfinite(value) else str(value)
+                },
+            ),
         ),
     )
 

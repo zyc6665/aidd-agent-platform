@@ -42,6 +42,11 @@ from app.models.idempotency import IdempotencyKey
 from app.models.versions import DataVersion
 from app.models.quotas import ProjectQuota
 from app.models.refresh_tokens import RefreshToken
+from app.models.data_resources import DataResource, DataResourceRef
+from app.models.exclusions import ExclusionItem, ExclusionList
+from app.models.project_data_grants import CompoundProjectRef, ProjectDataGrant
+from app.models.prediction_results import PredictionResult
+from app.models.activities import ActivityRecord, ImportBatch, ImportError
 
 __all__ = [
     "User",
@@ -68,4 +73,9 @@ __all__ = [
     "DataVersion",
     "ProjectQuota",
     "RefreshToken",
+    "DataResource", "DataResourceRef",
+    "ExclusionList", "ExclusionItem",
+    "ProjectDataGrant", "CompoundProjectRef",
+    "PredictionResult",
+    "ActivityRecord", "ImportBatch", "ImportError",
 ]

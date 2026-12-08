@@ -3,7 +3,7 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import delete as sa_delete
+from sqlalchemy import and_, delete as sa_delete
 from sqlalchemy import func, or_, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -23,8 +23,13 @@ from app.models.artifacts import (
     ArtifactVersion,
     ArtifactVersionFile,
 )
+from app.models.data_resources import REF_TYPE_PROJECT, DataResourceRef
+from app.models.activities import ActivityRecord, ImportBatch, ImportError
 from app.models.executions import ExecutionRecord
+from app.models.exclusions import ExclusionItem, ExclusionList
+from app.models.project_data_grants import CompoundProjectRef, ProjectDataGrant
 from app.models.files import File, FileAccessLog
+from app.models.prediction_results import PredictionResult
 from app.models.projects import Organization, Project, ProjectMember
 from app.models.quotas import ProjectQuota
 from app.models.statistics import FileStatistics
@@ -450,6 +455,63 @@ async def unarchive_project(
 
 
 async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> None:
+    # ``data_resource_ref.project_id`` 是 restrictive 外键（见迁移
+    # 20261207_01）：必须在删除 projects 行之前清掉关联，否则 PG 上会
+    # ForeignKeyViolation 回滚整个删除事务，且此前已执行的存储对象删除无法撤销。
+    # 兼容历史数据：项目级关联的 project_id 与 ref_id 都应指向该项目。
+    await db.execute(
+        sa_delete(DataResourceRef).where(
+            or_(
+                DataResourceRef.project_id == project_id,
+                and_(
+                    DataResourceRef.ref_type == REF_TYPE_PROJECT,
+                    DataResourceRef.ref_id == project_id,
+                ),
+            )
+        )
+    )
+    # 排除清单（MOL-02-7）：``exclusion_item`` 只有 ``exclusion_list_id`` 外键，
+    # 没有直接指向项目的列。先按项目取出清单 ID，再显式删子行、主行——SQLite
+    # 默认不强制外键，且仓库口径是删除路径显式清理而不是依赖 ON DELETE CASCADE。
+    # 本函数运行在 delete_project 已持有的 ``Project`` 行锁内，清单创建 / 条目
+    # 追加路径同样先锁同一个 projects 行，因此不会在清理之后又插回新行。
+    exclusion_list_ids = list(
+        (
+            await db.execute(
+                select(ExclusionList.exclusion_list_id).where(
+                    ExclusionList.project_id == project_id
+                )
+            )
+        ).scalars()
+    )
+    if exclusion_list_ids:
+        await db.execute(
+            sa_delete(ExclusionItem).where(
+                ExclusionItem.exclusion_list_id.in_(exclusion_list_ids)
+            )
+        )
+        await db.execute(
+            sa_delete(ExclusionList).where(
+                ExclusionList.exclusion_list_id.in_(exclusion_list_ids)
+            )
+        )
+    # 项目间数据授权与化合物项目引用（DATA-01-5）：两张表都有指向
+    # ``projects.id`` 的外键，必须在删除 projects 行之前显式清理，否则 PG 上
+    # ForeignKeyViolation 会让整个删除事务回滚（此前已执行的存储对象删除无法
+    # 撤销）。授权按源 / 目标任一方向命中；引用按项目归属删除。
+    await db.execute(
+        sa_delete(ProjectDataGrant).where(
+            or_(
+                ProjectDataGrant.source_project_id == project_id,
+                ProjectDataGrant.target_project_id == project_id,
+            )
+        )
+    )
+    await db.execute(
+        sa_delete(CompoundProjectRef).where(
+            CompoundProjectRef.project_id == project_id
+        )
+    )
     artifact_ids = list(
         (
             await db.execute(select(Artifact.id).where(Artifact.project_id == project_id))
@@ -511,6 +573,25 @@ async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> Non
         sa_delete(WorkflowDefinition).where(WorkflowDefinition.project_id == project_id)
     )
     await db.execute(sa_delete(ResearchBoard).where(ResearchBoard.project_id == project_id))
+    # 导入批次 / 活性数据（PR-2E / DATA-02-3 / DATA-03-4）必须先于文件清理：
+    # ``import_batch.file_id`` 外键指向 ``files``，``activity_record.dataset_id``
+    # 与 ``import_batch.dataset_id`` 指向 ``datasets``。三张表都没有 ON DELETE
+    # CASCADE（SQLite 默认还不强制外键），若先删文件 / 数据集，PG 上会直接
+    # ForeignKeyViolation 让整个删除事务回滚。按「错误 → 活性 → 批次」显式清理。
+    project_batch_ids = select(ImportBatch.import_batch_id).where(
+        ImportBatch.project_id == project_id
+    )
+    await db.execute(
+        sa_delete(ImportError).where(
+            ImportError.import_batch_id.in_(project_batch_ids)
+        )
+    )
+    await db.execute(
+        sa_delete(ActivityRecord).where(ActivityRecord.project_id == project_id)
+    )
+    await db.execute(
+        sa_delete(ImportBatch).where(ImportBatch.project_id == project_id)
+    )
     # 项目内的普通文件（USER_INPUT / system / SYSTEM / UPLOAD 等）不在 artifact_gc
     # 的回收范围内（它只回收 source_type='tool_output'），只把 project_id 置 NULL
     # 会让对象永久泄漏、files 行永久孤儿。因此先删存储对象再删行；删除是幂等的，
@@ -561,6 +642,15 @@ async def _delete_project_related_rows(db: AsyncSession, project_id: str) -> Non
             except Exception:  # noqa: BLE001 - 单个对象失败不阻塞项目删除
                 logger.warning("删除项目文件对象失败: %s", file_record.id, exc_info=True)
         await db.execute(sa_delete(File).where(File.id.in_(deletable_file_ids)))
+    # 预测结果（PR-2D / ADMET-05）：`prediction_result` 同时外键指向
+    # projects / tasks / candidates / targets。tasks 是 SET NULL 会存活，但
+    # candidates / targets 在本函数后面会被硬删——必须先按 project_id 清掉
+    # 预测结果，否则 PG 上 ForeignKeyViolation 会让整个删除事务回滚（此前已
+    # 执行的存储对象删除无法撤销）。写入路径同样先锁 projects 行，不会在清理
+    # 之后又插回新行。
+    await db.execute(
+        sa_delete(PredictionResult).where(PredictionResult.project_id == project_id)
+    )
     await delete_project_compound_rows(db, project_id=project_id)
     await delete_project_domain_rows(db, project_id=project_id)
     # 配额是项目的一等附属行，必须在删项目之前显式清掉：`project_quotas.project_id`
@@ -583,6 +673,20 @@ async def delete_project(
         user=current_user,
         allowed_roles={"owner"},
     )
+    # 先锁住 projects 行再清理：与 data_resources.create_ref 的项目级绑定
+    # 串行化（它也先锁同一个 projects 行）。否则并发 create_ref 可能恰好在
+    # ``_delete_project_related_rows`` 清完关联之后、最后 ``DELETE FROM
+    # projects`` 之前插入一行 ref：PG 上外键会让整个删除事务回滚，而此前的
+    # 对象存储删除已经执行、无法撤销，项目就变成「关联还在、对象没了」的
+    # 半删状态。行锁把窗口彻底关掉。
+    locked_project_id = await db.scalar(
+        select(Project.id)
+        .where(Project.id == project_id)
+        .with_for_update()
+    )
+    if locked_project_id is None:
+        # 权限校验之后被并发删除：等价于项目不存在。
+        raise HTTPException(status_code=404, detail="研究项目不存在")
     deleted_id = project.id
     # 删除不可逆，且删完 projects 行就 join 不到名字了：必须在删除前取快照。
     project_name = str(project.name)

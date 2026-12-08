@@ -63,6 +63,22 @@ def event_to_row(event: AuditEvent) -> dict[str, Any]:
     if event.extra:
         detail.update(event.extra)
 
+    # 项目维度直接落列（可空）：事件上下文（``changes`` / ``extra``）里带了
+    # ``project_id`` 就用它；项目自身的事件（``resource_type == project``）没有
+    # 单独传 project_id 时，资源本身就是项目，用 ``resource_id`` 兜底——否则
+    # 归档 / 删除项目这类最该按项目检索的事件反而落不进项目维度。
+    # ``detail`` 里仍保留原值，方便导出追溯包。
+    project_id = None
+    raw_project_id = detail.get("project_id")
+    if raw_project_id:
+        project_id = str(raw_project_id)
+    elif (
+        event.resource_type is not None
+        and getattr(event.resource_type, "value", None) == "project"
+        and event.resource_id
+    ):
+        project_id = str(event.resource_id)
+
     return {
         "id": event.id,
         "actor": event.user_email or event.user_id or "anonymous",
@@ -75,6 +91,7 @@ def event_to_row(event: AuditEvent) -> dict[str, Any]:
         "resource_type": _upper(event.resource_type.value) if event.resource_type else None,
         "resource_id": event.resource_id,
         "resource_name": event.resource_name,
+        "project_id": project_id,
         "detail": detail,
         "ip": event.client_ip,
         "user_agent": (event.user_agent or "")[:256] or None,

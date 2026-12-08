@@ -15,6 +15,7 @@ from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.time import utcnow
+from app.models.activities import ImportBatch
 from app.models.artifacts import ArtifactVersionFile
 from app.models.files import File, FileAccessLog
 from app.models.tasks import TaskInput, TaskOutput
@@ -51,11 +52,13 @@ async def collect_file_reference_sources(
 ) -> Dict[str, List[str]]:
     """返回每个 ``file_id`` 仍被哪些表引用。
 
-    覆盖四张表：``ArtifactVersionFile``、``TaskInput.file_ids``、
-    ``TaskOutput.file_ids`` 与 ``TaskInputSnapshot.file_id``。后三者无外键
-    （JSON 数组或裸 ``String(36)``），数据库拦不住删除。JSON 列先用
+    覆盖五张表：``ArtifactVersionFile``、``TaskInput.file_ids``、
+    ``TaskOutput.file_ids``、``TaskInputSnapshot.file_id`` 与
+    ``ImportBatch.file_id``。其中 ``TaskInput`` / ``TaskOutput`` 是 JSON 数组、
+    ``TaskInputSnapshot`` 是裸 ``String(36)``，数据库拦不住删除。JSON 列先用
     ``CAST(json AS TEXT) LIKE`` 预筛，再在 Python 里按数组成员精确判定，避免
-    ``file-1`` 误命中 ``file-10`` 之类的子串；快照列则直接按列等值查询。
+    ``file-1`` 误命中 ``file-10`` 之类的子串；快照列与导入批次列则直接按列
+    等值查询。
 
     每张表只发一条 SQL（O(1) 往返），不随文件数量线性增长。软删清理与显式
     删除共用同一份引用判定，避免两处规则漂移。
@@ -100,6 +103,17 @@ async def collect_file_reference_sources(
         key = str(file_id)
         if key in sources and "TaskInputSnapshot" not in sources[key]:
             sources[key].append("TaskInputSnapshot")
+
+    # 导入批次通过 ``import_batch.file_id`` 外键引用原始上传文件。单文件删除
+    # 与过期清理也走本函数：漏掉这张表会让仍被批次追溯链引用的文件被 409
+    # 守卫放行，或在过期清理中被软删，批次从此指向空壳。
+    batch_rows = await db.execute(
+        select(ImportBatch.file_id).where(ImportBatch.file_id.in_(file_ids))
+    )
+    for (file_id,) in batch_rows.all():
+        key = str(file_id)
+        if key in sources and "ImportBatch" not in sources[key]:
+            sources[key].append("ImportBatch")
 
     return sources
 
@@ -327,7 +341,8 @@ class FileLifecycleManager:
         跳过规则：
 
         * 仍被 ``ArtifactVersionFile`` / ``TaskInput.file_ids`` /
-          ``TaskOutput.file_ids`` 任一引用 → 跳过（计入 ``skipped_referenced``）；
+          ``TaskOutput.file_ids`` / ``TaskInputSnapshot.file_id`` /
+          ``ImportBatch.file_id`` 任一引用 → 跳过（计入 ``skipped_referenced``）；
         * ``is_permanent=True`` → 跳过（计入 ``skipped_permanent``）；
         * 已 ``deleted_at`` → 跳过（幂等；不计入任何计数器）。
 

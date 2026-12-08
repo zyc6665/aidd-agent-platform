@@ -29,6 +29,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.auth.dependencies import get_current_user  # noqa: E402
 from app.database.base import Base  # noqa: E402
 from app.database.session import get_db  # noqa: E402
+from app.files.content import read_file_bytes  # noqa: E402
 from app.files.writer import store_file_bytes  # noqa: E402
 from app.logging.audit import AuditAction, ResourceType, get_audit_logger  # noqa: E402
 from app.main import app  # noqa: E402
@@ -40,6 +41,8 @@ from app.models.compounds import (  # noqa: E402
     MoleculeFingerprint,
 )
 from app.models.files import FileSourceType  # noqa: E402
+from app.models.files import File as FileModel  # noqa: E402
+from app.models.project_data_grants import CompoundProjectRef  # noqa: E402
 from app.models.projects import Organization, Project, ProjectMember  # noqa: E402
 from app.models.users import User, UserRole, UserStatus  # noqa: E402
 
@@ -750,6 +753,74 @@ async def test_export_set_returns_csv(
         header = content.splitlines()[0]
         assert "inchikey" in header
         assert "LFQSCWFLJHTTHZ-UHFFFAOYSA-N" in content
+
+
+@pytest.mark.asyncio
+async def test_set_items_hide_foreign_private_molecules(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project: Project,
+    users: dict[str, User],
+):
+    """候选集列表与 CSV 导出同样受 PRIVATE 可见性约束。"""
+    candidate = await _create_candidate(api_client, project.id, smiles="CCO")
+    inchikey = candidate["compound"]["inchikey"]
+    candidate_set = await _create_set(api_client, project.id)
+    await api_client.post(
+        f"/api/v1/candidate-sets/{candidate_set['id']}/items",
+        headers=_headers(OWNER),
+        json={"candidate_ids": [candidate["id"]]},
+    )
+    # 候选物创建时已自动登记一条 PROJECT 引用，这里改为别人的 PRIVATE 引用。
+    ref = (
+        await db_session.execute(
+            select(CompoundProjectRef).where(
+                CompoundProjectRef.project_id == project.id,
+                CompoundProjectRef.compound_id == candidate["compound_id"],
+            )
+        )
+    ).scalar_one()
+    ref.owner_user_id = users[OWNER].id
+    ref.visibility = "PRIVATE"
+    await db_session.commit()
+    # 非管理员：候选集项保留，分子结构摘掉。
+    viewer_listing = await api_client.get(
+        f"/api/v1/candidate-sets/{candidate_set['id']}/items",
+        headers=_headers(VIEWER),
+    )
+    assert viewer_listing.status_code == 200, viewer_listing.text
+    viewer_item = viewer_listing.json()["data"]["items"][0]
+    assert viewer_item["candidate_id"] == candidate["id"]
+    assert viewer_item["candidate"]["compound"] is None
+
+    # PRIVATE 引用所有者本人仍然能看到分子结构。
+    owner_listing = await api_client.get(
+        f"/api/v1/candidate-sets/{candidate_set['id']}/items",
+        headers=_headers(OWNER),
+    )
+    assert (
+        owner_listing.json()["data"]["items"][0]["candidate"]["compound"]["inchikey"]
+        == inchikey
+    )
+
+    # 导出走同一条可见性口径：别人的私有分子不得经 CSV 带出。
+    exported = await api_client.post(
+        f"/api/v1/candidate-sets/{candidate_set['id']}:export",
+        headers=_headers(VIEWER),
+    )
+    assert exported.status_code == 200, exported.text
+    data = exported.json()["data"]
+    assert data["row_count"] == 1
+    content = data.get("content")
+    if content is None:
+        # 落盘成功时给下载链接；直接回读本地存储里的文件内容。
+        assert data["file_id"]
+        file_record = await db_session.get(FileModel, data["file_id"])
+        assert file_record is not None
+        content = (await read_file_bytes(file_record)).decode("utf-8")
+    assert content
+    assert inchikey not in content
+    assert "CCO" not in content
 
 
 @pytest.mark.asyncio

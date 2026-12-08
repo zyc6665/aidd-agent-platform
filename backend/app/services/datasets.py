@@ -13,12 +13,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.common.exceptions import NotFoundException, ValidationException
 from app.files.file_records import is_file_usable
+from app.models.activities import ActivityRecord, ImportBatch
 from app.models.files import File as FileModel
 from app.models.uploads import DATASET_TYPES, DataFile, Dataset
 from app.models.users import User
@@ -266,7 +267,21 @@ async def delete_dataset(db: AsyncSession, *, dataset: Dataset) -> None:
 
     只删登记与 ``data_files`` 子行，**不删底层文件**——同一个文件可能被多个数据集
     或候选物引用，删文件会让追溯链指向空洞（files 的回收由生命周期任务负责）。
+
+    ``activity_record`` / ``import_batch`` 通过 ``dataset_id`` 引用本数据集：
+    数据集被删后实测活性与导入批次仍然成立，只是失去「来自哪个数据集」的指针，
+    因此先置空外键再删登记行，避免外键阻断（SQLite 默认不强制外键，PG 会）。
     """
+    await db.execute(
+        sa_update(ActivityRecord)
+        .where(ActivityRecord.dataset_id == dataset.id)
+        .values(dataset_id=None)
+    )
+    await db.execute(
+        sa_update(ImportBatch)
+        .where(ImportBatch.dataset_id == dataset.id)
+        .values(dataset_id=None)
+    )
     await db.delete(dataset)
     await db.commit()
 

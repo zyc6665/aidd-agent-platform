@@ -15,6 +15,7 @@ RDKit 是 ``backend/requirements.txt`` 的硬依赖（``rdkit==2024.9.6``），�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +25,12 @@ from app.common.exceptions import ValidationException
 ECFP4_BITS = 2048
 #: ECFP4 半径（Morgan 算法的 radius=2）。
 ECFP4_RADIUS = 2
+
+#: MolBlock counts 行：标题行里出现 ``V2000`` / ``V3000`` 字样不算。
+_COUNTS_LINE_V2000 = re.compile(r"^\s*\d+\s+\d+.*V2000\s*$")
+_COUNTS_LINE_V3000 = re.compile(
+    r"^\s*0\s+0\s+0\s+0\s+0\s+0.*999\s+V3000\s*$"
+)
 
 #: ``props`` 里落库的性质键，与 docs/04 §7.1 一一对应。
 DESCRIPTOR_KEYS = ("logP", "TPSA", "HBD", "HBA", "RotB", "QED")
@@ -71,10 +78,8 @@ def _molecule_from_smiles(smiles: str) -> Any:
     return molecule
 
 
-def inchikey_of(smiles: str) -> str:
-    """Compute the InChIKey for a SMILES string (raises ``ValidationException``)."""
-    Chem, _, _, _ = _require_rdkit()
-    molecule = _molecule_from_smiles(smiles)
+def _inchikey_for_molecule(molecule: Any) -> str:
+    """Compute the InChIKey for an already-parsed molecule."""
     try:
         from rdkit.Chem import inchi
 
@@ -86,19 +91,26 @@ def inchikey_of(smiles: str) -> str:
     return key
 
 
+def inchikey_of(smiles: str) -> str:
+    """Compute the InChIKey for a SMILES string (raises ``ValidationException``)."""
+    molecule = _molecule_from_smiles(smiles)
+    return _inchikey_for_molecule(molecule)
+
+
+def inchikey_of_molecule(molecule: Any) -> str:
+    """Compute the InChIKey for an RDKit molecule parsed elsewhere."""
+    return _inchikey_for_molecule(molecule)
+
+
 def describe_smiles(smiles: str) -> MoleculeDescriptor:
     """Parse a SMILES once and return identity + the six LR properties."""
     Chem, Descriptors, _, _ = _require_rdkit()
     molecule = _molecule_from_smiles(smiles)
     try:
-        from rdkit.Chem import inchi
         from rdkit.Chem import QED
-
-        inchikey = str(inchi.MolToInchiKey(molecule) or "").strip()
     except Exception as exc:  # pragma: no cover
-        raise ValidationException("InChIKey 计算失败，请检查分子结构是否完整") from exc
-    if not inchikey:
-        raise ValidationException("InChIKey 计算为空，分子结构可能不完整")
+        raise ValidationException("服务器未安装 RDKit，无法解析分子结构") from exc
+    inchikey = _inchikey_for_molecule(molecule)
 
     props: dict[str, Any] = {}
     try:
@@ -130,11 +142,9 @@ def describe_smiles(smiles: str) -> MoleculeDescriptor:
     )
 
 
-def fingerprints_of(smiles: str) -> FingerprintPayload:
-    """Compute ECFP4 (2048 bit) and MACCS (167 bit) fingerprints."""
+def _fingerprints_for_molecule(molecule: Any) -> FingerprintPayload:
+    """Compute ECFP4 / MACCS for an already-parsed RDKit molecule."""
     _, _, AllChem, rdBase = _require_rdkit()
-    molecule = _molecule_from_smiles(smiles)
-
     try:
         ecfp4 = AllChem.GetMorganFingerprintAsBitVect(
             molecule, ECFP4_RADIUS, nBits=ECFP4_BITS
@@ -149,6 +159,133 @@ def fingerprints_of(smiles: str) -> FingerprintPayload:
         fp_ecfp4_bits=ECFP4_BITS,
         rdkit_version=str(rdBase.rdkitVersion),
     )
+
+
+def fingerprints_of(smiles: str) -> FingerprintPayload:
+    """Compute ECFP4 (2048 bit) and MACCS (167 bit) fingerprints."""
+    molecule = _molecule_from_smiles(smiles)
+    return _fingerprints_for_molecule(molecule)
+
+
+def fingerprints_of_molecule(molecule: Any) -> FingerprintPayload:
+    """Compute fingerprints for an RDKit molecule parsed elsewhere."""
+    return _fingerprints_for_molecule(molecule)
+
+
+def _is_standalone_sdf_delimiter(line: str) -> bool:
+    """SDF 记录分隔符必须独占一行，属性值里的 ``$$$$`` 子串不算。"""
+    return line.strip() == "$$$$"
+
+
+def looks_like_molblock_or_sdf(structure_text: str) -> bool:
+    """判断文本是否为 MolBlock/SDF，而不是 SMILES。
+
+    必须在 ``MolFromSmiles`` 之前判断：MolBlock 的标题行可能恰好是合法 SMILES
+    （如 ``CCO``），先按 SMILES 解析会只读到标题行、忽略整个结构体，并绕过
+    多记录 SDF 的拒绝逻辑。判据是结构化文本特征而不是「SMILES 解析是否失败」。
+    """
+    text = (structure_text or "").strip()
+    if not text or "\n" not in text:
+        return False
+    lines = text.splitlines()
+    if any(_is_standalone_sdf_delimiter(line) for line in lines):
+        return True
+    if any("V2000" in line or "V3000" in line for line in lines):
+        return True
+    return any(line.strip() == "M  END" for line in lines)
+
+
+def _split_sdf_records(text: str) -> list[str]:
+    """按独占一行的 ``$$$$`` 切分 SDF 记录，保留属性值里的同名字串。"""
+    records: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if _is_standalone_sdf_delimiter(line):
+            record = "\n".join(current).strip()
+            if record:
+                records.append(record)
+            current = []
+        else:
+            current.append(line)
+    record = "\n".join(current).strip()
+    if record:
+        records.append(record)
+    return records
+
+
+def _is_molblock_counts_line(line: str) -> bool:
+    """判断一行是否为 V2000/V3000 的 counts 行。
+
+    只按 ``"V2000" in line`` 判断会把标题行（例如
+    ``structure imported from V2000 archive``）误当成 counts 行，导致后续
+    头部补齐把整个 MolBlock 再下移三行。counts 行必须以原子/键数量开头。
+    """
+    return bool(
+        _COUNTS_LINE_V2000.match(line) or _COUNTS_LINE_V3000.match(line)
+    )
+
+
+def _molecule_from_molblock(block: str) -> Any:
+    """Parse exactly one V2000/V3000 MolBlock/SDF record.
+
+    排除清单的 ``structure_text`` 允许保存原始结构文本，专利来源常见 SDF/MolBlock
+    而不是 SMILES。这里坚持「单分子」口径：文本里出现多条记录时显式拒绝，而不是
+    静默只取第一条、把后续分子丢掉。记录分隔符只认独占一行的 ``$$$$``，属性值里
+    的 ``$$$$`` 子串不会把单条记录误判成多条。
+
+    ``removeHs=True`` 让带显式氢的 MolBlock 与同结构 SMILES 得到一致的指纹。
+    """
+    Chem, _, _, _ = _require_rdkit()
+    text = (block or "").strip()
+    if not text:
+        raise ValidationException("结构文本不能为空")
+    records = _split_sdf_records(text)
+    if not records:
+        raise ValidationException("结构文本不能为空")
+    if len(records) > 1:
+        raise ValidationException("结构文本包含多条 SDF 记录，单次只能解析一个分子")
+    record = records[0].strip()
+    lines = record.splitlines()
+    # 第 4 行（索引 3）已经是合法 counts 行时，头部完整，绝不能「修复」：否则
+    # 标题行恰好长得像 counts 行（如 ``1 0 0 V2000``）的合法 MolBlock 会被再
+    # 前置空行、整体错位，解析成错误分子或直接失败。
+    if not (len(lines) > 3 and _is_molblock_counts_line(lines[3])):
+        counts_index = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if _is_molblock_counts_line(line)
+            ),
+            None,
+        )
+        if counts_index is not None and counts_index < 3:
+            # 入库前常见的 ``.strip()`` 会吃掉无标题 MolBlock 的首个空行，使 title /
+            # program / comment / counts 四行头整体上移。按 counts 行位置补齐头部，
+            # 让 RDKit 能按标准 MolBlock 解析。
+            record = "\n" * (3 - counts_index) + record
+    molecule = Chem.MolFromMolBlock(record, sanitize=True, removeHs=True)
+    if molecule is None:
+        raise ValidationException("结构文本无法解析为分子")
+    return molecule
+
+
+def fingerprints_from_molblock(block: str) -> FingerprintPayload:
+    """Compute fingerprints from a single MolBlock/SDF record."""
+    return _fingerprints_for_molecule(_molecule_from_molblock(block))
+
+
+def molecule_from_structure_text(structure_text: str) -> Any:
+    """Parse raw structure text: MolBlock/SDF first, otherwise SMILES.
+
+    结构化文本一旦识别为 MolBlock/SDF，就只走 MolBlock 解析，绝不回退到
+    ``MolFromSmiles``——否则标题行是合法 SMILES 时会解析错分子。
+    """
+    text = (structure_text or "").strip()
+    if not text:
+        raise ValidationException("结构文本不能为空")
+    if looks_like_molblock_or_sdf(text):
+        return _molecule_from_molblock(text)
+    return _molecule_from_smiles(text)
 
 
 def _pack_bits(fingerprint: Any) -> bytes:
@@ -167,8 +304,13 @@ def _pack_bits(fingerprint: Any) -> bytes:
     return bytes(packed)
 
 
-def tanimoto_from_bytes(left: bytes, right: bytes) -> float:
-    """Tanimoto similarity between two packed fingerprints (docs/04 §5.7 step 3)."""
+def tanimoto_raw_from_bytes(left: bytes, right: bytes) -> float:
+    """Unrounded Tanimoto similarity between two packed fingerprints.
+
+    阈值判定必须用未舍入值：先 ``round(..., 6)`` 再比较，舍入可能把刚好低于阈值
+    的相似度抬到阈值上。展示层再调用 :func:`tanimoto_from_bytes` 取同一数值的
+    舍入结果。
+    """
     if not left or not right:
         return 0.0
     length = min(len(left), len(right))
@@ -185,4 +327,9 @@ def tanimoto_from_bytes(left: bytes, right: bytes) -> float:
         union += bin(right[index]).count("1")
     if union == 0:
         return 0.0
-    return round(intersection / union, 6)
+    return intersection / union
+
+
+def tanimoto_from_bytes(left: bytes, right: bytes) -> float:
+    """Tanimoto similarity between two packed fingerprints (docs/04 §5.7 step 3)."""
+    return round(tanimoto_raw_from_bytes(left, right), 6)

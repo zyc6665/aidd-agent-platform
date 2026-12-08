@@ -28,6 +28,7 @@ from app.auth.dependencies import get_current_user, get_current_user_optional
 from app.database.base import Base
 from app.database.session import get_db
 from app.main import app
+from app.models.activities import ImportBatch
 from app.models.artifacts import Artifact, ArtifactVersion, ArtifactVersionFile
 from app.models.files import File as FileModel, FileSourceType
 from app.models.projects import Organization, Project, ProjectMember
@@ -144,6 +145,23 @@ async def _seed_file(
     return record, blob
 
 
+async def _seed_import_batch_reference(
+    db: AsyncSession, project: Project, file: FileModel
+) -> ImportBatch:
+    """登记一条以 ``file_id`` 引用该文件的导入批次。"""
+    batch = ImportBatch(
+        project_id=project.id,
+        file_id=file.id,
+        batch_no="batch-file-reference",
+        business_type="ACTIVITY",
+        status="SUCCEEDED",
+    )
+    db.add(batch)
+    await db.commit()
+    await db.refresh(batch)
+    return batch
+
+
 async def _seed_artifact_reference(
     db: AsyncSession, project: Project, owner: User, file: FileModel
 ) -> ArtifactVersionFile:
@@ -227,6 +245,38 @@ async def test_delete_referenced_by_task_input_returns_409(
     assert response.status_code == 409
     assert "TaskInput" in response.json()["detail"]["reference_sources"]
     assert blob.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_referenced_by_import_batch_returns_409_and_keeps_object(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project: Project,
+    owner: User,
+    tmp_path: Path,
+) -> None:
+    """``import_batch.file_id`` 也必须进入引用守卫。
+
+    回归背景：文件引用检查原先只覆盖产物版本 / 任务输入输出 / 任务快照，
+    漏掉导入批次。带 ``file_id`` 的批次文件会被单文件删除放行，先软删再清掉
+    对象字节，批次从此指向不存在的文件。修复后必须在软删与对象清理之前 409。
+    """
+    record, blob = await _seed_file(
+        db_session, tmp_path, project, owner, name="import-batch-referenced"
+    )
+    await _seed_import_batch_reference(db_session, project, record)
+
+    response = await api_client.delete(
+        f"/api/v1/files/{record.id}",
+        headers={"Authorization": "Bearer owner-token"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert "ImportBatch" in response.json()["detail"]["reference_sources"]
+    assert blob.exists(), "被导入批次引用的文件绝不能在拒绝前清掉对象字节"
+    retained = await db_session.get(FileModel, record.id)
+    assert retained is not None
+    assert retained.deleted_at is None, "409 时软删必须尚未落库"
 
 
 @pytest.mark.asyncio
