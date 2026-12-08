@@ -1,4 +1,4 @@
-import { get, post } from './request'
+import { get, patch, post } from './request'
 import type { ApiResponse } from '@/types/api'
 import type {
   ArtifactLineageGraph,
@@ -76,6 +76,18 @@ export const getAllProjectArtifacts = async (
 
 export const getArtifact = (artifactId: string): Promise<ApiResponse<TypedArtifact>> => {
   return get<TypedArtifact>(`/artifacts/${artifactId}`)
+}
+
+export interface UpdateArtifactPayload {
+  name?: string
+  description?: string | null
+}
+
+export const updateArtifact = (
+  artifactId: string,
+  payload: UpdateArtifactPayload
+): Promise<ApiResponse<TypedArtifact>> => {
+  return patch<TypedArtifact>(`/artifacts/${encodeURIComponent(artifactId)}`, payload)
 }
 
 export const getProjectArtifactLineage = (

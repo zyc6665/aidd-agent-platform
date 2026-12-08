@@ -1437,6 +1437,15 @@ export default {
     dataSpaceUploadFileRequired: 'Please select a file to upload',
     dataSpaceUploadSuccess: 'Uploaded to project data space',
     dataSpaceUploadFailed: 'Failed to upload to project data space',
+    dataSpaceRename: 'Rename',
+    dataSpaceRenameTitle: 'Rename Artifact',
+    dataSpaceRenameLabel: 'Display Name',
+    dataSpaceRenamePlaceholder: 'Enter a new display name',
+    dataSpaceRenameSubmit: 'Save',
+    dataSpaceRenameRequired: 'Display name cannot be empty',
+    dataSpaceRenameTooLong: 'Display name cannot exceed 255 characters',
+    dataSpaceRenameSuccess: 'Artifact name updated',
+    dataSpaceRenameFailed: 'Failed to rename artifact, please try again',
     dataSpaceUploadFormatHint:
       'SDF / SD / MOL / MOL2 / PDB are split into a per-molecule table with 3D structures; CSV / TSV / SMI / TXT must contain a smiles column. Up to 50 molecules per upload; unreadable molecules are skipped and listed in the standardization report.',
     dataSpaceStandardizationSummary:

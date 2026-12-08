@@ -145,14 +145,24 @@
                   {{ formatDateTimeOrDash(record.created_at) }}
                 </template>
                 <template v-else-if="column.key === 'actions'">
-                  <a-button
-                    v-if="record.latest_version?.id"
-                    type="link"
-                    size="small"
-                    @click="downloadArtifactItem(record)"
-                  >
-                    {{ t('common.download') }}
-                  </a-button>
+                  <a-space>
+                    <a-button
+                      v-if="record.latest_version?.id"
+                      type="link"
+                      size="small"
+                      @click="downloadArtifactItem(record)"
+                    >
+                      {{ t('common.download') }}
+                    </a-button>
+                    <a-button
+                      type="link"
+                      size="small"
+                      data-testid="assets-rename-artifact-btn"
+                      @click="openArtifactRename(record)"
+                    >
+                      {{ t('compounds.dataSpaceRename') }}
+                    </a-button>
+                  </a-space>
                 </template>
               </template>
             </a-table>
@@ -197,6 +207,28 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <!-- 重命名产物 -->
+    <a-modal
+      v-model:open="renameArtifactVisible"
+      :title="t('compounds.dataSpaceRenameTitle')"
+      :confirm-loading="renameArtifactSaving"
+      :ok-text="t('compounds.dataSpaceRenameSubmit')"
+      data-testid="assets-rename-artifact-modal"
+      @ok="submitArtifactRename"
+    >
+      <a-form layout="vertical">
+        <a-form-item :label="t('compounds.dataSpaceRenameLabel')" required>
+          <a-input
+            v-model:value="renameArtifactName"
+            :maxlength="255"
+            :placeholder="t('compounds.dataSpaceRenamePlaceholder')"
+            data-testid="assets-rename-name-input"
+            @press-enter="submitArtifactRename"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </main>
 </template>
 
@@ -217,6 +249,7 @@
   import {
     buildArtifactVersionDownloadUrl,
     getAllProjectArtifacts,
+    updateArtifact,
     uploadProjectArtifact
   } from '@/api/artifacts'
   import { getTaskList } from '@/api/tasks'
@@ -249,7 +282,7 @@
     { title: t('compounds.dataSpaceColVersion'), key: 'version', width: 80 },
     { title: t('compounds.dataSpaceColMolecules'), key: 'molecule_count', width: 110 },
     { title: t('common.createdAt'), key: 'created_at', width: 160 },
-    { title: t('common.actions'), key: 'actions', width: 100 }
+    { title: t('common.actions'), key: 'actions', width: 140 }
   ])
 
   const artifactTypeOptions: Array<{
@@ -328,6 +361,11 @@
   const artifactUploadType = ref<AssetArtifactType>('protein_structure')
   const artifactUploadDescription = ref('')
   const lastStandardization = ref<ArtifactStandardizationSummary | null>(null)
+
+  const renameArtifactVisible = ref(false)
+  const renameArtifactSaving = ref(false)
+  const renameArtifactTarget = ref<TypedArtifact | null>(null)
+  const renameArtifactName = ref('')
 
   const standardizationAlertType = computed(() => {
     const summary = lastStandardization.value
@@ -468,6 +506,44 @@
       message.error(t('compounds.dataSpaceUploadFailed'))
     } finally {
       artifactUploading.value = false
+    }
+  }
+
+  function openArtifactRename(record: TypedArtifact): void {
+    renameArtifactTarget.value = record
+    renameArtifactName.value = record.name ?? ''
+    renameArtifactVisible.value = true
+  }
+
+  async function submitArtifactRename(): Promise<void> {
+    const name = renameArtifactName.value.trim()
+    if (!name) {
+      message.warning(t('compounds.dataSpaceRenameRequired'))
+      return
+    }
+    if (name.length > 255) {
+      message.warning(t('compounds.dataSpaceRenameTooLong'))
+      return
+    }
+    const target = renameArtifactTarget.value
+    if (!target || renameArtifactSaving.value) return
+    renameArtifactSaving.value = true
+    try {
+      const response = await updateArtifact(target.id, { name })
+      const updatedName = response.data?.name ?? name
+      const index = artifacts.value.findIndex(item => item.id === target.id)
+      if (index >= 0) {
+        artifacts.value.splice(index, 1, { ...target, name: updatedName })
+      } else {
+        target.name = updatedName
+      }
+      message.success(t('compounds.dataSpaceRenameSuccess'))
+      renameArtifactVisible.value = false
+      renameArtifactTarget.value = null
+    } catch {
+      message.error(t('compounds.dataSpaceRenameFailed'))
+    } finally {
+      renameArtifactSaving.value = false
     }
   }
 

@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { get } from './request'
-import { getAllProjectArtifacts, getProjectArtifacts } from './artifacts'
+import { get, patch } from './request'
+import { getAllProjectArtifacts, getProjectArtifacts, updateArtifact } from './artifacts'
 
 vi.mock('./request', () => ({
   get: vi.fn(),
   post: vi.fn(),
+  patch: vi.fn(),
 }))
 
 beforeEach(() => {
@@ -112,5 +113,17 @@ describe('getAllProjectArtifacts', () => {
     })
     expect(result.data.items).toHaveLength(150)
     expect(result.data.total).toBe(150)
+  })
+})
+
+describe('updateArtifact', () => {
+  it('对产物 id 编码后 PATCH，并透传名称更新载荷', async () => {
+    const response = { code: 200, message: 'ok', data: { id: 'artifact/1', name: '新名称' } }
+    vi.mocked(patch).mockResolvedValueOnce(response as never)
+
+    const result = await updateArtifact('artifact/1', { name: '新名称' })
+
+    expect(patch).toHaveBeenCalledWith('/artifacts/artifact%2F1', { name: '新名称' })
+    expect(result).toEqual(response)
   })
 })
