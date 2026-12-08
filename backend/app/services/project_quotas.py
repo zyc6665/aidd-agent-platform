@@ -59,6 +59,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.common.exceptions import QuotaExceededException, ValidationException
 from app.common.time import isoformat_utc, utcnow
+from app.database.json_paths import json_string_path
 from app.models.projects import ProjectMember
 from app.models.quotas import (
     DEFAULT_DAILY_QUOTA_MINUTES,
@@ -752,7 +753,9 @@ async def settle_finished_tasks(
         select(Task)
         .where(
             Task.status.in_(SETTLED_STATUSES),
-            Task.extra_data[COST_METADATA_KEY]["totalMinutes"].as_string().is_(None),
+            json_string_path(
+                Task.extra_data, COST_METADATA_KEY, "totalMinutes"
+            ).is_(None),
         )
         .order_by(Task.finished_at.asc())
         .limit(batch)

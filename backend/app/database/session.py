@@ -4,10 +4,11 @@
 import logging
 import sys
 from typing import AsyncGenerator
-from sqlalchemy import inspect
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.pool import NullPool
-from app.config import resolve_database_url, settings
+from app.config import is_dm8_url, resolve_database_url, settings
+from app.database.dm8_async import Dm8AsyncEngineAdapter, Dm8AsyncSessionAdapter
 
 
 logger = logging.getLogger(__name__)
@@ -58,16 +59,40 @@ def _engine_kwargs() -> dict:
     return kwargs
 
 
-# 创建异步引擎
-engine = create_async_engine(
-    resolve_database_url(settings.DATABASE_URL),
-    **_engine_kwargs(),
-)
+def _dm8_engine_kwargs() -> dict:
+    """DM8 专用引擎参数。
+
+    dmPython 声明 ``threadsafety=1``：一条连接只能在创建它的线程使用。本适配层
+    为每个会话/连接固定一个 owner 线程，因此禁止 QueuePool 把连接交还给其它
+    会话（其它线程）复用——DM8 一律使用 ``NullPool``，会话关闭即关闭物理连接。
+    ``DB_POOL_MODE=null`` 本来就用 ``NullPool``，这里进一步保证任何模式下 DM8
+    都不走跨线程池。
+    """
+    kwargs = _engine_kwargs()
+    kwargs["poolclass"] = NullPool
+    kwargs["pool_pre_ping"] = False
+    return kwargs
+
+
+# 创建异步引擎。DM8 官方驱动只有同步 DB-API，用线程池适配器包装；
+# PostgreSQL（asyncpg）/ SQLite（aiosqlite）路径保持原样。
+_resolved_database_url = resolve_database_url(settings.DATABASE_URL)
+if is_dm8_url(_resolved_database_url):
+    engine = Dm8AsyncEngineAdapter(
+        create_engine(_resolved_database_url, **_dm8_engine_kwargs())
+    )
+    _async_session_class = Dm8AsyncSessionAdapter
+else:
+    engine = create_async_engine(
+        _resolved_database_url,
+        **_engine_kwargs(),
+    )
+    _async_session_class = AsyncSession
 
 # 创建异步会话工厂
 async_session_factory = async_sessionmaker(
     engine,
-    class_=AsyncSession,
+    class_=_async_session_class,
     expire_on_commit=False,
     autocommit=False,
     autoflush=False,

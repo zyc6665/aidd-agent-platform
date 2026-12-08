@@ -1,0 +1,16 @@
+# 达梦 8（DM8）可选运行依赖 —— 仅在部署到 DM8 的环境安装。
+#
+# 默认 requirements.txt 刻意不包含这两个包：
+# 1. dmPython 依赖达梦客户端 C 库（Linux / Windows 均需先安装 DM8 客户端）；
+# 2. CI 与普通开发机没有 DM8 客户端，保持默认依赖可安装、可测试。
+#
+# 版本以现场 DM8 客户端介质与 Python 3.11 匹配为准；下面的下限仅用于说明
+# 依赖关系，交付时应改为与客户环境完全一致的锁定版本。
+#
+# ``dmSQLAlchemy`` 是达梦官方 SQLAlchemy 方言发行名（其模块入口仍是
+# ``dm.dmPython``）；``sqlalchemy_dm`` 是第三方同名包的旧称，两者不要混装。
+#
+# 离线安装（将 wheel / 源码包与达梦客户端安装介质一并拷入内网后执行）：
+#   pip install --no-index --find-links=<离线依赖目录> -r requirements-dm8.txt
+dmPython>=2.5
+dmSQLAlchemy==2.0.17

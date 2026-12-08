@@ -34,10 +34,9 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import JSONB
-
 from app.common.time import utcnow
 from app.database.base import Base, TimestampMixin, UUIDMixin
+from app.database.types import PortableJSON
 
 #: docs/04 §4.2 通用枚举。
 CANDIDATE_TYPE_SMALL_MOLECULE = "SMALL_MOLECULE"
@@ -96,6 +95,8 @@ class Candidate(Base, UUIDMixin, TimestampMixin):
         Index("ix_candidates_compound_id", "compound_id"),
         # JSON attrs 的包含查询（docs/04 §7.2）：PG-only GIN，与迁移 20261026_02:110
         # 的建法一致；SQLite 无 GIN，create_all 时会忽略 postgresql_using 变成普通索引。
+        # DM8 的 attrs 是 CLOB，建 B-Tree 会报 [CODE:-3207]，由
+        # app.database.types 的 CreateIndex 编译钩子改写为空操作。
         Index("ix_candidates_attrs_gin", "attrs", postgresql_using="gin"),
     )
 
@@ -115,8 +116,9 @@ class Candidate(Base, UUIDMixin, TimestampMixin):
     #: PostgreSQL 侧必须是 ``jsonb``：``json`` 没有 GIN 的默认操作符类，
     #: ``CREATE INDEX ... USING gin (json_col)`` 会直接报
     #: 「data type json has no default operator class for access method "gin"」，
-    #: 整个迁移链在空库上跑不完。SQLite 侧仍是 JSON（``with_variant`` 只在 PG 生效）。
-    attrs = Column(JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict)
+    #: 整个迁移链在空库上跑不完。``PortableJSON`` 在 PG 上编译为 ``JSONB``，
+    #: DM8 上落 CLOB（Text），SQLite 上仍是 JSON。
+    attrs = Column(PortableJSON(), nullable=False, default=dict)
 
 
 class CandidateSet(Base, UUIDMixin, TimestampMixin):

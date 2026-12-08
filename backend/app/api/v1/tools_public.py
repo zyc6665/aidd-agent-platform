@@ -3,7 +3,7 @@
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -274,21 +274,33 @@ async def list_public_workbench_groups(db: AsyncSession = Depends(get_db)):
 
 @router.get("/categories", response_model=dict)
 async def list_categories(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(ToolCategory, func.count(Tool.id).label("tool_count"))
-        .outerjoin(
-            Tool,
-            and_(
-                Tool.category_id == ToolCategory.id,
-                Tool.status == ToolStatus.PUBLISHED.value,
-            ),
+    # 先在 tools 内按分类聚合成子查询，再 LEFT JOIN 到分类表。不能对
+    # tool_categories 做 GROUP BY：DM8 要求 SELECT 的非聚合列全部进入
+    # GROUP BY，而 description 是 CLOB，无法参与分组；PostgreSQL 的函数
+    # 依赖优化在 DM8 上不成立。
+    tool_counts = (
+        select(
+            Tool.category_id.label("category_id"),
+            func.count(Tool.id).label("tool_count"),
         )
+        .where(Tool.status == ToolStatus.PUBLISHED.value)
+        .group_by(Tool.category_id)
+        .subquery()
+    )
+    result = await db.execute(
+        select(
+            ToolCategory,
+            func.coalesce(tool_counts.c.tool_count, 0).label("tool_count"),
+        )
+        .outerjoin(tool_counts, tool_counts.c.category_id == ToolCategory.id)
         .where(ToolCategory.is_enabled.is_(True))
-        .group_by(ToolCategory.id)
         .order_by(ToolCategory.sort_order.asc(), ToolCategory.created_at.asc())
     )
     return success_response(
-        data=[_serialize_category(category, count) for category, count in result.all()]
+        data=[
+            _serialize_category(category, int(tool_count or 0))
+            for category, tool_count in result.all()
+        ]
     )
 
 

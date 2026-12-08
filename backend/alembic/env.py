@@ -6,7 +6,7 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import engine_from_config, pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 from dotenv import load_dotenv
@@ -19,14 +19,22 @@ if str(BACKEND_ROOT) not in sys.path:
 
 load_dotenv(BACKEND_ROOT / ".env", override=False)
 
-from app.config import resolve_database_url, settings
+from app.config import is_dm8_url, resolve_database_url, settings
 from app.database.base import Base
+from app.database.dm8_alembic import register_dm8_dialect_impl
+from app.database.types import install_dm8_json_processors
 from app.models import files, statistics, tasks, tools, users, verification, workflows  # noqa: F401,E402
 
 
+# 导入即注册 Alembic 的 DM8 ``DefaultImpl``；否则 ``context.configure`` 会在
+# ``DefaultImpl.get_by_dialect`` 处抛 ``KeyError: 'dm'``。
+register_dm8_dialect_impl()
+
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # 默认 ``disable_existing_loggers=True`` 会关闭 ``app.config`` 等已存在的
+    # logger，导致同一 pytest 进程里后续用例的告警断言失效。
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 config.set_main_option("sqlalchemy.url", resolve_database_url(settings.DATABASE_URL))
 target_metadata = Base.metadata
@@ -82,7 +90,7 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-async def run_migrations_online() -> None:
+async def run_migrations_online_async() -> None:
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
@@ -96,7 +104,34 @@ async def run_migrations_online() -> None:
     await connectable.dispose()
 
 
+def run_migrations_online_sync() -> None:
+    """同步引擎迁移路径（DM8）。
+
+    dmSQLAlchemy 只有同步 DB-API，不能走 ``async_engine_from_config``。DM8 生产
+    环境又跳过 ``create_all``，所以必须有一条可用的同步 Alembic 引导路径。
+    """
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+        future=True,
+    )
+    install_dm8_json_processors(connectable.dialect)
+    try:
+        with connectable.connect() as connection:
+            do_run_migrations(connection)
+    finally:
+        connectable.dispose()
+
+
+def run_migrations_online() -> None:
+    if is_dm8_url(config.get_main_option("sqlalchemy.url")):
+        run_migrations_online_sync()
+        return
+    asyncio.run(run_migrations_online_async())
+
+
 if context.is_offline_mode():
     run_migrations_offline()
 else:
-    asyncio.run(run_migrations_online())
+    run_migrations_online()

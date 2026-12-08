@@ -29,7 +29,8 @@ from datetime import timedelta
 from pathlib import Path
 from typing import AsyncIterator
 
-from sqlalchemy import select
+from sqlalchemy import delete as sa_delete
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +42,7 @@ from app.common.exceptions import (
 )
 from app.common.time import utcnow
 from app.config import settings
+from app.database.errors import is_unique_violation_error
 from app.files.part_staging import PartStaging, build_part_staging
 from app.files.storage_path import ensure_storage_dir, safe_storage_filename
 from app.files.writer import store_file_path
@@ -360,19 +362,46 @@ async def _persist_part_row(
     )
     if statement is not None:
         await db.execute(statement)
-    else:  # pragma: no cover - 仅非 sqlite/pg 方言
-        await db.delete(UploadPart).where(
-            UploadPart.session_id == str(session.id),
-            UploadPart.part_number == int(part_number),
-        )
-        db.add(
-            UploadPart(
-                session_id=str(session.id),
-                part_number=int(part_number),
-                etag=etag,
-                size_bytes=written,
+    else:  # pragma: no cover - 非 sqlite/pg 方言（含 DM8）
+        # 未知方言没有原生 upsert：先删后插。注意 ``AsyncSession.delete`` 只接受
+        # ORM 实例，这里必须用 Core ``delete()`` 语句；插入放在 SAVEPOINT 里，
+        # 并发下若撞上复合主键，回退为 UPDATE 而不是让整个请求事务失效。
+        now = utcnow()
+        await db.execute(
+            sa_delete(UploadPart).where(
+                UploadPart.session_id == str(session.id),
+                UploadPart.part_number == int(part_number),
             )
         )
+        try:
+            async with db.begin_nested():
+                db.add(
+                    UploadPart(
+                        session_id=str(session.id),
+                        part_number=int(part_number),
+                        etag=etag,
+                        size_bytes=written,
+                        reported_at=now,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await db.flush()
+        except IntegrityError as exc:
+            # 先按驱动错误码/消息确认是唯一约束冲突；NOT NULL / CHECK / 外键等
+            # 无关约束必须立即上抛，不能靠 UPDATE 命中行数来猜。
+            if not is_unique_violation_error(exc):
+                raise
+            result = await db.execute(
+                update(UploadPart)
+                .where(
+                    UploadPart.session_id == str(session.id),
+                    UploadPart.part_number == int(part_number),
+                )
+                .values(etag=etag, size_bytes=written, reported_at=now, updated_at=now)
+            )
+            if (result.rowcount or 0) <= 0:
+                raise
 
     if session.state != "UPLOADING":
         session.state = "UPLOADING"

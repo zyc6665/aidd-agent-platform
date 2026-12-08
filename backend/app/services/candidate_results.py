@@ -25,6 +25,7 @@ from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.exceptions import ValidationException
+from app.database.json_paths import json_string_path
 from app.models.compounds import Candidate
 from app.models.tasks import Task
 from app.models.traceability import TaskInputSnapshot
@@ -81,7 +82,7 @@ def candidate_result_conditions(
 ) -> ColumnElement[bool]:
     """``/candidates/{id}/results`` 的过滤条件：产出侧 ∪ 消费侧 ∪ 快照侧。"""
     conditions: list[ColumnElement[bool]] = [
-        Task.extra_data["domain"]["candidate_id"].as_string() == str(candidate_id)
+        json_string_path(Task.extra_data, "domain", "candidate_id") == str(candidate_id)
     ]
     if producing_task_id:
         conditions.append(Task.id == str(producing_task_id))

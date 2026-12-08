@@ -156,8 +156,73 @@ def bootstrap_process_env(env_file: str = ".env") -> bool:
     return load_dotenv(env_path, override=False)
 
 
+#: 达梦 8 的 URL scheme 别名。``dm+dmPython`` 是 dmSQLAlchemy 的正式方言名，
+#: ``dm://`` / ``dameng://`` 是现场常见的简写，统一规范化到正式方言。
+_DM8_URL_SCHEME_ALIASES = frozenset({"dm", "dameng"})
+_DM8_URL_SCHEME = "dm+dmPython"
+_DM8_URL_SCHEMES = _DM8_URL_SCHEME_ALIASES | {_DM8_URL_SCHEME.lower()}
+
+#: 本项目只安装并验证 asyncpg；显式写出的同步驱动（psycopg2/psycopg 等）
+#: 会让 ``create_async_engine`` 在启动时才报错，因此在 URL 解析阶段拒绝。
+_POSTGRESQL_ASYNC_DRIVER = "asyncpg"
+
+
+def _split_database_url_scheme(database_url: str) -> tuple[str, str]:
+    """拆出 URL 的 scheme 与 ``://`` 之后的部分；无 scheme 时返回空串。"""
+    scheme, separator, remainder = database_url.partition("://")
+    if not separator:
+        return "", database_url
+    return scheme, remainder
+
+
+def is_dm8_url(url: str) -> bool:
+    """判断数据库 URL 是否指向达梦 8（DM8）。
+
+    支持 ``dm+dmPython://``、``dm://``、``dameng://``（scheme 大小写不敏感）。
+    """
+    scheme, _ = _split_database_url_scheme(url)
+    normalized = scheme.lower()
+    return normalized in _DM8_URL_SCHEMES
+
+
+def is_postgresql_url(url: str) -> bool:
+    """判断数据库 URL 是否为本项目支持的 PostgreSQL 写法。
+
+    裸 ``postgresql://`` 会被规范化为 asyncpg；显式驱动只接受 asyncpg，
+    ``postgresql+psycopg2`` 等同步/未知驱动返回 False。
+    """
+    scheme, _ = _split_database_url_scheme(url)
+    normalized = scheme.lower()
+    return normalized in {
+        "postgresql",
+        f"postgresql+{_POSTGRESQL_ASYNC_DRIVER}",
+    }
+
+
 def resolve_database_url(database_url: str) -> str:
-    """将相对 SQLite URL 固定到 backend 目录，避免受运行 cwd 影响。"""
+    """规范化数据库 URL，并将相对 SQLite 路径固定到 backend 目录。
+
+    * 达梦 8：``dm://`` / ``dameng://`` / ``dm+dmPython://`` 统一为
+      ``dm+dmPython://``（dmSQLAlchemy 正式方言名）；
+    * PostgreSQL：裸 ``postgresql://`` 补上 ``asyncpg`` 异步驱动；
+    * SQLite：保持原 scheme，仅把相对路径锚定到 backend 目录，避免受 cwd 影响。
+    """
+    scheme, remainder = _split_database_url_scheme(database_url)
+    normalized = scheme.lower()
+    if normalized in _DM8_URL_SCHEMES:
+        database_url = f"{_DM8_URL_SCHEME}://{remainder}"
+    elif normalized == "postgresql":
+        database_url = f"postgresql+{_POSTGRESQL_ASYNC_DRIVER}://{remainder}"
+    elif normalized.startswith("postgresql+"):
+        driver = normalized.partition("+")[2]
+        if driver != _POSTGRESQL_ASYNC_DRIVER:
+            raise ValueError(
+                "DATABASE_URL must use PostgreSQL with the asyncpg driver; "
+                f"got unsupported driver {driver!r}"
+            )
+        # 显式驱动也统一成小写规范写法（例如 PostgreSQL+AsyncPG -> asyncpg）。
+        database_url = f"postgresql+{_POSTGRESQL_ASYNC_DRIVER}://{remainder}"
+
     prefixes = (
         "sqlite+aiosqlite:///./",
         "sqlite:///./",
@@ -221,6 +286,7 @@ class Settings(BaseSettings):
     # ==================== 数据库配置 ====================
     # 开发环境: sqlite+aiosqlite:///./storage/scitool.db
     # 生产环境: postgresql+asyncpg://user:pass@host:5432/scitool
+    # 达梦 8:  dm+dmPython://user:pass@host:5236/DRP（dm://、dameng:// 亦可）
     DATABASE_URL: str = "sqlite+aiosqlite:///./storage/scitool.db"
 
     # 连接池配置（PostgreSQL 专用）
@@ -372,9 +438,14 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "RATE_LIMIT_FAIL_MODE must be closed in production environment"
                 )
-            if not self.DATABASE_URL.startswith("postgresql"):
+            # 交付环境可能使用 PostgreSQL，也可能使用达梦 8（DM8）；
+            # SQLite 等嵌入式/开发库仍然不允许进入生产环境。
+            if not (
+                is_postgresql_url(self.DATABASE_URL)
+                or is_dm8_url(self.DATABASE_URL)
+            ):
                 raise ValueError(
-                    "DATABASE_URL must use PostgreSQL in production environment"
+                    "DATABASE_URL must use PostgreSQL or DM8 in production environment"
                 )
             if self.STORAGE_BACKEND != "minio":
                 raise ValueError(

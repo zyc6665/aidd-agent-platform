@@ -38,13 +38,29 @@ async def list_tool_categories(
     db: AsyncSession = Depends(get_db),
 ):
     """管理员获取全部工具分类。"""
+    # 与公开接口相同：先在 tools 内聚合，避免 GROUP BY tool_categories，
+    # 否则 DM8 会因为 description 是 CLOB 而拒绝该查询。管理员接口统计
+    # 全部工具（不筛 status），并展示全部分类（不筛 is_enabled）。
+    tool_counts = (
+        select(
+            Tool.category_id.label("category_id"),
+            func.count(Tool.id).label("tool_count"),
+        )
+        .group_by(Tool.category_id)
+        .subquery()
+    )
     result = await db.execute(
-        select(ToolCategory, func.count(Tool.id).label("tool_count"))
-        .outerjoin(Tool, Tool.category_id == ToolCategory.id)
-        .group_by(ToolCategory.id)
+        select(
+            ToolCategory,
+            func.coalesce(tool_counts.c.tool_count, 0).label("tool_count"),
+        )
+        .outerjoin(tool_counts, tool_counts.c.category_id == ToolCategory.id)
         .order_by(ToolCategory.sort_order.asc(), ToolCategory.created_at.asc())
     )
-    categories = [_serialize_category(category, tool_count) for category, tool_count in result.all()]
+    categories = [
+        _serialize_category(category, int(tool_count or 0))
+        for category, tool_count in result.all()
+    ]
     return success_response(data=categories)
 
 
