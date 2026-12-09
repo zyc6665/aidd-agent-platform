@@ -425,6 +425,14 @@ def _load_head_models() -> dict[str, dict]:
     vina["version"] = vina_v11_mod.NEW_VERSION
     vina["changelog"] = vina_v11_mod.NEW_CHANGELOG
 
+    # 20261209_02：Vina 补 template_ligand 输入槽（#284），药效团过滤在 Vina 可用。
+    # 必须在上面 20261106_01 折叠出 4 个输入之后追加，否则启动期同步会把它写回 4 槽。
+    vina_template_mod = _load_migration_module("20261209_02_vina_template_ligand.py")
+    vina["config"] = _apply_manifest_overrides(
+        vina["config"],
+        inputs=[*vina_v11_mod.NEW_INPUTS, vina_template_mod.TEMPLATE_LIGAND_INPUT],
+    )
+
     # 20261127_02：Vina 补 center_x/y/z 与 box_size 口径（暂停改动 MD 契约，避免与近期主线调整重叠）。
     align_mod = _load_migration_module("20261127_02_tool_schema_scientific_alignment.py")
     vina_cfg = models["autodock-vina-docking"]["config"]

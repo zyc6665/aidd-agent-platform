@@ -1466,7 +1466,7 @@ def test_project_data_grant_migration_upgrade_downgrade(tmp_path: Path) -> None:
         }
     assert "project_data_grant" in tables
     assert "compound_project_ref" in tables
-    assert version == ("20261209_01",)
+    assert version == ("20261209_02",)
     assert "ix_project_data_grant_source_created" in indexes
     assert "ix_project_data_grant_target_created" in indexes
     assert "ix_project_data_grant_target_resource" in indexes
@@ -1495,7 +1495,7 @@ def test_project_data_grant_migration_upgrade_downgrade(tmp_path: Path) -> None:
         version_final = conn.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone()
-    assert version_final == ("20261209_01",)
+    assert version_final == ("20261209_02",)
 
 
 def test_project_data_grant_migration_offline_sql(tmp_path: Path) -> None:

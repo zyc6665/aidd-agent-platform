@@ -317,6 +317,99 @@ async def test_builder_allows_same_standard_type_bound_to_distinct_input_names(
 
 
 @pytest.mark.asyncio
+async def test_builder_accepts_optional_template_ligand_input(
+    request_builder_db: AsyncSession,
+    tmp_path: Path,
+):
+    """#284：声明了 template_ligand 可选槽后，参考配体可正常 staging（不再被丢弃/拒绝）。"""
+    task = await _seed_task(request_builder_db)
+    protein_version = await _seed_standard_version(
+        request_builder_db,
+        tmp_path=tmp_path,
+        user_id=str(task.user_id),
+        type_ref="protein_structure@1",
+        artifact_name="protein",
+        role_contents={"structure_file": b"ATOM", "metadata_json": b"{}"},
+    )
+    template_version = await _seed_standard_version(
+        request_builder_db,
+        tmp_path=tmp_path,
+        user_id=str(task.user_id),
+        type_ref="ligand_structure@1",
+        artifact_name="template-ligand",
+        role_contents={"structure_file": b"template", "structure_3d_sdf": b"template3d"},
+    )
+
+    request = await build_standard_execution_request(
+        request_builder_db,
+        task=task,
+        tool_package_manifest=_manifest(
+            inputs=[
+                {"name": "protein", "type": "protein_structure@1", "required": True},
+                {
+                    "name": "template_ligand",
+                    "type": "ligand_structure@1",
+                    "required": False,
+                    "role_preferences": ["structure_3d_sdf", "structure_file"],
+                },
+            ]
+        ),
+        input_bindings={"protein": protein_version.id, "template_ligand": template_version.id},
+        parameters={},
+        work_dir=tmp_path / "work",
+        execution_context=StandardExecutionBuildContext(variant="cpu", accelerator="cpu"),
+    )
+
+    assert set(request.inputs) == {"protein", "template_ligand"}
+    assert request.inputs["template_ligand"].type == "ligand_structure@1"
+    assert set(request.inputs["template_ligand"].files) == {
+        "structure_file",
+        "structure_3d_sdf",
+    }
+    assert request.inputs["template_ligand"].files["structure_file"].path.startswith(
+        "input/template_ligand/"
+    )
+
+
+@pytest.mark.asyncio
+async def test_builder_skips_optional_input_when_not_bound(
+    request_builder_db: AsyncSession,
+    tmp_path: Path,
+):
+    """#284：可选槽未绑定时不报错（required=False），其余输入照常 staging。"""
+    task = await _seed_task(request_builder_db)
+    protein_version = await _seed_standard_version(
+        request_builder_db,
+        tmp_path=tmp_path,
+        user_id=str(task.user_id),
+        type_ref="protein_structure@1",
+        artifact_name="protein",
+        role_contents={"structure_file": b"ATOM", "metadata_json": b"{}"},
+    )
+
+    request = await build_standard_execution_request(
+        request_builder_db,
+        task=task,
+        tool_package_manifest=_manifest(
+            inputs=[
+                {"name": "protein", "type": "protein_structure@1", "required": True},
+                {
+                    "name": "template_ligand",
+                    "type": "ligand_structure@1",
+                    "required": False,
+                },
+            ]
+        ),
+        input_bindings={"protein": protein_version.id},
+        parameters={},
+        work_dir=tmp_path / "work",
+        execution_context=StandardExecutionBuildContext(variant="cpu", accelerator="cpu"),
+    )
+
+    assert set(request.inputs) == {"protein"}
+
+
+@pytest.mark.asyncio
 async def test_builder_rejects_missing_required_input_before_runner_starts(
     request_builder_db: AsyncSession,
     tmp_path: Path,
