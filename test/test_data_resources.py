@@ -974,7 +974,7 @@ def test_data_resource_migration_upgrade_downgrade(tmp_path: Path) -> None:
         }
 
     assert {"data_resource", "data_resource_ref"}.issubset(tables)
-    assert version is not None and version[0] == "20261207_05"
+    assert version is not None and version[0] == "20261209_01"
     assert {
         "idx_data_resource_resource_code",
         "idx_data_resource_resource_type_status",
@@ -1003,7 +1003,7 @@ def test_data_resource_migration_upgrade_downgrade(tmp_path: Path) -> None:
         version_again = conn.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone()
-    assert version_again is not None and version_again[0] == "20261207_05"
+    assert version_again is not None and version_again[0] == "20261209_01"
 
 
 def test_data_resource_migration_offline_sql(tmp_path: Path) -> None:

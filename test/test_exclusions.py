@@ -1002,6 +1002,153 @@ async def test_filter_compares_unrounded_similarity(
 
 
 @pytest.mark.asyncio
+async def test_filter_parse_cache_hits_and_keeps_semantics(api_client, project) -> None:
+    """解析缓存：重复 SMILES / 重复过滤命中缓存，结果与首次完全一致；
+    非法 SMILES 抛出的异常不进缓存。"""
+    exclusions_service.clear_parse_caches()
+    created = await _create_list(
+        api_client,
+        project.id,
+        similarity_threshold=1.0,
+        items=[{"smiles": "CCO"}],
+    )
+    list_id = created.json()["data"]["exclusion_list_id"]
+    payload = {"smiles_list": ["CCO", "CCN", "CCO"]}
+
+    first = await api_client.post(
+        f"/api/v1/exclusion-lists/{list_id}:filter",
+        json=payload,
+        headers=_headers(VIEWER),
+    )
+    assert first.status_code == 200, first.text
+    cand_info = exclusions_service._parse_candidate_smiles.cache_info()
+    ref_info = exclusions_service._parse_reference_structure.cache_info()
+    # 第二个 "CCO" 在同一请求内就命中缓存
+    assert (cand_info.misses, cand_info.hits) == (2, 1)
+    assert ref_info.misses == 1
+
+    second = await api_client.post(
+        f"/api/v1/exclusion-lists/{list_id}:filter",
+        json=payload,
+        headers=_headers(VIEWER),
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["data"] == first.json()["data"]
+    cand_after = exclusions_service._parse_candidate_smiles.cache_info()
+    ref_after = exclusions_service._parse_reference_structure.cache_info()
+    assert cand_after.misses == cand_info.misses
+    assert cand_after.hits == cand_info.hits + 3
+    assert ref_after.misses == ref_info.misses
+    assert ref_after.hits == ref_info.hits + 1
+
+    # 非法 SMILES：每次都重算并报同样的错，缓存容量不变
+    size_before = exclusions_service._parse_candidate_smiles.cache_info().currsize
+    bad_responses = []
+    for _ in range(2):
+        bad = await api_client.post(
+            f"/api/v1/exclusion-lists/{list_id}:filter",
+            json={"smiles_list": ["C1CC("]},
+            headers=_headers(VIEWER),
+        )
+        assert bad.status_code == 422
+        bad_responses.append(bad.json()["detail"]["errors"])
+    assert bad_responses[0] == bad_responses[1]
+    assert (
+        exclusions_service._parse_candidate_smiles.cache_info().currsize == size_before
+    )
+
+
+def test_parse_cache_matches_uncached_computation() -> None:
+    """缓存函数与未缓存的原始计算逐字段一致，且返回值不可变。"""
+    exclusions_service.clear_parse_caches()
+    raw = "OCC"
+    canonical, inchikey, fps = exclusions_service._parse_candidate_smiles(raw)
+    descriptor = exclusions_service.describe_smiles(raw)
+    assert canonical == descriptor.canonical_smiles
+    assert inchikey == descriptor.inchikey
+    expected_fps = exclusions_service._fingerprints_of(descriptor.canonical_smiles)
+    assert fps is not None and tuple(fps) == tuple(expected_fps)
+    assert isinstance(fps, tuple)
+    assert all(isinstance(part, bytes) for part in fps)
+    # 第二次调用命中缓存，返回同一个不可变对象
+    assert exclusions_service._parse_candidate_smiles(raw) is not None
+    assert exclusions_service._parse_candidate_smiles.cache_info().hits == 1
+
+    ref_fps, ref_inchikey = exclusions_service._parse_reference_structure("CCO")
+    assert isinstance(ref_fps, tuple)
+    assert ref_inchikey == exclusions_service.describe_smiles("CCO").inchikey
+    # 无法解析的结构与未缓存时的判定一致：不可用
+    assert exclusions_service._parse_reference_structure("C1CC(") == (None, "")
+
+    exclusions_service.clear_parse_caches()
+    assert exclusions_service._parse_candidate_smiles.cache_info().currsize == 0
+    assert exclusions_service._parse_reference_structure.cache_info().currsize == 0
+
+
+def test_parse_cache_bypasses_oversized_reference_structure() -> None:
+    """超长结构文本（大型 MolBlock / SDF）照常解析但不进缓存，内存有界。"""
+    from rdkit import Chem
+
+    exclusions_service.clear_parse_caches()
+    limit = exclusions_service.PARSE_CACHE_MAX_INPUT_LENGTH
+    molblock = Chem.MolToMolBlock(Chem.MolFromSmiles("CCO"))
+    long_sdf = f"{molblock}> <NOTE>\n{'x' * (limit + 100)}\n\n$$$$\n"
+    assert len(long_sdf) > limit
+
+    fps, inchikey = exclusions_service._reference_descriptor(long_sdf)
+    assert fps is not None
+    assert inchikey == exclusions_service.describe_smiles("CCO").inchikey
+    assert (fps, inchikey) == exclusions_service._compute_reference_structure(long_sdf)
+    info = exclusions_service._parse_reference_structure.cache_info()
+    assert (info.currsize, info.hits, info.misses) == (0, 0, 0)
+
+    # 短输入仍走缓存
+    exclusions_service._reference_descriptor("CCO")
+    assert exclusions_service._parse_reference_structure.cache_info().currsize == 1
+    exclusions_service.clear_parse_caches()
+
+
+@pytest.mark.asyncio
+async def test_filter_oversized_inputs_bypass_cache_with_same_result(
+    api_client, project, monkeypatch
+) -> None:
+    """超过长度上限的输入绕过缓存，过滤结果与走缓存时逐字段一致。"""
+    exclusions_service.clear_parse_caches()
+    created = await _create_list(
+        api_client,
+        project.id,
+        similarity_threshold=1.0,
+        items=[{"smiles": "CCO"}],
+    )
+    list_id = created.json()["data"]["exclusion_list_id"]
+    payload = {"smiles_list": ["CCO", "CCN"]}
+
+    cached = await api_client.post(
+        f"/api/v1/exclusion-lists/{list_id}:filter",
+        json=payload,
+        headers=_headers(VIEWER),
+    )
+    assert cached.status_code == 200, cached.text
+
+    exclusions_service.clear_parse_caches()
+    # 把上限压到 2：所有候选 SMILES 与参考条目都算「超长」
+    monkeypatch.setattr(exclusions_service, "PARSE_CACHE_MAX_INPUT_LENGTH", 2)
+    bypassed = await api_client.post(
+        f"/api/v1/exclusion-lists/{list_id}:filter",
+        json=payload,
+        headers=_headers(VIEWER),
+    )
+    assert bypassed.status_code == 200, bypassed.text
+    assert bypassed.json()["data"] == cached.json()["data"]
+    for cached_fn in (
+        exclusions_service._parse_candidate_smiles,
+        exclusions_service._parse_reference_structure,
+    ):
+        info = cached_fn.cache_info()
+        assert (info.currsize, info.hits, info.misses) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
 async def test_soft_deleted_list_rejects_item_mutation(api_client, project) -> None:
     created = await _create_list(
         api_client, project.id, items=[{"smiles": "CCO"}]
@@ -1295,7 +1442,7 @@ def test_exclusion_migration_upgrade_downgrade(tmp_path: Path) -> None:
         }
 
     assert {"exclusion_list", "exclusion_item"}.issubset(tables)
-    assert version is not None and version[0] == "20261207_05"
+    assert version is not None and version[0] == "20261209_01"
     assert {
         "ix_exclusion_list_project_created",
         "ix_exclusion_item_list_created",
@@ -1329,7 +1476,7 @@ def test_exclusion_migration_upgrade_downgrade(tmp_path: Path) -> None:
         version_again = conn.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone()
-    assert version_again is not None and version_again[0] == "20261207_05"
+    assert version_again is not None and version_again[0] == "20261209_01"
 
 
 def test_exclusion_migration_offline_sql(tmp_path: Path) -> None:

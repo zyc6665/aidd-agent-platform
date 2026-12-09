@@ -716,6 +716,118 @@ async def test_screen_uses_latest_metric_per_candidate(
 
 
 @pytest.mark.asyncio
+async def test_screen_window_dedup_across_multiple_versions(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project: Project,
+    task: Task,
+    candidates: list[Candidate],
+) -> None:
+    """库内 ROW_NUMBER() 取最新：多版本按 created_at DESC 取第一条，
+    created_at 相同时按 result_id DESC 决胜；历史行仍完整保留。"""
+    await _seed_screen_data(api_client, project, task, candidates)
+    first, _second, third = candidates
+
+    # v1：全部基线数据压到三天前
+    await db_session.execute(
+        sa_update(PredictionResult)
+        .where(PredictionResult.project_id == project.id)
+        .values(created_at=utcnow() - timedelta(days=3))
+    )
+    await db_session.commit()
+
+    # v2：c1 BBB 降到 0.20，压到两天前
+    v2 = await _post_batch(
+        api_client,
+        project.id,
+        task_id=task.id,
+        candidate_id=first.id,
+        metrics=[_metric("ADMET", "BBB", 0.20, verdict="POOR")],
+    )
+    assert v2.status_code == 200, v2.text
+    await db_session.execute(
+        sa_update(PredictionResult)
+        .where(
+            PredictionResult.project_id == project.id,
+            PredictionResult.created_at > utcnow() - timedelta(hours=1),
+        )
+        .values(created_at=utcnow() - timedelta(days=2))
+    )
+    await db_session.commit()
+
+    # v3：c1 BBB 回升到 0.85（最新）
+    v3 = await _post_batch(
+        api_client,
+        project.id,
+        task_id=task.id,
+        candidate_id=first.id,
+        metrics=[_metric("ADMET", "BBB", 0.85, verdict="GOOD")],
+    )
+    assert v3.status_code == 200, v3.text
+
+    history = (
+        await db_session.execute(
+            select(PredictionResult.result_id).where(
+                PredictionResult.candidate_id == first.id,
+                PredictionResult.metric_code == "BBB",
+            )
+        )
+    ).all()
+    assert len(history) == 3  # 取最新只影响查询，不删历史
+
+    screened = await _screen(
+        api_client,
+        project.id,
+        {"bbb_min": 0.80, "sort": [{"metric_code": "LOGP", "direction": "asc"}]},
+    )
+    # c1 最新 0.85 命中；v1 的 0.90、v2 的 0.20 都不参与判定；c2(0.40)、c3(0.75) 不满足
+    assert [item["candidate_id"] for item in screened["items"]] == [first.id]
+    assert screened["total"] == 1
+
+    # created_at 并列：c3 连写两版 BBB，强制同一时间戳，由 result_id DESC 决胜
+    for value in (0.95, 0.10):
+        response = await _post_batch(
+            api_client,
+            project.id,
+            task_id=task.id,
+            candidate_id=third.id,
+            metrics=[_metric("ADMET", "BBB", value)],
+        )
+        assert response.status_code == 200, response.text
+    tie_filter = (
+        PredictionResult.candidate_id == third.id,
+        PredictionResult.metric_code == "BBB",
+        PredictionResult.created_at > utcnow() - timedelta(hours=1),
+    )
+    await db_session.execute(
+        sa_update(PredictionResult)
+        .where(*tie_filter)
+        .values(created_at=utcnow() + timedelta(minutes=1))
+    )
+    await db_session.commit()
+    tied = (
+        await db_session.execute(
+            select(PredictionResult.result_id, PredictionResult.metric_value).where(
+                PredictionResult.candidate_id == third.id,
+                PredictionResult.metric_code == "BBB",
+                PredictionResult.created_at > utcnow(),
+            )
+        )
+    ).all()
+    assert len(tied) == 2
+    winner = max(tied, key=lambda row: str(row.result_id))
+
+    tie_screen = await _screen(
+        api_client,
+        project.id,
+        {"bbb_min": 0.92, "sort": [{"metric_code": "LOGP", "direction": "asc"}]},
+    )
+    expected = [third.id] if Decimal(str(winner.metric_value)) >= Decimal("0.92") else []
+    assert [item["candidate_id"] for item in tie_screen["items"]] == expected
+    assert tie_screen["total"] == len(expected)
+
+
+@pytest.mark.asyncio
 async def test_screen_hides_foreign_private_compounds(
     api_client: httpx.AsyncClient,
     db_session: AsyncSession,
@@ -1544,3 +1656,73 @@ def test_alembic_prediction_results_skips_missing_audit_logs_table(
         }
         assert "prediction_result" not in tables_after
         assert "audit_logs" not in tables_after
+
+
+def test_alembic_prediction_result_latest_index_upgrade_downgrade_and_sql(
+    tmp_path: Path,
+) -> None:
+    """20261209_01：复合索引升级 / 回滚 / 幂等 / 离线 --sql。"""
+    db_path = tmp_path / "prediction_latest_index.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
+    index_name = "ix_prediction_result_proj_cand_metric_created"
+    index_columns = ["project_id", "candidate_id", "metric_code", "created_at"]
+    legacy_indexes = {
+        "ix_prediction_result_project_created",
+        "ix_prediction_result_task_created",
+        "ix_prediction_result_project_metric",
+        "ix_prediction_result_candidate_created",
+    }
+
+    def _indexes() -> set[str]:
+        with sqlite3.connect(db_path) as conn:
+            return {
+                row[1]
+                for row in conn.execute("PRAGMA index_list('prediction_result')")
+            }
+
+    def _version() -> str | None:
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+        return row[0] if row else None
+
+    upgrade = _run_alembic("upgrade", "head", env=env)
+    assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
+    assert _version() == "20261209_01"
+    assert index_name in _indexes()
+    assert legacy_indexes.issubset(_indexes())
+    with sqlite3.connect(db_path) as conn:
+        columns = [
+            row[2] for row in conn.execute(f"PRAGMA index_info('{index_name}')")
+        ]
+    assert columns == index_columns
+
+    downgrade = _run_alembic("downgrade", "20261207_05", env=env)
+    assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
+    assert _version() == "20261207_05"
+    assert index_name not in _indexes()
+    assert legacy_indexes.issubset(_indexes())  # 回滚只删本迁移的索引
+
+    # 幂等：索引已被人工建好时，在线 upgrade 应跳过而不是报错
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            f"CREATE INDEX {index_name} ON prediction_result "
+            f"({', '.join(index_columns)})"
+        )
+    reupgrade = _run_alembic("upgrade", "head", env=env)
+    assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
+    assert _version() == "20261209_01"
+    assert index_name in _indexes()
+
+    offline_up = _run_alembic("upgrade", "20261207_05:20261209_01", "--sql", env=env)
+    assert offline_up.returncode == 0, offline_up.stderr or offline_up.stdout
+    assert (
+        f"CREATE INDEX {index_name} ON prediction_result "
+        f"({', '.join(index_columns)})"
+    ) in offline_up.stdout
+
+    offline_down = _run_alembic(
+        "downgrade", "20261209_01:20261207_05", "--sql", env=env
+    )
+    assert offline_down.returncode == 0, offline_down.stderr or offline_down.stdout
+    assert f"DROP INDEX {index_name}" in offline_down.stdout

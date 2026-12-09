@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
@@ -697,6 +698,94 @@ def _reference_molecule(structure_text: str) -> Any | None:
         return None
 
 
+#: 相似性过滤的解析缓存容量（候选 SMILES 与参考条目各一份）。
+PARSE_CACHE_MAXSIZE = 4096
+
+#: 只有长度不超过该值的输入才进解析缓存。缓存是进程级常驻的，以原始文本为键；
+#: 大型 MolBlock / SDF 如果无条件入缓存，常驻内存会随文本长度无界增长。超长
+#: 输入照常解析、只是不缓存，判定结果与缓存路径完全一致。
+PARSE_CACHE_MAX_INPUT_LENGTH = 4096
+
+
+def _compute_candidate_smiles(
+    raw: str,
+) -> tuple[str, str, tuple[bytes, bytes] | None]:
+    """候选 SMILES → ``(canonical_smiles, inchikey, (ecfp4, maccs) | None)``。
+
+    只读纯函数，返回值全部不可变（``str`` / ``bytes`` / ``tuple``），可以安全
+    跨请求缓存；RDKit 分子对象可变，绝不进缓存。SMILES 非法时
+    ``describe_smiles`` 抛出的 ``ValidationException`` 不会被缓存，下次照常重算
+    并报同样的错误。
+    """
+    descriptor = describe_smiles(raw)
+    return (
+        descriptor.canonical_smiles,
+        descriptor.inchikey,
+        _fingerprints_of(descriptor.canonical_smiles),
+    )
+
+
+def _compute_reference_structure(
+    structure_text: str,
+) -> tuple[tuple[bytes, bytes] | None, str]:
+    """排除条目结构文本 → ``((ecfp4, maccs) | None, 现算 InChIKey 或 "")``。
+
+    同一清单的条目在每次过滤时都要重新解析；按结构文本缓存后，重复过滤只付
+    一次 RDKit 解析成本。结构无法解析时返回 ``(None, "")``，与未缓存时的判定
+    完全一致（不可用条目仍计入 ``unusable_reference_count``）。
+    """
+    molecule = _reference_molecule(structure_text)
+    if molecule is None:
+        return None, ""
+    try:
+        payload = fingerprints_of_molecule(molecule)
+    except ValidationException:
+        fps: tuple[bytes, bytes] | None = None
+    else:
+        fps = (payload.fp_ecfp4, payload.fp_maccs)
+    try:
+        inchikey = inchikey_of_molecule(molecule)
+    except ValidationException:
+        inchikey = ""
+    return fps, inchikey
+
+
+#: 进程级缓存版本（键为原始文本，值不可变）。业务代码只经由下面两个分派函数
+#: 调用，由分派函数保证超长输入不进缓存、内存有界。
+_parse_candidate_smiles = functools.lru_cache(maxsize=PARSE_CACHE_MAXSIZE)(
+    _compute_candidate_smiles
+)
+_parse_reference_structure = functools.lru_cache(maxsize=PARSE_CACHE_MAXSIZE)(
+    _compute_reference_structure
+)
+
+
+def _is_cacheable(text: str) -> bool:
+    return len(text) <= PARSE_CACHE_MAX_INPUT_LENGTH
+
+
+def _candidate_descriptor(raw: str) -> tuple[str, str, tuple[bytes, bytes] | None]:
+    """短输入走缓存，超长输入直接解析（不入缓存，结果一致）。"""
+    if _is_cacheable(raw):
+        return _parse_candidate_smiles(raw)
+    return _compute_candidate_smiles(raw)
+
+
+def _reference_descriptor(
+    structure_text: str,
+) -> tuple[tuple[bytes, bytes] | None, str]:
+    """短结构文本走缓存，大型 MolBlock / SDF 直接解析（不入缓存，结果一致）。"""
+    if _is_cacheable(structure_text):
+        return _parse_reference_structure(structure_text)
+    return _compute_reference_structure(structure_text)
+
+
+def clear_parse_caches() -> None:
+    """清空相似性过滤的解析缓存（测试与 RDKit 升级后使用）。"""
+    _parse_candidate_smiles.cache_clear()
+    _parse_reference_structure.cache_clear()
+
+
 async def filter_smiles_by_exclusion_list(
     db: AsyncSession,
     *,
@@ -737,13 +826,12 @@ async def filter_smiles_by_exclusion_list(
     errors: list[dict[str, Any]] = []
     for index, raw in enumerate(smiles_list):
         try:
-            descriptor = describe_smiles(raw)
+            canonical_smiles, inchikey, fps = _candidate_descriptor(raw)
         except ValidationException as exc:
             errors.append(
                 {"index": index, "smiles": raw, "message": exc.message}
             )
             continue
-        fps = _fingerprints_of(descriptor.canonical_smiles)
         if fps is None:
             errors.append(
                 {"index": index, "smiles": raw, "message": "分子指纹计算失败"}
@@ -753,8 +841,8 @@ async def filter_smiles_by_exclusion_list(
             {
                 "index": index,
                 "smiles": raw,
-                "canonical_smiles": descriptor.canonical_smiles,
-                "inchikey": descriptor.inchikey,
+                "canonical_smiles": canonical_smiles,
+                "inchikey": inchikey,
                 "fp_ecfp4": fps[0],
                 "fp_maccs": fps[1],
             }
@@ -787,25 +875,14 @@ async def filter_smiles_by_exclusion_list(
         )
         default_threshold = float(record.similarity_threshold)
         for item in items_by_list.get(record.exclusion_list_id, []):
-            molecule = _reference_molecule(item.structure_text)
-            item_fps: tuple[bytes, bytes] | None = None
-            if molecule is not None:
-                try:
-                    payload = fingerprints_of_molecule(molecule)
-                except ValidationException:
-                    payload = None
-                if payload is not None:
-                    item_fps = payload.fp_ecfp4, payload.fp_maccs
+            item_fps, parsed_inchikey = _reference_descriptor(
+                item.structure_text or ""
+            )
 
             # MolBlock 条目入库时无法通过 SMILES 补全 InChIKey；过滤时既然已经
             # 解析出分子，就现算一次。这样即使指纹不可用（如全零 MACCS），
-            # 同结构候选仍能按 InChIKey 精确命中。
-            item_inchikey = (item.inchikey or "").strip()
-            if not item_inchikey and molecule is not None:
-                try:
-                    item_inchikey = inchikey_of_molecule(molecule)
-                except ValidationException:
-                    item_inchikey = ""
+            # 同结构候选仍能按 InChIKey 精确命中。落库值优先。
+            item_inchikey = (item.inchikey or "").strip() or parsed_inchikey
 
             if item_fps is None:
                 has_text = bool((item.structure_text or "").strip())

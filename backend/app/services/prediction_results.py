@@ -12,7 +12,9 @@
   不允许借预测结果把分子结构带出来。
 
 跨方言口径：查询只用通用 SQL，不使用 ``SELECT DISTINCT``（达梦 DM8 默认
-拒绝对 CLOB 列做 DISTINCT）；聚合与排序在应用层完成，行数按项目受控。
+拒绝对 CLOB 列做 DISTINCT）；筛查的「取最新」用 ``ROW_NUMBER() OVER``
+窗口函数在库内完成（PostgreSQL、SQLite 3.25+、达梦 8 均支持），只把每个
+``(candidate_id, metric_code)`` 的最新一行拉回应用层做 Decimal 精确过滤与排序。
 """
 
 from __future__ import annotations
@@ -359,10 +361,38 @@ async def screen_prediction_results(
         conditions.append(PredictionResult.task_id == data.task_id)
     if data.metric_group:
         conditions.append(PredictionResult.metric_group == data.metric_group.upper())
+    # 任务级指标（没有候选物）不参与候选物排名，直接在库内排除。
+    conditions.append(PredictionResult.candidate_id.isnot(None))
+
+    # 库内取最新：每个 (candidate_id, metric_code) 按 created_at DESC、
+    # result_id DESC 编号，只取 rn = 1。task_id / metric_group 过滤在窗口
+    # 之前生效，与旧实现「先过滤、再在 Python 里后写覆盖先写」完全等价。
+    # 子查询只投影主键与序号，不涉及大字段；ROW_NUMBER() OVER 在
+    # PostgreSQL、SQLite 3.25+、达梦 8 上均可执行。
+    ranked = (
+        select(
+            PredictionResult.result_id.label("result_id"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    PredictionResult.candidate_id,
+                    PredictionResult.metric_code,
+                ),
+                order_by=(
+                    PredictionResult.created_at.desc(),
+                    PredictionResult.result_id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(*conditions)
+        .subquery("ranked_prediction_result")
+    )
     rows = (
         await db.execute(
             select(PredictionResult)
-            .where(*conditions)
+            .join(ranked, ranked.c.result_id == PredictionResult.result_id)
+            .where(ranked.c.rn == 1)
             .order_by(
                 PredictionResult.created_at.asc(),
                 PredictionResult.result_id.asc(),
@@ -372,9 +402,6 @@ async def screen_prediction_results(
 
     latest: dict[str, dict[str, PredictionResult]] = {}
     for row in rows:
-        if not row.candidate_id:
-            # 任务级指标（没有候选物）不参与候选物排名。
-            continue
         latest.setdefault(str(row.candidate_id), {})[str(row.metric_code)] = row
 
     candidate_ids = list(latest.keys())

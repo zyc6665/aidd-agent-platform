@@ -105,6 +105,15 @@ class PredictionResult(Base):
             "candidate_id",
             "created_at",
         ),
+        # 筛查「取最新」窗口函数：项目等值 + 分区键 (candidate_id, metric_code)
+        # + 排序键 created_at（迁移 20261209_01）。
+        Index(
+            "ix_prediction_result_proj_cand_metric_created",
+            "project_id",
+            "candidate_id",
+            "metric_code",
+            "created_at",
+        ),
     )
 
     result_id = Column(
