@@ -36,6 +36,8 @@ spec:
       labels:
         app.kubernetes.io/name: minio
         app.kubernetes.io/part-of: aidd
+        # 供 network-policies-dev.yaml 选择数据面 Pod；不进入不可变的 spec.selector。
+        aidd.io/purpose: object-storage
     spec:
       securityContext:
         runAsNonRoot: true

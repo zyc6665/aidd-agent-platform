@@ -353,21 +353,62 @@ def test_dev_workloads_run_non_root_and_drop_capabilities():
         assert container_security["capabilities"]["drop"] == ["ALL"]
 
 
+MODEL_JOBS_NAMESPACE = "aidd-model-jobs"
+PLATFORM_NAMESPACE = "aidd-system"
+STORAGE_NAMESPACE = "aidd-storage"
+
+
+def _network_policy(name: str, namespace: str) -> dict:
+    for item in _resources("network-policies-dev.yaml"):
+        meta = item.get("metadata", {})
+        if (
+            item.get("kind") == "NetworkPolicy"
+            and meta.get("name") == name
+            and meta.get("namespace") == namespace
+        ):
+            return item
+    raise AssertionError(f"missing NetworkPolicy {namespace}/{name}")
+
+
+def _peer_namespaces(peers: list[dict]) -> set[str]:
+    """只接受「纯 namespaceSelector + metadata.name」形式的对端。
+
+    ipBlock、空选择器或额外标签都可能悄悄放大可达范围，一律视为失败。
+    """
+    namespaces = set()
+    for peer in peers:
+        assert set(peer) == {"namespaceSelector"}, peer
+        labels = peer["namespaceSelector"]["matchLabels"]
+        assert set(labels) == {"kubernetes.io/metadata.name"}, labels
+        namespaces.add(labels["kubernetes.io/metadata.name"])
+    return namespaces
+
+
+def _rule_ports(rule: dict) -> set[tuple[str, int]]:
+    return {(port.get("protocol", "TCP"), port["port"]) for port in rule["ports"]}
+
+
 def test_dev_network_policies_default_deny_and_allow_only_required_ports():
     """开发数据面必须有默认拒绝策略，且只放行必要端口。"""
     policies = _resources("network-policies-dev.yaml")
     by_name = {}
     for policy in policies:
         assert policy["kind"] == "NetworkPolicy"
-        assert policy["spec"]["podSelector"]
+        assert "podSelector" in policy["spec"]
+        # 只有任务命名空间允许 `podSelector: {}`（整命名空间生效）；
+        # 数据面策略仍必须显式限定到数据服务 Pod。
+        if policy["metadata"]["namespace"] != MODEL_JOBS_NAMESPACE:
+            assert policy["spec"]["podSelector"]
         by_name.setdefault(policy["metadata"]["name"], []).append(policy)
 
     for name in (
         "aidd-default-deny-data",
         "aidd-default-deny-storage",
+        "aidd-default-deny-model-jobs",
         "aidd-allow-data-ingress",
         "aidd-allow-storage-ingress",
         "aidd-allow-dns-egress",
+        "aidd-allow-model-jobs-egress",
     ):
         assert name in by_name
 
@@ -385,7 +426,162 @@ def test_dev_network_policies_default_deny_and_allow_only_required_ports():
         for rule in policy["spec"]["ingress"]
         for port in rule["ports"]
     }
-    assert allowed_ports <= {5432, 6379, 9000, 9001, 5000}
+    assert allowed_ports <= {5432, 5236, 6379, 9000, 9001, 5000}
+
+
+def test_dev_data_ingress_isolates_model_jobs_from_database_and_redis():
+    """#383 / 附件 3 #2：任务容器不得直连 PostgreSQL / 达梦 / Redis。"""
+    policy = _network_policy("aidd-allow-data-ingress", PLATFORM_NAMESPACE)
+    rules = policy["spec"]["ingress"]
+    assert rules, "aidd-allow-data-ingress 缺少 ingress 规则"
+
+    data_ports: set[tuple[str, int]] = set()
+    for rule in rules:
+        assert rule.get("from"), "缺少 from 的 ingress 规则等于放行全部来源"
+        assert _peer_namespaces(rule["from"]) == {PLATFORM_NAMESPACE}
+        data_ports |= _rule_ports(rule)
+    assert data_ports == {("TCP", 5432), ("TCP", 5236), ("TCP", 6379)}
+    # 文本兜底：数据面放行策略里任何位置都不能出现任务命名空间。
+    assert MODEL_JOBS_NAMESPACE not in yaml.safe_dump(policy)
+
+
+def test_dev_storage_ingress_keeps_console_port_platform_only():
+    """MinIO S3 / Registry 对任务容器开放，MinIO 控制台 9001 仅平台可达。"""
+    policy = _network_policy("aidd-allow-storage-ingress", STORAGE_NAMESPACE)
+    reachable: dict[tuple[str, int], set[str]] = {}
+    for rule in policy["spec"]["ingress"]:
+        assert rule.get("from"), "缺少 from 的 ingress 规则等于放行全部来源"
+        sources = _peer_namespaces(rule["from"])
+        for port in _rule_ports(rule):
+            reachable.setdefault(port, set()).update(sources)
+
+    assert reachable == {
+        ("TCP", 9000): {PLATFORM_NAMESPACE, MODEL_JOBS_NAMESPACE},
+        ("TCP", 5000): {PLATFORM_NAMESPACE, MODEL_JOBS_NAMESPACE},
+        ("TCP", 9001): {PLATFORM_NAMESPACE},
+    }
+
+
+def test_dev_model_jobs_default_deny_and_minimal_egress():
+    """任务命名空间默认拒绝，出站仅 DNS 与对象存储/镜像仓库，禁止访问 aidd-system。"""
+    deny = _network_policy("aidd-default-deny-model-jobs", MODEL_JOBS_NAMESPACE)
+    assert deny["spec"]["podSelector"] == {}
+    assert set(deny["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    assert "ingress" not in deny["spec"]
+    assert "egress" not in deny["spec"]
+
+    egress_policy = _network_policy(
+        "aidd-allow-model-jobs-egress", MODEL_JOBS_NAMESPACE
+    )
+    spec = egress_policy["spec"]
+    assert spec["podSelector"] == {}
+    assert spec["policyTypes"] == ["Egress"]
+    assert "ingress" not in spec
+
+    reachable: dict[tuple[str, int], set[str]] = {}
+    for rule in spec["egress"]:
+        assert rule.get("to"), "缺少 to 的 egress 规则等于放行全部目的地"
+        assert rule.get("ports"), "缺少 ports 的 egress 规则等于放行全部端口"
+        targets = _peer_namespaces(rule["to"])
+        for port in _rule_ports(rule):
+            reachable.setdefault(port, set()).update(targets)
+
+    assert reachable == {
+        ("UDP", 53): {"kube-system"},
+        ("TCP", 53): {"kube-system"},
+        ("TCP", 9000): {STORAGE_NAMESPACE},
+        ("TCP", 5000): {STORAGE_NAMESPACE},
+    }
+    assert PLATFORM_NAMESPACE not in set().union(*reachable.values())
+
+    # 任务命名空间内不得出现其它放行策略，防止后续追加规则绕过隔离。
+    model_jobs_policies = {
+        item["metadata"]["name"]
+        for item in _resources("network-policies-dev.yaml")
+        if item["metadata"]["namespace"] == MODEL_JOBS_NAMESPACE
+    }
+    assert model_jobs_policies == {
+        "aidd-default-deny-model-jobs",
+        "aidd-allow-model-jobs-egress",
+    }
+
+
+def _selector_matches(selector: dict, labels: dict) -> bool:
+    """按 Kubernetes LabelSelector 语义判断 selector 是否匹配 labels。"""
+    for key, value in selector.get("matchLabels", {}).items():
+        if labels.get(key) != value:
+            return False
+    for expr in selector.get("matchExpressions", []):
+        key, operator = expr["key"], expr["operator"]
+        values = expr.get("values", [])
+        if operator == "In":
+            if key not in labels or labels[key] not in values:
+                return False
+        elif operator == "NotIn":
+            if key in labels and labels[key] in values:
+                return False
+        elif operator == "Exists":
+            if key not in labels:
+                return False
+        elif operator == "DoesNotExist":
+            if key in labels:
+                return False
+        else:
+            raise AssertionError(f"unsupported selector operator {operator}")
+    return True
+
+
+def _kustomized_workloads() -> list[dict]:
+    """默认 kustomization 实际会 apply 的工作负载。"""
+    kustomization = yaml.safe_load(
+        (DEPLOY_ROOT / "kustomization.yaml").read_text(encoding="utf-8")
+    )
+    # 若引入 commonLabels/labels 变换，下方基于源清单的匹配断言就不再等于渲染结果。
+    assert "commonLabels" not in kustomization
+    assert "labels" not in kustomization
+    return [
+        item
+        for filename in kustomization["resources"]
+        for item in _resources(filename)
+        if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet", "Job"}
+    ]
+
+
+def test_dev_data_plane_network_policies_select_real_workloads():
+    """数据面 NetworkPolicy 的 podSelector 必须真正选中对应 Pod，否则策略形同虚设。"""
+    data_workloads = {"aidd-postgres", "aidd-redis"}
+    storage_workloads = {"aidd-minio", "aidd-registry"}
+    expected = {
+        (PLATFORM_NAMESPACE, "aidd-default-deny-data"): data_workloads,
+        (PLATFORM_NAMESPACE, "aidd-allow-data-ingress"): data_workloads,
+        (PLATFORM_NAMESPACE, "aidd-allow-dns-egress"): data_workloads,
+        (STORAGE_NAMESPACE, "aidd-default-deny-storage"): storage_workloads,
+        (STORAGE_NAMESPACE, "aidd-allow-storage-ingress"): storage_workloads,
+        (STORAGE_NAMESPACE, "aidd-allow-dns-egress"): storage_workloads,
+    }
+    workloads = _kustomized_workloads()
+
+    for (namespace, name), workload_names in expected.items():
+        selector = _network_policy(name, namespace)["spec"]["podSelector"]
+        selected = {
+            workload["metadata"]["name"]
+            for workload in workloads
+            if workload["metadata"]["namespace"] == namespace
+            and _selector_matches(
+                selector,
+                workload["spec"]["template"]["metadata"].get("labels", {}),
+            )
+        }
+        assert selected == workload_names, f"{namespace}/{name} 选中 {selected}"
+
+    for workload in workloads:
+        template_labels = workload["spec"]["template"]["metadata"].get("labels", {})
+        # Deployment selector 必须仍能匹配自身 Pod template。
+        assert _selector_matches(workload["spec"]["selector"], template_labels)
+        # purpose 标签只加在 Pod template，不进入不可变的 spec.selector。
+        assert "aidd.io/purpose" not in workload["spec"]["selector"].get(
+            "matchLabels", {}
+        )
 
 
 # --- 4090 共享数据服务（deploy/k8s-dev/cnpharm-aidd） ---------------------------------

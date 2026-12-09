@@ -40,6 +40,8 @@ spec:
       labels:
         app.kubernetes.io/name: registry
         app.kubernetes.io/part-of: aidd
+        # 供 network-policies-dev.yaml 选择数据面 Pod；不进入不可变的 spec.selector。
+        aidd.io/purpose: image-registry
     spec:
       securityContext:
         runAsNonRoot: true

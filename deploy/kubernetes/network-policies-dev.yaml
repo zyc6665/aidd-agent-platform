@@ -1,7 +1,11 @@
 # 开发集群数据面的最小网络策略：
 # 1) 对数据服务 Pod 默认拒绝全部入站/出站；
-# 2) 仅放行平台命名空间到 PostgreSQL/Redis/MinIO/Registry 的必要端口；
-# 3) DNS 出站仅放行到 kube-system。
+# 2) 数据库（PostgreSQL 5432 / 达梦 8 5236）与 Redis（6379）仅允许平台命名空间
+#    aidd-system 访问；任务命名空间 aidd-model-jobs 不得直连（附件 3 #2 / #383）；
+# 3) MinIO S3（9000）/ Registry（5000）允许 aidd-system 与 aidd-model-jobs 访问，
+#    MinIO 控制台（9001）仅允许 aidd-system；
+# 4) aidd-model-jobs 默认拒绝全部入站/出站，仅放行 DNS 与对象存储/镜像仓库出站；
+# 5) DNS 出站仅放行到 kube-system。
 # 生产环境应在此基础上按实际拓扑收紧命名空间选择器。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -47,16 +51,16 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # 仅平台命名空间可访问数据库与 Redis；任务容器必须经平台 API 间接读写数据。
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: aidd-system
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: aidd-model-jobs
       ports:
         - protocol: TCP
           port: 5432
+        - protocol: TCP
+          port: 5236
         - protocol: TCP
           port: 6379
 ---
@@ -74,6 +78,7 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # MinIO S3 API 与镜像仓库：平台与任务容器均需访问（输入下载、结果上传、拉取镜像）。
     - from:
         - namespaceSelector:
             matchLabels:
@@ -85,9 +90,15 @@ spec:
         - protocol: TCP
           port: 9000
         - protocol: TCP
-          port: 9001
-        - protocol: TCP
           port: 5000
+    # MinIO 控制台属于运维入口，仅平台命名空间可达。
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aidd-system
+      ports:
+        - protocol: TCP
+          port: 9001
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -136,3 +147,45 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# 任务命名空间：整命名空间默认拒绝全部入站/出站。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aidd-default-deny-model-jobs
+  namespace: aidd-model-jobs
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# 任务命名空间最小出站：仅 DNS 与对象存储/镜像仓库；禁止访问 aidd-system（数据库/Redis）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aidd-allow-model-jobs-egress
+  namespace: aidd-model-jobs
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aidd-storage
+      ports:
+        - protocol: TCP
+          port: 9000
+        - protocol: TCP
+          port: 5000
