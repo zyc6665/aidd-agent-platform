@@ -87,9 +87,17 @@ def build_kubernetes_job_manifest(
     if weight_mounts:
         container["volumeMounts"] = weight_mounts
 
+    # 最小权限基线只由平台渲染，不读取 runtime 中的任何安全字段，工具无法借 runtime
+    # 提权或放宽限制（附件 3 #3 / Issue #384）。令牌隔离与 seccomp 无条件强制，
+    # 部署配置也不能关闭。
+    container["securityContext"] = _container_security_context(config)
+
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "serviceAccountName": config.service_account,
+        # 模型 Job 不访问 APIServer，任何配置下都不挂载 ServiceAccount 令牌。
+        "automountServiceAccountToken": False,
+        "securityContext": _pod_security_context(config),
         "containers": [container],
     }
     if weight_volumes:
@@ -123,6 +131,33 @@ def build_kubernetes_job_manifest(
         },
         "spec": job_spec,
     }
+
+
+def _pod_security_context(config: KubernetesJobExecutionConfig) -> dict[str, Any]:
+    """Pod 级安全上下文：seccomp 始终 RuntimeDefault，非 root 身份按部署配置开启。"""
+    context: dict[str, Any] = {}
+    if config.run_as_non_root:
+        context["runAsNonRoot"] = True
+    if config.run_as_user is not None:
+        context["runAsUser"] = config.run_as_user
+    if config.run_as_group is not None:
+        context["runAsGroup"] = config.run_as_group
+    if config.fs_group is not None:
+        context["fsGroup"] = config.fs_group
+    # 显式声明而不依赖 kubelet --seccomp-default：未开启该开关的节点上会退回 Unconfined。
+    context["seccompProfile"] = {"type": "RuntimeDefault"}
+    return context
+
+
+def _container_security_context(config: KubernetesJobExecutionConfig) -> dict[str, Any]:
+    """容器级安全上下文：始终禁止提权并丢弃全部 Linux capabilities。"""
+    context: dict[str, Any] = {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    if config.read_only_root_filesystem:
+        context["readOnlyRootFilesystem"] = True
+    return context
 
 
 def _weight_mounts(

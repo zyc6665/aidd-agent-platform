@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.execution.contracts import (
     ExecutionArtifactCollection,
@@ -60,8 +60,27 @@ class KubernetesJobExecutionConfig(BaseModel):
     # GPU 扩展资源名：NVIDIA 集群为 nvidia.com/gpu；海光 DCU 集群切换为
     # device plugin 暴露的资源名（如 hygon.com/dcu）。
     gpu_resource_name: str = Field(default="nvidia.com/gpu", min_length=1, max_length=63)
+    # 最小权限基线（附件 3 #3 / Issue #384）：automountServiceAccountToken=false、
+    # seccompProfile=RuntimeDefault、禁止提权、丢弃全部 capabilities 由 manifest 无条件
+    # 注入，不提供配置开关；以下仅为按镜像改造进度开启的强化项，经 K8S_ADAPTER_* 覆盖。
+    # 现有科学计算镜像多数未声明非 root USER，默认不强制，避免 Pod 因
+    # CreateContainerConfigError 起不来；镜像完成非 root 改造后由部署侧开启。
+    run_as_non_root: bool = False
+    run_as_user: int | None = Field(default=None, ge=0, le=2147483647)
+    run_as_group: int | None = Field(default=None, ge=0, le=2147483647)
+    fs_group: int | None = Field(default=None, ge=0, le=2147483647)
+    # 模型常向 /tmp、工作目录写临时文件，默认不启用只读根文件系统。
+    read_only_root_filesystem: bool = False
 
+    # extra="forbid"：传入 automount_service_account_token / seccomp_profile_type 等
+    # 试图关闭基线的字段会直接校验失败。
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _validate_non_root_identity(self) -> "KubernetesJobExecutionConfig":
+        if self.run_as_non_root and self.run_as_user == 0:
+            raise ValueError("run_as_user must not be 0 when run_as_non_root is enabled")
+        return self
 
     @field_validator("node_selector")
     @classmethod

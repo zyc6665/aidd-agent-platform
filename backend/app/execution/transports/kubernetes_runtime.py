@@ -120,6 +120,23 @@ def _parse_json_list(raw: str | None, name: str) -> list[dict[str, Any]]:
     return parsed
 
 
+def _security_context_kwargs(settings: Any) -> dict[str, Any]:
+    """从部署侧 K8S_ADAPTER_* 配置读取 Job Pod 可调强化项。
+
+    令牌隔离（automountServiceAccountToken=false）与 seccompProfile=RuntimeDefault
+    由 manifest 无条件强制，这里不读取也不传递任何可关闭它们的配置。
+    """
+    return {
+        "run_as_non_root": bool(getattr(settings, "K8S_ADAPTER_RUN_AS_NON_ROOT", False)),
+        "run_as_user": getattr(settings, "K8S_ADAPTER_RUN_AS_USER", None),
+        "run_as_group": getattr(settings, "K8S_ADAPTER_RUN_AS_GROUP", None),
+        "fs_group": getattr(settings, "K8S_ADAPTER_FS_GROUP", None),
+        "read_only_root_filesystem": bool(
+            getattr(settings, "K8S_ADAPTER_READ_ONLY_ROOT_FILESYSTEM", False)
+        ),
+    }
+
+
 def _build_in_cluster(settings: Any) -> tuple[KubernetesSecretProvider, httpx.AsyncClient]:
     token_file = Path(
         getattr(
@@ -270,6 +287,8 @@ def build_kubernetes_runtime(settings: Any) -> KubernetesRuntime | None:
                 "K8S_ADAPTER_GPU_RESOURCE_NAME",
                 "nvidia.com/gpu",
             ),
+            # 最小权限基线（附件 3 #3），默认值见 KubernetesJobExecutionConfig。
+            **_security_context_kwargs(settings),
         ),
         secret_provider=provider,
         transport=transport,

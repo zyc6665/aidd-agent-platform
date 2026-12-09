@@ -143,3 +143,75 @@ def test_direct_runtime_configurator_does_not_touch_managed_gateway_when_not_dir
 
     assert main.configure_direct_managed_execution_runtime() is None
     assert calls == []
+
+
+def test_runtime_security_context_settings_default_to_least_privilege_baseline():
+    from app.config import Settings
+    from app.execution.transports.kubernetes_runtime import _security_context_kwargs
+
+    assert _security_context_kwargs(Settings(EXECUTOR_ENABLED_K8S=False)) == {
+        "run_as_non_root": False,
+        "run_as_user": None,
+        "run_as_group": None,
+        "fs_group": None,
+        "read_only_root_filesystem": False,
+    }
+
+
+def test_runtime_security_context_settings_are_overridable_by_deployment():
+    from app.config import Settings
+    from app.execution.adapters.kubernetes import KubernetesJobExecutionConfig
+    from app.execution.adapters.kubernetes_manifest import _pod_security_context
+    from app.execution.transports.kubernetes_runtime import _security_context_kwargs
+
+    settings = Settings(
+        EXECUTOR_ENABLED_K8S=False,
+        K8S_ADAPTER_RUN_AS_NON_ROOT=True,
+        K8S_ADAPTER_RUN_AS_USER=1000,
+        K8S_ADAPTER_RUN_AS_GROUP=1000,
+        K8S_ADAPTER_FS_GROUP=1000,
+        K8S_ADAPTER_READ_ONLY_ROOT_FILESYSTEM=True,
+    )
+
+    config = KubernetesJobExecutionConfig(
+        cluster_alias="platform",
+        namespace="model-jobs",
+        credential_ref="platform-k8s",
+        service_account="model-runner",
+        **_security_context_kwargs(settings),
+    )
+
+    assert config.run_as_non_root is True
+    assert config.run_as_user == 1000
+    assert config.run_as_group == 1000
+    assert config.fs_group == 1000
+    assert config.read_only_root_filesystem is True
+    # 令牌挂载与 seccomp 不是可配置字段，强化项打开后 seccomp 仍为 RuntimeDefault。
+    assert "automount_service_account_token" not in KubernetesJobExecutionConfig.model_fields
+    assert "seccomp_profile_type" not in KubernetesJobExecutionConfig.model_fields
+    assert _pod_security_context(config)["seccompProfile"] == {"type": "RuntimeDefault"}
+
+
+def test_runtime_security_context_settings_read_k8s_adapter_env(monkeypatch):
+    from app.config import Settings
+    from app.execution.transports.kubernetes_runtime import _security_context_kwargs
+
+    # 旧的关闭开关即使仍残留在部署环境里也不会被读取。
+    monkeypatch.setenv("K8S_ADAPTER_AUTOMOUNT_SERVICE_ACCOUNT_TOKEN", "true")
+    monkeypatch.setenv("K8S_ADAPTER_SECCOMP_PROFILE_TYPE", "")
+    monkeypatch.setenv("K8S_ADAPTER_RUN_AS_NON_ROOT", "true")
+    monkeypatch.setenv("K8S_ADAPTER_RUN_AS_USER", "1001")
+    monkeypatch.setenv("K8S_ADAPTER_READ_ONLY_ROOT_FILESYSTEM", "true")
+
+    kwargs = _security_context_kwargs(Settings(EXECUTOR_ENABLED_K8S=False))
+
+    assert set(kwargs) == {
+        "run_as_non_root",
+        "run_as_user",
+        "run_as_group",
+        "fs_group",
+        "read_only_root_filesystem",
+    }
+    assert kwargs["run_as_non_root"] is True
+    assert kwargs["run_as_user"] == 1001
+    assert kwargs["read_only_root_filesystem"] is True
