@@ -2958,7 +2958,6 @@ export default {
       templateLigandHint: 'Required. .sdf or .mol; use a template ligand with 3D coordinates.',
       referenceLigand: '3D reference ligand file (optional)',
       referenceLigandHint: 'Must be a 3D co-crystal or bound pose (.sdf/.mol) in the receptor coordinate frame; do not upload unaligned PubChem/RDKit conformers.',
-      vinaTemplateLigandPending: "Vina's template_ligand input slot is not wired to the backend yet (#284), so the reference-ligand 3D pharmacophore filter is unavailable. Switch to GNINA instead.",
       templateMode: 'Template mode',
       templateModeMcs: 'MCS core constraint',
       templateModeShape: 'Shape overlay',

@@ -2933,7 +2933,6 @@ export default {
       templateLigandHint: '必填，支持 .sdf / .mol；请使用带三维构象的模板配体。',
       referenceLigand: '3D 参考配体文件（可选）',
       referenceLigandHint: '必须是当前受体口袋坐标系下的 3D 共晶/结合姿态（.sdf/.mol）；请勿上传 PubChem 或 RDKit 直接生成的未对齐 3D 构象，否则坐标系不匹配会导致校验失败。',
-      vinaTemplateLigandPending: 'Vina 的 template_ligand 输入槽尚未接入后端（#284）：参考配体 3D 药效团过滤暂不可用，请改用 GNINA。',
       templateMode: '模板模式',
       templateModeMcs: 'MCS 骨架约束',
       templateModeShape: '形状叠合',

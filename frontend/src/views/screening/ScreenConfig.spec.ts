@@ -413,10 +413,15 @@ describe('ScreenConfig input sources', () => {
     await flushPromises()
 
     const groups = wrapper.findAllComponents(ARadioGroupStub)
-    // Vina 下参考配体与项目口袋产物入口都不渲染，只剩工作流、受体、配体三组来源。
-    expect(groups).toHaveLength(3)
-    groups[1]!.vm.$emit('update:value', 'project')
-    groups[2]!.vm.$emit('update:value', 'candidate')
+    // Vina 下项目口袋产物入口不渲染；参考配体入口已随 #284 后端契约补齐而开放。
+    expect(groups).toHaveLength(4)
+    // 按 testid 定位，避免依赖组的渲染顺序。
+    groups
+      .find(group => group.attributes('data-testid') === 'screen-config-receptor-source')!
+      .vm.$emit('update:value', 'project')
+    groups
+      .find(group => group.attributes('data-testid') === 'screen-config-ligand-source')!
+      .vm.$emit('update:value', 'candidate')
     await flushPromises()
 
     await wrapper.find('[data-testid="screen-config-target"]').setValue('t1')
@@ -1561,7 +1566,7 @@ describe('ScreenConfig input sources', () => {
     ])
   })
 
-  it('Vina：template_ligand 槽未接入（#284），隐藏参考配体并禁用 3D 药效团过滤', async () => {
+  it('Vina：启用参考配体与 3D 药效团过滤，提交三参数并绑定 template_ligand', async () => {
     const makeTextFile = (name: string, text: string) => {
       const file = new File([text], name)
       Object.defineProperty(file, 'text', { value: vi.fn().mockResolvedValue(text) })
@@ -1581,11 +1586,29 @@ describe('ScreenConfig input sources', () => {
     vm.inlineText = 'CCO\tethanol'
     await flushPromises()
 
-    // Vina 不提供参考配体入口，药效团开关禁用并明确提示槽位尚未接入。
-    expect(wrapper.find('[data-testid="screen-reference-ligand-section"]').exists()).toBe(false)
+    // 参考配体入口对 Vina 同样开放；未上传前药效团开关禁用并提示需要参考配体。
+    expect(wrapper.find('[data-testid="screen-reference-ligand-section"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="screening-pharmacophore-reference-hint"]').text())
-      .toContain('screening.config.vinaTemplateLigandPending')
+      .toContain('screening.config.pharmacophoreNeedsReference')
+
+    const referenceUpload = wrapper
+      .findAllComponents(AUploadStub)
+      .find(item => item.attributes('data-testid') === 'screen-reference-ligand-upload')!
+    const accepted = (referenceUpload.props('beforeUpload') as (f: File) => boolean)(
+      makeTextFile('reference.sdf', 'reference')
+    )
+    expect(accepted).toBe(false)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screen-reference-ligand-name"]').text()).toContain('reference.sdf')
+    expect(wrapper.find('[data-testid="screening-pharmacophore-filter"]').attributes('disabled')).toBeUndefined()
+
+    await wrapper.find('[data-testid="screening-pharmacophore-filter"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="screening-pharmacophore-params"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="screening-pharmacophore-tolerance"]').setValue('2.2')
+    await wrapper.find('[data-testid="screening-pharmacophore-min-match-ratio"]').setValue('0.65')
+    await flushPromises()
 
     await wrapper.find('[data-testid="screen-config-submit"]').trigger('click')
     await flushPromises()
@@ -1594,14 +1617,17 @@ describe('ScreenConfig input sources', () => {
     const payload = submitToolTaskMock.mock.calls[0]![0] as {
       params: Record<string, unknown>
       standardInputUploads: Record<string, string>
+      inputBindings: Record<string, string>
     }
-    expect(payload.params).not.toHaveProperty('pharmacophore_filter')
-    expect(payload.params).not.toHaveProperty('pharmacophore_tolerance')
-    expect(payload.params).not.toHaveProperty('pharmacophore_min_match_ratio')
-    expect(payload.standardInputUploads).not.toHaveProperty('template_ligand')
+    expect(payload.params).toMatchObject({
+      pharmacophore_filter: true,
+      pharmacophore_tolerance: 2.2,
+      pharmacophore_min_match_ratio: 0.65
+    })
+    expect(payload.standardInputUploads.template_ligand).toBe('file-uploaded')
   })
 
-  it('Vina 下若程序化启用 3D 药效团，handleSubmit 仍拦截并提示槽位未接入', async () => {
+  it('Vina 下若程序化启用 3D 药效团但未提供参考配体，handleSubmit 仍拦截', async () => {
     const wrapper = mountPage()
     await flushPromises()
     const vm = wrapper.vm as unknown as {
@@ -1616,7 +1642,7 @@ describe('ScreenConfig input sources', () => {
 
     expect(submitToolTaskMock).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="screen-config-error"]').text())
-      .toContain('screening.config.vinaTemplateLigandPending')
+      .toContain('screening.config.pharmacophoreNeedsReference')
   })
 
   it('shows numbered receptor cascade labels and binds empty values as undefined', async () => {
@@ -1849,7 +1875,7 @@ describe('ScreenConfig input sources', () => {
   })
 
   const bindingMatrix = [
-    { engine: 'vina', allowsPocketArtifact: false, allowsTemplateArtifact: false },
+    { engine: 'vina', allowsPocketArtifact: false, allowsTemplateArtifact: true },
     { engine: 'gnina', allowsPocketArtifact: true, allowsTemplateArtifact: true }
   ] as const
 
@@ -1928,7 +1954,7 @@ describe('ScreenConfig input sources', () => {
     }
   )
 
-  it('切换引擎会清空项目口袋/模板产物绑定，切回 Vina 时来源回到本地上传', async () => {
+  it('切换引擎清空只属于 GNINA 的项目口袋绑定，参考配体绑定在两端通用予以保留', async () => {
     route.query = { project_id: 'p1' }
     mockModelState.optionsRef!.value = [
       { slug: 'autodock-vina-docking' },
@@ -1963,8 +1989,9 @@ describe('ScreenConfig input sources', () => {
 
     expect(vm.selectedPocketArtifactId).toBe('')
     expect(vm.pocketSource).toBe('upload')
-    expect(vm.selectedTemplateArtifactId).toBe('')
-    expect(vm.templateLigandSource).toBe('upload')
+    // template_ligand 在 GNINA / Vina 两端契约一致，切到 Vina 不再清空参考配体绑定。
+    expect(vm.selectedTemplateArtifactId).toBe('version-reference')
+    expect(vm.templateLigandSource).toBe('project')
   })
 
   it('口袋产物只认显式 binding_pocket 类型，蛋白质 PDB 不会因扩展名泄漏进可选列表', async () => {
