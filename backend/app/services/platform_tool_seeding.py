@@ -441,6 +441,19 @@ def _load_head_models() -> dict[str, dict]:
     if isinstance(vina_manifest, dict):
         align_mod.patch_vina_schema(vina_manifest.get("parameters_schema"), forward=True)
 
+    # 20261209_03：Vina 补 3D 参考配体药效团过滤参数（#284）。template_ligand 槽只有在
+    # 参数契约声明了这三项后才真正可用，否则 additionalProperties=false 会把提交拒掉。
+    vina_pharma_mod = _load_migration_module(
+        "20261209_03_vina_pharmacophore_filter_params.py"
+    )
+    vina_pharma_mod.patch_vina_pharmacophore_schema(
+        vina_cfg.get("parameters_schema"), forward=True
+    )
+    if isinstance(vina_manifest, dict):
+        vina_pharma_mod.patch_vina_pharmacophore_schema(
+            vina_manifest.get("parameters_schema"), forward=True
+        )
+
     return models
 
 
