@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -20,6 +20,11 @@ from app.cache import get_cache
 from app.database.session import init_db
 from app.api.v1 import api_router
 from app.artifact_standards.registry import StandardArtifactRegistryError
+from app.auth.cookies import (
+    OIDC_STATE_COOKIE_NAME,
+    OIDC_STATE_COOKIE_PATH,
+    clear_oidc_state_cookie,
+)
 from app.common.exceptions import AppException
 from app.common.responses import error_response
 from app.common.time import isoformat_utc, utcnow
@@ -152,13 +157,35 @@ async def lifespan(app: FastAPI):
     logger.info("应用关闭")
 
 
+#: OIDC 回调路由完整路径（state Cookie 的 Path 正是其父路径）。
+_OIDC_CALLBACK_PATH = f"{OIDC_STATE_COOKIE_PATH}/callback"
+
+
+def _clear_oidc_state_on_callback_error(request: Request, response: Response) -> None:
+    """OIDC 回调的框架级错误响应（422 / 意外 500 等）同样清除 state 绑定 Cookie。
+
+    回调路由自身只兜住 ``AppException``：请求体校验失败在进入路由函数前就抛出
+    ``RequestValidationError``，意外异常则一路冒泡到 ``ServerErrorMiddleware``——这些
+    响应都由全局处理器生成、不经过路由，不在这里补删的话，残留的一次性绑定 Cookie
+    会挂到 TTL 过期。仅当路径为回调且请求确实带着该 Cookie 时才追加 ``Set-Cookie``。
+
+    全部用 ``getattr``：既有单测会把 request 传成 ``SimpleNamespace`` 桩对象。
+    """
+    path = getattr(getattr(request, "url", None), "path", None)
+    if path != _OIDC_CALLBACK_PATH:
+        return
+    cookies = getattr(request, "cookies", None) or {}
+    if OIDC_STATE_COOKIE_NAME in cookies:
+        clear_oidc_state_cookie(response)
+
+
 # 全局异常处理器
 async def app_exception_handler(request: Request, exc: AppException):
     """处理应用异常"""
     # ``BusinessException`` 携带独立 ``http_status``（信封业务码与 HTTP 状态可不同）；
     # 其余 AppException 仍以 code 作为 HTTP 状态。
     status_code = getattr(exc, "http_status", None) or exc.code
-    return JSONResponse(
+    response = JSONResponse(
         status_code=status_code,
         content={
             "code": exc.code,
@@ -170,6 +197,8 @@ async def app_exception_handler(request: Request, exc: AppException):
             "timestamp": isoformat_utc(utcnow()),
         }
     )
+    _clear_oidc_state_on_callback_error(request, response)
+    return response
 
 
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
@@ -193,9 +222,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             message="请求失败", code=exc.status_code, detail=detail
         )
     headers = getattr(exc, "headers", None)
-    return JSONResponse(
+    response = JSONResponse(
         status_code=exc.status_code, content=content, headers=headers
     )
+    _clear_oidc_state_on_callback_error(request, response)
+    return response
 
 
 async def validation_exception_handler(
@@ -208,7 +239,7 @@ async def validation_exception_handler(
     ``allow_nan=False`` 序列化会直接抛错，把本该 422 的请求变成 500。
     这里先把非有限浮点转成字符串，保证错误信封始终可序列化。
     """
-    return JSONResponse(
+    response = JSONResponse(
         status_code=422,
         content=error_response(
             message="请求参数校验失败",
@@ -221,6 +252,8 @@ async def validation_exception_handler(
             ),
         ),
     )
+    _clear_oidc_state_on_callback_error(request, response)
+    return response
 
 
 async def standard_artifact_registry_exception_handler(
@@ -260,7 +293,7 @@ async def general_exception_handler(request: Request, exc: Exception):
         trace_id or "-",
         exc_info=exc,
     )
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         headers={TRACE_ID_HEADER: trace_id} if trace_id else None,
         content={
@@ -272,6 +305,8 @@ async def general_exception_handler(request: Request, exc: Exception):
             "timestamp": isoformat_utc(utcnow()),
         }
     )
+    _clear_oidc_state_on_callback_error(request, response)
+    return response
 
 
 class ForwardedProtoHTTPSRedirectMiddleware(BaseHTTPMiddleware):

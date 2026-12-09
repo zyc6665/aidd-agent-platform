@@ -112,6 +112,7 @@ def create_celery_app() -> Celery:
             "app.worker.tasks.collect_celery_queue_lengths": {"queue": "monitoring"},
             "app.worker.tasks.collect_gpu_stats": {"queue": "monitoring"},
             "app.worker.tasks.run_alert_checks": {"queue": "monitoring"},
+            "app.worker.tasks.deliver_business_notification": {"queue": "monitoring"},
         },
 
         # 默认队列
@@ -127,6 +128,12 @@ def create_celery_app() -> Celery:
         # 并发控制
         worker_prefetch_multiplier=1,
         worker_concurrency=4,
+        # 限制 Redis broker 建连与读写超时，防止通知等后台 publish 无限挂起
+        broker_transport_options=(
+            {"socket_connect_timeout": 2.0, "socket_timeout": 5.0}
+            if broker_url.startswith(("redis://", "rediss://"))
+            else {}
+        ),
 
         # 任务重试
         task_acks_late=True,

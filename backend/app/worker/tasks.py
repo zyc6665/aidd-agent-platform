@@ -1,6 +1,8 @@
 # backend/app/worker/tasks.py
 """Celery 任务定义"""
 
+import queue
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
@@ -85,6 +87,162 @@ async def notify_task_complete(task_id: str, result: Optional[Dict[str, Any]] = 
 async def notify_task_error(task_id: str, error: str):
     """通知任务失败（SSE）。"""
     _publish_task_event(task_id, "error", error=error)
+
+
+BUSINESS_NOTIFICATION_QUEUE = "monitoring"
+
+
+def _optional_text(value: Any) -> Optional[str]:
+    return str(value) if value else None
+
+
+BUSINESS_NOTIFICATION_THREAD_NAME = "business-notification-enqueue"
+BUSINESS_NOTIFICATION_QUEUE_MAXSIZE = 64
+
+_business_notification_queue: "queue.Queue[tuple[Any, list, Dict[str, Any]]]" = (
+    queue.Queue(maxsize=BUSINESS_NOTIFICATION_QUEUE_MAXSIZE)
+)
+_business_notification_worker_lock = threading.Lock()
+_business_notification_worker_thread: Optional[threading.Thread] = None
+
+
+def _business_notification_worker_loop() -> None:
+    """常驻单 daemon 消费线程：串行排空有界通知队列，绝不无限新建线程。"""
+    while True:
+        publish, args, kwargs = _business_notification_queue.get()
+        try:
+            _enqueue_business_notification(publish, args, kwargs)
+        finally:
+            _business_notification_queue.task_done()
+
+
+def _ensure_business_notification_worker() -> None:
+    global _business_notification_worker_thread
+    if (
+        _business_notification_worker_thread is not None
+        and _business_notification_worker_thread.is_alive()
+    ):
+        return
+    with _business_notification_worker_lock:
+        if (
+            _business_notification_worker_thread is not None
+            and _business_notification_worker_thread.is_alive()
+        ):
+            return
+        thread = threading.Thread(
+            target=_business_notification_worker_loop,
+            name=BUSINESS_NOTIFICATION_THREAD_NAME,
+            daemon=True,
+        )
+        thread.start()
+        _business_notification_worker_thread = thread
+
+
+def _enqueue_business_notification(
+    publish: Any, args: list, kwargs: Dict[str, Any]
+) -> None:
+    """后台线程体：同步 broker publish 只发生在这里，不占用终态主路径。
+
+    ``publish`` 必须是调用线程里解析好的 ``deliver_business_notification.apply_async``：
+    ``shared_task`` 返回按线程 ``current_app`` 解析的 Proxy，若在新线程里再解析可能落到
+    Celery 默认 app（错误 broker）。``retry=False`` 关闭 kombu 发布重试（默认按
+    retry_policy 退避重连，broker 不可达时会卡住数秒）；任何异常只记异常类名（broker URL
+    可能带口令），绝不外抛。
+    """
+    try:
+        publish(
+            args=args,
+            kwargs=kwargs,
+            queue=BUSINESS_NOTIFICATION_QUEUE,
+            retry=False,
+        )
+    except Exception as e:  # noqa: BLE001  通知绝不阻断任务主流程
+        logger.warning("业务消息通知投递失败（已忽略）: %s", type(e).__name__)
+
+
+async def notify_business_gateway(task: Any, status: str) -> None:
+    """任务终态推送业务消息网关（附件1 §3.5.1）：终态主路径零阻塞、发布队列有界。
+
+    * 默认关闭（``NOTIFY_GATEWAY_ENABLED=False``）时零开销直接返回；
+    * 启用后将 ``(apply_async, args, kwargs)`` 放入有界队列（上限
+      ``BUSINESS_NOTIFICATION_QUEUE_MAXSIZE``），由单一常驻 daemon 线程异步执行
+      ``apply_async(..., retry=False)`` 投到 ``monitoring`` 队列；队列满时立即丢弃并记
+      warning，避免 broker 抖动导致线程或内存无限堆积；
+    * 直连 / 无 Celery broker 模式下没有消费者，安全 no-op；
+    * 投递的任何异常只记脱敏日志（异常类名），绝不影响任务结果。
+    """
+    if not settings.NOTIFY_GATEWAY_ENABLED:
+        return
+    try:
+        if use_direct_task_execution():
+            logger.debug("直连执行模式无 Celery 消费者，跳过业务消息通知投递")
+            return
+        args = [str(getattr(task, "id", "") or ""), str(status)]
+        kwargs = {
+            "user_id": _optional_text(getattr(task, "user_id", None)),
+            "project_id": _optional_text(getattr(task, "project_id", None)),
+        }
+        publish = deliver_business_notification.apply_async  # 在调用线程内解析 Proxy
+        _ensure_business_notification_worker()
+        try:
+            _business_notification_queue.put_nowait((publish, args, kwargs))
+        except queue.Full:
+            logger.warning(
+                "业务消息通知发布队列已满（maxsize=%d），已丢弃本次终态通知",
+                BUSINESS_NOTIFICATION_QUEUE_MAXSIZE,
+            )
+    except Exception as e:  # noqa: BLE001  通知绝不阻断任务主流程
+        logger.warning("业务消息通知投递失败（已忽略）: %s", type(e).__name__)
+
+
+async def _deliver_business_notification_impl(
+    task_id: str,
+    status: str,
+    user_id: Optional[str],
+    project_id: Optional[str],
+) -> Dict[str, Any]:
+    import asyncio
+
+    from app.services.notification_gateway import (
+        notification_budget_seconds,
+        notify_task_terminal,
+    )
+
+    # 总超时与重试/退避全部复用网关实现；这里只再加一层硬兜底，防止客户端挂起占住 worker。
+    result = await asyncio.wait_for(
+        notify_task_terminal(task_id, status, user_id=user_id, project_id=project_id),
+        timeout=notification_budget_seconds() + 0.5,
+    )
+    return {
+        "delivered": bool(result.delivered),
+        "skipped": bool(result.skipped),
+        "attempts": result.attempts,
+        "error": result.error,
+    }
+
+
+@shared_task(name="app.worker.tasks.deliver_business_notification", ignore_result=True)
+def deliver_business_notification(
+    task_id: str,
+    status: str,
+    user_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在 monitoring 队列 worker 中投递任务终态业务消息；任何异常只记脱敏日志、不抛出。"""
+    if not settings.NOTIFY_GATEWAY_ENABLED:
+        return {"delivered": False, "skipped": True, "attempts": 0, "error": "disabled"}
+    try:
+        return run_coro_sync(
+            _deliver_business_notification_impl(task_id, status, user_id, project_id)
+        )
+    except Exception as e:  # noqa: BLE001  含 asyncio.TimeoutError
+        logger.warning("业务消息通知异常（已忽略）: %s", type(e).__name__)
+        return {
+            "delivered": False,
+            "skipped": False,
+            "attempts": 0,
+            "error": f"unexpected:{type(e).__name__}",
+        }
 
 
 # ==================== 工具任务执行 ====================
@@ -772,6 +930,8 @@ async def _execute_tool_task_impl_inner(
             # SSE 通知：任务完成
             await notify_task_log(task_id, "INFO", "任务执行成功")
             await notify_task_complete(task_id, output_result)
+            # 业务消息网关：默认关闭零开销；启用后失败只记脱敏日志，不影响返回值。
+            await notify_business_gateway(task, "completed")
 
             return output_result
 
@@ -1047,6 +1207,10 @@ async def _execute_tool_task_impl_inner(
             failure_notice = "任务执行超时" if task_timed_out else "任务执行失败"
             await notify_task_log(task_id, "ERROR", f"{failure_notice}: {str(e)}")
             await notify_task_error(task_id, str(e))
+            # 业务消息网关：只推送状态，不带原始异常；内部吞掉所有异常，原异常照常 raise。
+            await notify_business_gateway(
+                task, "timeout" if task_timed_out else "failed"
+            )
 
             raise
 

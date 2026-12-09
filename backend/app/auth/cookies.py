@@ -25,6 +25,10 @@ ACCESS_COOKIE_PATH = "/"
 REFRESH_COOKIE_PATH = "/api/v1/auth"
 CSRF_COOKIE_PATH = "/"
 
+#: OIDC 登录浏览器绑定 Cookie：只发往 OIDC 端点，承载本次 authorize 的一次性 state。
+OIDC_STATE_COOKIE_NAME = "cpumodel_oidc_state"
+OIDC_STATE_COOKIE_PATH = "/api/v1/auth/oidc"
+
 
 def generate_csrf_token() -> str:
     """生成不可预测的 CSRF token。"""
@@ -108,4 +112,36 @@ def clear_auth_cookies(response: Response) -> None:
         httponly=False,
         samesite=settings.COOKIE_SAMESITE,
         **common,
+    )
+
+
+def _oidc_state_samesite() -> str:
+    """固定 Lax（门户跳回前端后由前端同站 POST 回调）；跨站部署（none）跟随配置。"""
+    return "none" if settings.COOKIE_SAMESITE == "none" else "lax"
+
+
+def set_oidc_state_cookie(response: Response, state: str, *, max_age: int) -> None:
+    """下发 HttpOnly 短期 Cookie，把本次 OIDC state 绑定到发起登录的浏览器（防登录 CSRF）。
+
+    ``secure`` 取 ``COOKIE_SECURE``（生产环境由配置校验强制开启）。
+    """
+    response.set_cookie(
+        key=OIDC_STATE_COOKIE_NAME,
+        value=state,
+        max_age=max_age,
+        httponly=True,
+        samesite=_oidc_state_samesite(),
+        path=OIDC_STATE_COOKIE_PATH,
+        **_common_kwargs(),
+    )
+
+
+def clear_oidc_state_cookie(response: Response) -> None:
+    """删除 OIDC 浏览器绑定 Cookie（Path/Domain 与设置时一致）。"""
+    response.delete_cookie(
+        key=OIDC_STATE_COOKIE_NAME,
+        path=OIDC_STATE_COOKIE_PATH,
+        httponly=True,
+        samesite=_oidc_state_samesite(),
+        **_common_kwargs(),
     )

@@ -1,7 +1,6 @@
 """Tests for configuration security rules."""
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -625,3 +624,110 @@ class TestDeploymentHardeningSettings:
         assert explicit.docs_enabled is False
         assert explicit.resolved_rate_limit_backend == "redis"
         assert explicit.RATE_LIMIT_FAIL_MODE == "open"
+
+
+OIDC_PORTAL = "https://portal.internal.local"
+OIDC_JWKS_JSON = json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": "AQAB", "e": "AQAB"}]})
+
+
+def _oidc_settings(**overrides) -> dict[str, object]:
+    values: dict[str, object] = {
+        "AUTH_OIDC_ENABLED": True,
+        "AUTH_OIDC_AUTHORIZE_URL": f"{OIDC_PORTAL}/oauth2/authorize",
+        "AUTH_OIDC_TOKEN_URL": f"{OIDC_PORTAL}/oauth2/token",
+        "AUTH_OIDC_USERINFO_URL": f"{OIDC_PORTAL}/oauth2/userinfo",
+        "AUTH_OIDC_REDIRECT_URI": "https://aidd.example.com/sso/callback",
+        "AUTH_OIDC_CLIENT_ID": "aidd-platform",
+        "AUTH_OIDC_CLIENT_SECRET": "placeholder-client-secret",
+        "AUTH_OIDC_ISSUER": OIDC_PORTAL,
+        "AUTH_OIDC_JWKS_URL": "",
+        "AUTH_OIDC_JWKS_JSON": OIDC_JWKS_JSON,
+    }
+    values.update(overrides)
+    return values
+
+
+def _production_oidc(**overrides) -> Settings:
+    return Settings(
+        ENVIRONMENT="production",
+        DEBUG=False,
+        CORS_ORIGINS=["https://aidd.example.com"],
+        JWT_SECRET_KEY="j" * 32,
+        SETTINGS_ENCRYPTION_KEY="e" * 32,
+        **_production_runtime_settings("production"),
+        **_oidc_settings(**overrides),
+    )
+
+
+class TestOidcSettings:
+    def test_disabled_oidc_needs_no_issuer(self):
+        settings = Settings(ENVIRONMENT="development", AUTH_OIDC_ENABLED=False, AUTH_OIDC_ISSUER="")
+        assert settings.AUTH_OIDC_ENABLED is False
+
+    @pytest.mark.parametrize("environment", ["development", "production"])
+    def test_enabled_oidc_requires_issuer(self, environment):
+        with pytest.raises(ValueError, match="AUTH_OIDC_ISSUER must be configured"):
+            if environment == "production":
+                _production_oidc(AUTH_OIDC_ISSUER="")
+            else:
+                Settings(ENVIRONMENT="development", **_oidc_settings(AUTH_OIDC_ISSUER="  "))
+
+    def test_development_allows_http_endpoints_without_jwks(self):
+        settings = Settings(
+            ENVIRONMENT="development",
+            **_oidc_settings(
+                AUTH_OIDC_AUTHORIZE_URL="http://portal.internal.local/oauth2/authorize",
+                AUTH_OIDC_TOKEN_URL="http://portal.internal.local/oauth2/token",
+                AUTH_OIDC_USERINFO_URL="http://portal.internal.local/oauth2/userinfo",
+                AUTH_OIDC_REDIRECT_URI="http://localhost:5173/sso/callback",
+                AUTH_OIDC_ISSUER="http://portal.internal.local",
+                AUTH_OIDC_JWKS_JSON="",
+            ),
+        )
+        assert settings.AUTH_OIDC_ENABLED is True
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "AUTH_OIDC_AUTHORIZE_URL",
+            "AUTH_OIDC_TOKEN_URL",
+            "AUTH_OIDC_USERINFO_URL",
+            "AUTH_OIDC_REDIRECT_URI",
+        ],
+    )
+    def test_production_requires_https_endpoints(self, name):
+        with pytest.raises(ValueError, match=f"{name} must use https://"):
+            _production_oidc(**{name: "http://portal.internal.local/oauth2/x"})
+
+    def test_production_requires_jwks(self):
+        with pytest.raises(ValueError, match="AUTH_OIDC_JWKS_URL or AUTH_OIDC_JWKS_JSON"):
+            _production_oidc(AUTH_OIDC_JWKS_JSON="", AUTH_OIDC_JWKS_URL="")
+
+    def test_production_jwks_url_must_be_https(self):
+        with pytest.raises(ValueError, match="AUTH_OIDC_JWKS_URL must use https://"):
+            _production_oidc(
+                AUTH_OIDC_JWKS_JSON="",
+                AUTH_OIDC_JWKS_URL="http://portal.internal.local/oauth2/jwks",
+            )
+
+    @pytest.mark.parametrize(
+        "jwks",
+        [
+            {"AUTH_OIDC_JWKS_JSON": OIDC_JWKS_JSON},
+            {"AUTH_OIDC_JWKS_JSON": "", "AUTH_OIDC_JWKS_URL": f"{OIDC_PORTAL}/oauth2/jwks"},
+        ],
+        ids=["inline-json", "intranet-url"],
+    )
+    def test_production_complete_oidc_settings_pass(self, jwks):
+        settings = _production_oidc(**jwks)
+        assert settings.AUTH_OIDC_ENABLED is True
+        assert settings.AUTH_OIDC_ISSUER == OIDC_PORTAL
+
+    def test_env_example_documents_oidc_issuer_and_jwks(self):
+        example = Path(__file__).resolve().parents[1] / "backend" / ".env.example"
+        contents = example.read_text(encoding="utf-8")
+        lines = contents.splitlines()
+        assert "AUTH_OIDC_ISSUER=" in lines
+        assert "AUTH_OIDC_JWKS_URL=" in lines
+        assert "AUTH_OIDC_JWKS_JSON=" in lines
+        assert "启用时必填" in contents

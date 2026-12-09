@@ -198,6 +198,10 @@ def setup_logging(config: Optional[LogConfig] = None) -> None:
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
     logging.getLogger("celery").setLevel(logging.INFO)
+    # httpx/httpcore 在 INFO/DEBUG 会打印完整请求 URL（含 query，如 OIDC code、网关 token），
+    # 一律压到 WARNING；外部 URL 需要记录时由调用方经 redact_url 脱敏后自行输出。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     root_logger.info(
         f"Logging configured: level={config.level}, format={config.format}, output={config.output}"

@@ -326,6 +326,77 @@ class Settings(BaseSettings):
     LDAP_CA_CERT_FILE: str = ""
     LDAP_TLS_VALIDATE: bool = True
 
+    # ==================== 统一门户 OIDC SSO（附件1 §2.1 / D-03）====================
+    # 默认关闭；AUTH_OIDC_ENABLED=False 时 /auth/oidc/authorize|callback 返回 404，
+    # 现有本地 / LDAP 登录链路完全不受影响。端点只允许指向内网统一门户
+    # （如 http://portal.internal.local），不得配置任何公网地址。
+    AUTH_OIDC_ENABLED: bool = False
+    AUTH_OIDC_AUTHORIZE_URL: str = ""
+    AUTH_OIDC_TOKEN_URL: str = ""
+    AUTH_OIDC_USERINFO_URL: str = ""
+    AUTH_OIDC_CLIENT_ID: str = ""
+    # 仅服务端换取令牌时使用；绝不经 /auth/oidc/config 或日志外泄。
+    AUTH_OIDC_CLIENT_SECRET: str = ""
+    AUTH_OIDC_REDIRECT_URI: str = ""
+    AUTH_OIDC_SCOPES: str = "openid profile email"
+    AUTH_OIDC_TIMEOUT_SECONDS: float = 5.0
+    # 门户 claim 映射：role claim 命中 ADMIN_ROLES（逗号分隔，大小写不敏感）即平台 admin。
+    AUTH_OIDC_ROLE_CLAIM: str = "roles"
+    AUTH_OIDC_ADMIN_ROLES: str = "admin,aidd_admin"
+    AUTH_OIDC_ORG_CLAIM: str = "department"
+    # state（防 CSRF）在缓存中的有效期，一次性使用。
+    AUTH_OIDC_STATE_TTL_SECONDS: int = 600
+    # 启用 OIDC 时必填：id_token 的 iss 必须与之相等（内网门户签发者标识），
+    # 同时作为账号外部键的命名空间（ldap_dn = oidc:{sha256(issuer)[:16]}:{sub}）。
+    AUTH_OIDC_ISSUER: str = ""
+    # id_token 验签公钥（二选一）：内网 JWKS 地址，或离线预置的 JWKS JSON 文本（优先）。
+    # 生产环境启用 OIDC 时必须配置其一；开发环境都不配时只校验 claims 并打告警日志。
+    AUTH_OIDC_JWKS_URL: str = ""
+    AUTH_OIDC_JWKS_JSON: str = ""
+
+    # ==================== 业务消息通知网关（附件1 §3.5.1）====================
+    # 默认关闭；关闭时任务终态不发起任何外呼。失败只记脱敏日志，绝不阻断任务主流程。
+    NOTIFY_GATEWAY_ENABLED: bool = False
+    NOTIFY_GATEWAY_URL: Optional[str] = None
+    NOTIFY_GATEWAY_API_TOKEN: Optional[str] = None
+    NOTIFY_GATEWAY_TIMEOUT_SECONDS: float = 2.0
+    NOTIFY_GATEWAY_MAX_RETRIES: int = 2
+
+    @model_validator(mode="after")
+    def _validate_oidc_settings(self):
+        """启用统一门户 OIDC 时的强制项：issuer 必填；生产环境端点必须 HTTPS 且必须配 JWKS。"""
+        if not self.AUTH_OIDC_ENABLED:
+            return self
+        if not str(self.AUTH_OIDC_ISSUER or "").strip():
+            raise ValueError(
+                "AUTH_OIDC_ISSUER must be configured when AUTH_OIDC_ENABLED is true"
+            )
+        if self.ENVIRONMENT == "production":
+            for name in (
+                "AUTH_OIDC_AUTHORIZE_URL",
+                "AUTH_OIDC_TOKEN_URL",
+                "AUTH_OIDC_USERINFO_URL",
+                "AUTH_OIDC_REDIRECT_URI",
+            ):
+                value = str(getattr(self, name) or "").strip().lower()
+                if not value.startswith("https://"):
+                    raise ValueError(
+                        f"{name} must use https:// when AUTH_OIDC_ENABLED is true "
+                        "in production environment"
+                    )
+            jwks_url = str(self.AUTH_OIDC_JWKS_URL or "").strip()
+            jwks_json = str(self.AUTH_OIDC_JWKS_JSON or "").strip()
+            if not jwks_url and not jwks_json:
+                raise ValueError(
+                    "AUTH_OIDC_JWKS_URL or AUTH_OIDC_JWKS_JSON must be configured when "
+                    "AUTH_OIDC_ENABLED is true in production environment"
+                )
+            if jwks_url and not jwks_url.lower().startswith("https://"):
+                raise ValueError(
+                    "AUTH_OIDC_JWKS_URL must use https:// in production environment"
+                )
+        return self
+
     @model_validator(mode="after")
     def _validate_production_security(self):
         """生产环境强制校验安全关键配置。"""
