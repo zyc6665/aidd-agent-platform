@@ -1,0 +1,110 @@
+﻿commit,date,category,action,subject,files,top_paths
+7ff2b548,2026-11-30,工具/模型资产,保留（基线自带）,fix(ops): reject unbounded GROMACS trajectory frame counts (#235),2,"deploy,test"
+b21763aa,2026-11-30,工具/模型资产,保留（基线自带）,feat(gromacs): raise MD nsteps limit to 200 ns and add output_interval (#231),5,"""docs,backend,test"
+bb5b1e5c,2026-11-30,工具/模型资产,保留（基线自带）,fix(ops): guard Pocket2Mol beam probabilities and clamp batch seeds (#175) (#236),3,"deploy,test"
+d8bb44dd,2026-11-30,工具/模型资产,保留（基线自带）,fix(ops): harden GROMACS trajectory frame guard (#237),2,"deploy,test"
+fa6e6942,2026-11-30,工具/模型资产,保留（基线自带）,chore(ops): pin Pocket2Mol adaptor digest for taskset and beam guard (#175) (#238),4,"backend,test"
+00c155fc,2026-11-30,工具/模型资产,保留（基线自带）,chore(ops): rewrite Pocket2Mol digest by field and document registry check (#175) (#239),3,"backend,deploy,test"
+e9de172f,2026-11-30,平台核心,保留（基线自带）,fix(be): enforce tool parameters_schema at task creation (#232),19,"""docs,backend,test"
+00df9d77,2026-11-30,工具/模型资产,保留（基线自带）,feat(lddm): expose fragment linking mode in tool contract (#240) (#243),8,"backend,deploy,example,test"
+934aa634,2026-11-30,前端产品页,保留（基线自带）,feat(frontend): unify tool entries and support linker sketching (#240) (#244),22,frontend
+66c5dfdd,2026-11-30,平台核心,保留（基线自带）,fix(be): harden parameter schema and workflow failure handling (#242),35,"""docs,backend,test"
+c3ac6fc1,2026-12-01,平台核心,保留（基线自带）,fix(be): close workflow retry and composite sub-task gaps (#246),10,"backend,test"
+7c4289c4,2026-12-01,前端产品页,保留（基线自带）,feat(frontend): add RDKit descriptor mode to property prediction (#247) (#249),9,frontend
+75ad243b,2026-12-01,平台核心,保留（基线自带）,feat(data): parse structure files and preserve 3D in ligand preparation (#250) (#251),3,"backend,test"
+c540c7d8,2026-12-01,平台核心,保留（基线自带）,feat(data): standardize molecule uploads into table and 3D SDF (#250) (#252),8,"backend,test"
+0a9b0b17,2026-12-01,前端产品页,保留（基线自带）,feat(frontend): show molecule upload standardization summary (#250) (#253),13,frontend
+73399020,2026-12-01,平台核心,保留（基线自带）,fix(be): address molecule standardization review follow-ups (#250) (#254),6,"""docs,backend,test"
+dbd7a3f1,2026-12-01,前端产品页,保留（基线自带）,fix(frontend): warn when molecule standardization is skipped (#250) (#255),4,frontend
+75068088,2026-12-01,前端产品页,保留（基线自带）,"fix(frontend): fix sidebar collapse, add back navigation, and select LDDM fragments from project (#257)",15,frontend
+cd9b443a,2026-12-01,前端产品页,保留（基线自带）,fix(frontend): address #257 review follow-ups (#259),6,frontend
+31635dbc,2026-12-01,前端产品页,保留（基线自带）,fix(frontend): address #259 review P3 follow-ups (#261),5,frontend
+347b7e4c,2026-12-01,前端产品页,保留（基线自带）,fix(frontend): normalize trailing slash in same-path check (#262) (#263),2,frontend
+ecee18a8,2026-12-02,平台核心,保留（基线自带）,fix(contract): pin MolP-PC 1.1.2 digest and prevent seeding downgrade (#266) (#267),3,"backend,test"
+1545aca0,2026-12-02,工具/模型资产,保留（基线自带）,"feat(screening): add GNINA engine, RDKit template docking, and LDDM dock 3D scoring (#265)",28,"backend,deploy,example,frontend,test"
+90ed65b6,2026-12-02,工具/模型资产,保留（基线自带）,"fix(screening): fix GNINA submit 400, --device cuda crash, UI/UX & results rendering (#269)",20,"backend,deploy,frontend,test"
+d2c2216f,2026-12-02,工具/模型资产,保留（基线自带）,fix(screening): GNINA 同名配体 3D 构象唯一定位与口袋 PDB 自动回填对接中心 (#271),8,"deploy,frontend,test"
+53e20a81,2026-12-02,工具/模型资产,保留（基线自带）,fix(screening): 修复 GNINA 配置文案一致性、工具详情分类标签与空 SDF 3D 预览兜底 (#273),5,frontend
+95ddd326,2026-12-04,工具/模型资产,保留（基线自带）,fix(screening): 3D 详情页支持标准输入受体加载与 GNINA shape 模板漏斗修复 (#275),5,"deploy,frontend,test"
+39548178,2026-12-04,工具/模型资产,保留（基线自带）,fix(docking): 修复项目内上传 422、生成→筛选流转、表头本地化与 GNINA 失败诊断 (#277),15,"backend,deploy,frontend,test"
+6f67586d,2026-12-04,工具/模型资产,保留（基线自带）,feat(screening): GNINA 支持可选保留多构象（output_poses）与 3D 详情页同分子多姿势切换 (#279),20,"backend,deploy,example,frontend,test"
+d9470cc1,2026-12-04,工具/模型资产,保留（基线自带）,feat(screening): add reference-ligand 3D pharmacophore filtering for GNINA & Vina (#281),23,"backend,deploy,example,frontend,test"
+26a49a51,2026-12-04,前端产品页,保留（基线自带）,feat(screening): add project artifact pickers for receptor/reference ligand/pocket/single ligand and fix blank cascade selects (#283),5,frontend
+70c79567,2026-12-04,前端产品页,保留（基线自带）,feat(predict): add ADMET risk summary column and fix histogram median/dark-mode contrast & precision (#286),9,frontend
+577fac49,2026-12-05,前端产品页,保留（基线自带）,fix(predict): require docked/3D ligand SDF input for MSIGN affinity prediction (#288),4,frontend
+45381382,2026-12-05,平台核心,保留（基线自带）,fix(deps): pin opentelemetry-api==1.45.3 to keep FastAPI 0.162 telemetry working (#292),1,backend
+1027fe22,2026-12-05,前端产品页,保留（基线自带）,fix(predict): address PR #288 review follow-ups for MSIGN 3D SDF input (#290),5,"""docs,frontend"
+8bca5ab4,2026-12-05,前端产品页,保留（基线自带）,fix(predict): address PR #290 P3 refinements for MSIGN artifact picker (#294),4,frontend
+393b4a55,2026-12-05,前端产品页,保留（基线自带）,refactor(predict): simplify affinity result display (#296),6,frontend
+3835c2fc,2026-12-05,前端产品页,保留（基线自带）,feat(predict): ADMET risk overview and affinity histogram removal (#298),9,frontend
+b3aaa5d6,2026-12-05,前端产品页,保留（基线自带）,fix(predict): address ADMET overview review follow-ups (#300),6,frontend
+7b0de407,2026-12-05,平台核心,保留（基线自带）,chore(ops): 加固镜像构建并清理后端死依赖 (#302),15,".github,AGENTS.md,README.md,backend,frontend,test"
+8a02c122,2026-12-05,前端产品页,保留（基线自带）,feat(predict): add CSV upload format guide and example download (#305),4,frontend
+5727bf4f,2026-12-05,前端产品页,保留（基线自带）,fix(frontend): 工具详情页补齐项目上下文与项目产物输入 (#307),8,frontend
+4e264cd3,2026-12-05,前端产品页,保留（基线自带）,fix(frontend): 收口 #307 审核建议（项目上下文错误态与降噪） (#311),11,frontend
+176239ab,2026-12-05,前端产品页,保留（基线自带）,fix(frontend): 工具详情隐藏无实际效果的默认示例面板 (#309),5,frontend
+e15b9e10,2026-12-06,平台核心,保留（基线自带）,test(infra): pytest 会话结束释放全局数据库引擎 (#314),1,test
+3647e2d9,2026-12-06,平台核心,保留（基线自带）,fix(l1): 采集 Celery 队列长度指标供积压告警使用 (#321),7,"backend,test"
+f77832aa,2026-12-06,平台核心,保留（基线自带）,fix(l1): 队列长度 TTL 提到 2x 采集周期并补本地 worker 的 monitoring 队列 (#334),2,"backend,deploy"
+c25608f2,2026-12-06,平台核心,保留（基线自带）,fix(auth): LDAP 登录校验移出事件循环 (Q-04) (#336),2,"backend,test"
+157e258b,2026-12-06,前端产品页,保留（基线自带）,fix(design): 结果页轮询终态与 V3000 词边界（拆分自 #330） (#335),6,frontend
+c51aaebe,2026-12-06,平台核心,保留（基线自带）,fix(l1): 同 attempt 重投复用已落盘产物 (#319),12,"backend,test"
+66129019,2026-12-06,平台核心,保留（基线自带）,fix(l1): 工作流节点归属只信服务端上下文 (#322),20,"backend,test"
+4d9e706d,2026-12-06,平台核心,保留（基线自带）,fix(auth): 批次C —— 认证会话/项目审计/上传幂等/监控读侧/前端计数展示 (#330),38,".gitignore,CONTRIBUTING.md,backend,frontend,test"
+19d11b3b,2026-12-06,平台核心,保留（基线自带）,fix(platform): 批次A —— 文件引用保护/RBAC/化合物导入/镜像导入事件循环/就绪探针 (#329),18,"backend,test"
+b878adc9,2026-12-06,平台核心,保留（基线自带）,fix(l4): 告警接 beat、去重，并新增采集失效独立告警（含 Q-27） (#325),6,"backend,test"
+6a77c78c,2026-12-06,平台核心,保留（基线自带）,fix(monitoring): GPU 温度 provider 改用同步 get_all_gpu_stats 并返回 None (#339),2,"backend,test"
+e9059fc3,2026-12-06,平台核心,保留（基线自带）,fix(l1): 工作流超时按画布关键路径推导并兜底畸形图 (#320),5,"backend,test"
+a9db69ac,2026-12-06,前端产品页,保留（基线自带）,fix(md): 对齐提交页工具选项和配体上传格式 (#341),7,frontend
+22a15a0a,2026-12-06,前端产品页,保留（基线自带）,fix(tools): 兼容旧示例并修正默认值比较 (#340),4,frontend
+acdf91c3,2026-12-07,前端产品页,保留（基线自带）,feat(md): 展示模拟类型并支持对接构象带入复合物 MD (#343),9,frontend
+ce25f10b,2026-12-07,前端产品页,保留（基线自带）,feat(predict): 适配 Boltz-2 亲和力详情展示 (#344) (#348),6,frontend
+8e4f870c,2026-12-07,平台核心,保留（基线自带）,fix(execution): 修复 K8s sinceTime 闭区间导致的日志重复写入 (#349),5,"backend,test"
+a7e5eb20,2026-12-07,前端产品页,保留（基线自带）,fix(predict): address PR #348 review follow-ups for Boltz-2 affinity detail (#351),4,frontend
+faa25ecd,2026-12-07,平台核心,保留（基线自带）,fix(tools): 兼容 Tool Package manifest 的 k8s_job 契约校验，消除误报 invalid (#347),5,"backend,test"
+aaa9b267,2026-12-07,前端产品页,保留（基线自带）,fix(md): 前端 MD 提交页移除 charmm36 力场选项 (#357),4,frontend
+4e1d0d54,2026-12-07,前端产品页,保留（基线自带）,feat(md): MD 提交页支持蛋白本地上传 PDB 与项目 3D 配体产物选择 (#359),5,frontend
+3ef1ee8e,2026-12-07,工具/模型资产,保留（基线自带）,fix(md): 加固 GROMACS 复合物 MD 配体鲁棒性 (#356),4,"deploy,test"
+81a941a7,2026-12-07,工具/模型资产,保留（基线自带）,fix(md): 复合物 MD 增加 HETATM 丢弃告警与受体-配体 3D 距离前置校验 (#353),2,"deploy,test"
+53c8999e,2026-12-07,前端产品页,保留（基线自带）,feat(md): 补齐本地蛋白 PDB 上传 project_id、原始晶体 PDB 扫描告警与多记录 SDF 提示 (#361),4,frontend
+fb53baf5,2026-12-07,工具/模型资产,保留（基线自带）,feat(md): GROMACS 支持可选保留 AMBER 原生二价结构离子（CA/MG/ZN）及 Cys-ZN 配位风险检测 (#364),2,"deploy,test"
+52515a55,2026-12-07,前端产品页,保留（基线自带）,feat(md): MD 提交页新增可选保留结构金属离子（CA/MG/ZN）与 Cys-ZN 开关 (#363),5,frontend
+c66225db,2026-12-07,前端产品页,保留（基线自带）,feat(md): 简化 MD 提交页模拟参数，拆分为核心参数与默认折叠的高级参数 (#366),6,frontend
+af55f4d8,2026-12-08,工具/模型资产,保留（基线自带）,feat(md): 升级 GROMACS 后处理 PBC 矫正为 whole→nojump→center 并为 3D 动画补 rot+trans 叠合 (#370),2,"deploy,test"
+311fc9d3,2026-12-08,前端产品页,保留（基线自带）,fix(md): MD 提交页将轨迹输出间隔改为「保留轨迹帧数」并修复 output_interval 预设联动 (#368),4,frontend
+36809b2d,2026-12-08,平台核心,保留（基线自带）,feat(db): 达梦 8（DM8）方言与异步会话兼容层（Phase 1） (#373),19,"backend,test"
+e002e8c6,2026-12-08,平台核心,保留（基线自带）,feat(data): 补齐附件 2 核心 10 张 P0 业务表与接口（Phase 2 / PR-2A~2E） (#374),49,"backend,test"
+e1a12331,2026-12-08,前端产品页,保留（基线自带）,feat(md): 升级 MD 结果页相互作用可视化、补齐势能图并修复深色模式图表对比度 (#376),7,frontend
+fa790f43,2026-12-08,平台核心,保留（基线自带）,feat(api): add PATCH artifact rename endpoint (#380),3,"backend,test"
+05233323,2026-12-08,平台核心,保留（基线自带）,feat(fe): 决策记录页快照与依据任务展示可读名称 (#382),2,frontend
+97343230,2026-12-08,平台核心,保留（基线自带）,feat(assets): 项目数据空间支持产物重命名 (#381),6,frontend
+d35bb849,2026-12-09,平台核心,保留（基线自带）,fix(ops): 收紧 K8s NetworkPolicy 禁止任务容器访问数据库与 Redis（D-04） (#387),4,"deploy,test"
+b0ba2ba8,2026-12-09,平台核心,保留（基线自带）,fix(arch): 为 K8s Job Pod 补齐最小权限 securityContext 与令牌隔离（D-04） (#388),7,"backend,test"
+d87927cc,2026-12-09,平台核心,保留（基线自带）,perf(data): 收口 PR #373/#374 终审 P2 性能与 DM8 冒烟脚本入库 (#389),12,"""docs,backend,scripts,test"
+9ab5318a,2026-12-09,平台核心,保留（基线自带）,feat(auth): 落地统一门户 OIDC SSO 与业务消息通知网关适配层（D-03） (#390),14,"backend,test"
+c618d63d,2026-12-09,平台核心,保留（基线自带）,fix(tools): 为 AutoDock Vina 契约补 template_ligand 输入槽 (#284) (#391),9,"backend,test"
+e7eb9346,2026-12-09,平台核心,保留（基线自带）,fix(tools): 为 AutoDock Vina 补 3D 药效团过滤参数契约 (#284) (#392),8,"backend,test"
+e1f83b76,2026-12-09,平台核心,保留（基线自带）,feat(screening): 启用 Vina 参考配体与 3D 药效团过滤（#284） (#393),4,frontend
+560e965a,2026-12-10,平台核心,保留（基线自带）,chore(build): 收敛 #303 遗留的依赖与构建测试加固 (#394),6,"backend,test"
+197a1f08,2026-11-30,分支独有,丢弃｜丢弃：与 origin/main 的 7ff2b548 补丁等价（`git cherry` 标记为 `-`）,fix(ops): reject unbounded GROMACS trajectory frame counts,2,"deploy,test"
+fac57b74,2026-12-01,分支独有,移植（裁剪）｜移植，但剔除 4 个回灌迁移文件（20261130_02 / 20261201_01 / 20261201_02 / 20261201_04），保留 20261201_03,feat(agent): 新增 LLM 驱动的智能体工作台（结构→口袋→分子生成→ADMET）,24,"backend,frontend"
+90c1d50f,2026-12-01,分支独有,移植,fix(agent): 会话标题改用模型意图摘要，修标题行高,1,backend
+0678143b,2026-12-01,分支独有,移植,fix(agent): 会话列表按项目共享，同项目成员可见,1,backend
+8968a312,2026-12-01,分支独有,移植,feat(agent): 计划人工确认 + 流式对话 + 右栏三维可视化,10,"backend,frontend"
+23f4c0ba,2026-12-01,分支独有,移植,feat(agent): 智能体页支持选择项目并显示项目名称；流式输出改逐字补齐,3,"backend,frontend"
+2712b447,2026-12-01,分支独有,移植,feat(agent): 支持删除会话,4,"backend,frontend"
+8fd45cbf,2026-12-01,分支独有,移植,fix(agent): 右侧成果栏区分加载/无计划/暂无产物三种空态，切会话时关闭旧 SSE,2,frontend
+e6e4c63c,2026-12-01,分支独有,移植,fix(agent): 右栏进度增加 5s 心跳兜底与切回标签页即时刷新,1,frontend
+01036439,2026-12-01,分支独有,移植,fix(agent): 多轮对话不再清空任务计划，追问可基于本会话结果做分析,3,"backend,frontend"
+0b1689fa,2026-12-01,分支独有,移植,feat(brand): 品牌切换为先声药业；智能体页去掉「演示环境」前缀,7,frontend
+96cf96f4,2026-12-02,分支独有,移植,fix(build): molstar 不再按子包拆 chunk，避免生产构建下路由 chunk 加载即报 Select of undefined,1,frontend
+4aec61e8,2026-12-02,分支独有,移植,feat(agent): 前端补齐计划编辑、单步重试、停止生成、会话重命名与上下文/模型选择,19,frontend
+c98fa646,2026-12-02,分支独有,移植,fix(agent): 规划提示词把「可用工具」前置，并说明序列由 platform 按 protein_id 注入,1,backend
+abc27bc1,2026-12-02,分支独有,丢弃｜丢弃：origin/main 的 ecee18a8（#266/#267）已包含同类改动且测试更全,fix(seeding): ensure molp-pc-property-prediction image refreshes to 1.1.2,2,"backend,test"
+b1f702b7,2026-12-02,分支独有,移植,feat(agent): expand 254k context budget and add native tool-calling harness,8,"backend,test"
+dd11053c,2026-12-02,分支独有,移植,"feat(agent-ui): align branding, layout bubble, message ordering and add ToolCallTrace",9,frontend
+d9e4ebde,2026-12-02,分支独有,移植,feat(agent): add query_molecule_table and get_tool_schema analysis tools,3,"backend,test"
+2af725b3,2026-12-02,分支独有,移植,feat(agent-ui): add one-click AI failure diagnosis and trace workspace jump,6,frontend
+5b02f9c8,2026-12-02,分支独有,移植,"fix(agent): harden tool permissions, db lifecycle, retry pinning and streaming per review",7,"backend,test"
+f8c762a3,2026-12-02,分支独有,移植,"fix(agent-ui): unify workspace jump, harden diagnosis flow and fix bubble overlap",6,frontend
+1d229b57,2026-12-02,分支独有,移植,fix(agent): read TaskInput.params for structure matching and fail step on submit errors,2,"backend,test"

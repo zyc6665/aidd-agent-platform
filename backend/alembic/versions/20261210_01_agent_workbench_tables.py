@@ -1,18 +1,18 @@
-"""智能体（演示版）会话与消息表。
+"""智能体工作台会话与消息表。
 
-演示功能使用的两张独立表：``agent_sessions`` 保存一次对话的会话级状态
+智能体工作台使用的两张独立表：``agent_sessions`` 保存一次对话的会话级状态
 （JSON 里放计划与每一步的执行状态），``agent_messages`` 保存消息流。
 不修改任何既有表，``downgrade`` 直接删表即可完全回退。
 
-Revision ID: 20261201_03
-Revises: 20261201_02
+Revision ID: 20261210_01
+Revises: 20261209_03
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "20261201_03"
-down_revision = "20261201_02"
+revision = "20261210_01"
+down_revision = "20261209_03"
 branch_labels = None
 depends_on = None
 
