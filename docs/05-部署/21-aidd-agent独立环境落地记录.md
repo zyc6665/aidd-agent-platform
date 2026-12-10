@@ -16,8 +16,8 @@
 | PriorityClass `aidd-agent-low` | 集群级 | value 1000，低于交付线任务 |
 | ServiceAccount/Role/RoleBinding `aidd-agent-runner` | `aidd-agent-model-jobs` | 仅 jobs/pods/logs/events，不读 Secret |
 | Secret `aidd-agent-secrets` | `aidd-agent-dev` | postgres/redis 密码、JWT、SETTINGS_ENCRYPTION_KEY、MinIO 凭据 |
-| PostgreSQL database `aidd_agent` | 共享实例 `cnpharm-postgres` | 从 `scitool` 全量复制，owner=`aidd_agent` |
-| MinIO bucket `aidd-agent-files` | 共享 MinIO | 从 `scitool-files` 复制 2218 个对象 |
+| StatefulSet `aidd-agent-postgres` | `aidd-agent-dev` | PostgreSQL 16，20Gi PVC，库 `aidd_agent` |
+| StatefulSet `aidd-agent-minio` | `aidd-agent-dev` | MinIO，30Gi PVC，bucket `aidd-agent-files` |
 
 清单位置：`deploy/k8s/overlays/aidd-agent-dev/`（`kustomization.yaml` 汇总）。
 Secret 不落库、不进 Git，用 `kubectl -n aidd-agent-dev create secret generic ...` 单独创建。
@@ -25,47 +25,48 @@ Secret 不落库、不进 Git，用 `kubectl -n aidd-agent-dev create secret gen
 ## 2. 数据库复制过程
 
 ```bash
-# 1. 建角色与库（在 cnpharm-postgres Pod 内执行）
-CREATE ROLE aidd_agent LOGIN PASSWORD '<生成密码>';
-CREATE DATABASE aidd_agent OWNER aidd_agent;
+# 1. 在 cnpharm-postgres（源库）Pod 内导出
+pg_dump -U scitool -Fc -d scitool -f /tmp/scitool.dump            # 2.1 MB
+kubectl -n cnpharm-aidd cp <源 Pod>:/tmp/scitool.dump ./scitool.dump
+kubectl -n aidd-agent-dev cp ./scitool.dump aidd-agent-postgres-0:/tmp/scitool.dump
 
-# 2. 压缩导出 + 恢复
-pg_dump -U scitool -Fc -d scitool -f /tmp/aidd_agent.dump          # 2.1 MB
-pg_restore -U scitool -d aidd_agent --no-owner --no-acl --exit-on-error /tmp/aidd_agent.dump
-
-# 3. 归属与权限
-# REASSIGN OWNED 会因系统依赖对象失败，改为逐表 / 逐序列 ALTER ... OWNER TO aidd_agent，
-# 再补 schema public 的 USAGE/CREATE 与 TABLES/SEQUENCES/FUNCTIONS 授权。
+# 2. 恢复进独立实例（initdb 已由 POSTGRES_DB/USER 建好 aidd_agent）
+kubectl -n aidd-agent-dev exec aidd-agent-postgres-0 --   pg_restore -U aidd_agent -d aidd_agent --no-owner --no-acl --exit-on-error /tmp/scitool.dump
 ```
 
 结果：73 张表、3 个用户、7 个项目、203 个任务、628 个文件记录、19 个工具，与源库一致。
-随后在本仓库执行 `alembic upgrade head`，把版本从 `20261202_01` 推进到 `20261210_01`
-（补上 20261207/20261209 产品线迁移与智能体工作台表）。
+随后在本仓库执行 `alembic upgrade head`（`DATABASE_URL` 指向
+`127.0.0.1:15432/aidd_agent` 的 port-forward），把版本从 `20261202_01` 推进到
+`20261210_01`，补上 20261207/20261209 产品线迁移与智能体工作台表。
+
+MinIO 侧：`aidd-agent-files` 从 `scitool-files` 复制 2218 个对象（约 14.8 GiB），
+通过 `port-forward 19000` 由脚本并发拉取后再写入，不使用服务端 copy（跨实例不支持）。
 
 ## 3. 访问方式（开发机）
 
 | 依赖 | 地址 | 备注 |
 | --- | --- | --- |
-| PostgreSQL | `10.202.2.228:30432/aidd_agent` | 共享实例，独立库与独立角色 |
-| MinIO | `10.202.2.228:30900`，bucket `aidd-agent-files` | 共享实例，独立 bucket |
+| PostgreSQL | `127.0.0.1:15432/aidd_agent` | `kubectl -n aidd-agent-dev port-forward svc/aidd-agent-postgres 15432:5432` |
+| MinIO | `127.0.0.1:19000`，bucket `aidd-agent-files` | `kubectl -n aidd-agent-dev port-forward svc/aidd-agent-minio 19000:9000` |
 | Redis | `127.0.0.1:16379` | `kubectl -n aidd-agent-dev port-forward svc/aidd-agent-redis 16379:6379` |
 | K8s API | `127.0.0.1:16443` | SSH 隧道到 `4090-zyc:6443` |
 
-Redis 走 port-forward 而不是 NodePort：命名空间内服务不对外暴露，避免与
-`cnpharm-*`、`aiphamedx-*` 已占用的 NodePort 冲突。
+三个数据服务都只开 ClusterIP，开发机通过 port-forward 访问：命名空间内服务不对外
+暴露，避免与 `cnpharm-*`、`aiphamedx-*` 已占用的 NodePort 冲突，也避免新环境被别的
+业务误连。
 
 ## 4. 与应用配置的对应关系
 
 应用侧 `apps/api/.env` 需要写入：
 
 ```dotenv
-DATABASE_URL=postgresql+asyncpg://aidd_agent:<AIDD_PG_PASSWORD>@10.202.2.228:30432/aidd_agent
+DATABASE_URL=postgresql+asyncpg://aidd_agent:<AIDD_PG_PASSWORD>@127.0.0.1:15432/aidd_agent
 REDIS_HOST=127.0.0.1
 REDIS_PORT=16379
 REDIS_DB=0
 CELERY_BROKER_URL=redis://:<AIDD_REDIS_PASSWORD>@127.0.0.1:16379/1
 CELERY_RESULT_BACKEND=redis://:<AIDD_REDIS_PASSWORD>@127.0.0.1:16379/2
-MINIO_ENDPOINT=10.202.2.228:30900
+MINIO_ENDPOINT=127.0.0.1:19000
 MINIO_BUCKET=aidd-agent-files
 JWT_SECRET_KEY=<新生成>
 SETTINGS_ENCRYPTION_KEY=<沿用交付线原值，保证已加密的工具凭据可直接解密>
@@ -80,10 +81,10 @@ K8S_ADAPTER_KUBECONFIG=<本地 kubeconfig 路径>
 ## 5. 回滚
 
 ```bash
-kubectl delete -k deploy/k8s/overlays/aidd-agent-dev   # 删命名空间、Redis、RBAC、配额
+kubectl delete -k deploy/k8s/overlays/aidd-agent-dev   # 删命名空间、PG/Redis/MinIO、RBAC、配额
 kubectl delete priorityclass aidd-agent-low
-# 数据库与 bucket 不在 kustomize 管理范围内，需要时手工删除：
-#   DROP DATABASE aidd_agent;  +  mc rb 或删除 aidd-agent-files
+
+# 命名空间删除会连同 PVC 一起删除（PG/MinIO/Redis 数据均在 PVC 内）。
 ```
 
-删除命名空间会连带删除 Redis PVC；数据库与 MinIO bucket 独立存在，互不影响。
+删除命名空间会连带删除三个 PVC；源库 `scitool` 与 `scitool-files` 完全不受影响。

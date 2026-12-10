@@ -3,5 +3,7 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - redis.yaml
+  - postgres.yaml
+  - minio.yaml
   - quota.yaml
   - rbac.yaml
