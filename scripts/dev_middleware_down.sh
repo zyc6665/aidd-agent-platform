@@ -16,8 +16,8 @@ fi
 
 if [ "${1:-}" = "--purge" ]; then
   echo "== 删除中间件工作负载（PVC 保留，除非另行删除 PVC） =="
-  kubectl delete -f deploy/kubernetes/minio-dev-nodeport.yaml --ignore-not-found
-  kubectl delete -f deploy/kubernetes/minio-dev.yaml --ignore-not-found
-  kubectl delete -f deploy/kubernetes/data-services-dev.yaml --ignore-not-found
+  kubectl delete -f deploy/k8s/overlays/dev/minio-dev-nodeport.yaml --ignore-not-found
+  kubectl delete -f deploy/k8s/overlays/dev/minio-dev.yaml --ignore-not-found
+  kubectl delete -f deploy/k8s/overlays/dev/data-services-dev.yaml --ignore-not-found
   echo "如需连数据一起删除：kubectl -n aidd-system delete pvc --all && kubectl -n aidd-storage delete pvc --all"
 fi

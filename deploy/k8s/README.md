@@ -4,6 +4,23 @@
 
 这是开发/联调配置，不是生产高可用方案：数据库、Redis、MinIO 和 Registry 都是单副本。默认清单不暴露任何 NodePort，数据服务仅集群内可达，本机访问一律通过 `kubectl port-forward`；Registry 默认不暴露到宿主机，确需使用时必须先配置 basic auth。生产环境应另行使用 TLS、认证、备份、网络策略和高可用存储。
 
+## 目录结构（base + overlays）
+
+```text
+deploy/k8s/
+  base/                     所有环境共用：命名空间 + 最小权限执行 RBAC
+  overlays/
+    dev/                    单节点 K3s 开发环境：PostgreSQL/Redis/MinIO/Registry/NetworkPolicy
+    prod/                   生产基线：仅 base；数据服务与镜像 digest 由外部注入
+  execution-worker.example.yaml   集群 Worker 显式启用模板（不在任何 kustomization 中）
+  smoke-image/              Job 冒烟镜像
+  model-image-template/     通用模型镜像构建模板
+```
+
+`base` 里刻意不放任何数据服务与 NodePort：只 apply base 不会在集群里建中间件。
+开发环境用 `kubectl apply -k deploy/k8s/overlays/dev`；生产按 `overlays/prod` 的
+注释补 Secret、镜像 digest 与资源 patch 后再 apply。
+
 ## 一次部署
 
 部署前确认 K3s 可用并有 `local-path` StorageClass：
@@ -16,7 +33,7 @@ kubectl get storageclass local-path
 先创建命名空间，再用安全生成的随机值创建 Secret。Secret 值不要写入 YAML、Git 或 shell 历史；下面用环境变量承接生成值：
 
 ```bash
-kubectl apply -f deploy/kubernetes/namespace.yaml
+kubectl apply -f deploy/k8s/base/namespace.yaml
 
 export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 export REDIS_PASSWORD="$(openssl rand -hex 24)"
@@ -38,10 +55,10 @@ kubectl -n aidd-storage create secret generic aidd-minio-credentials \
   --from-literal=MINIO_ROOT_PASSWORD="$MINIO_ROOT_PASSWORD" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-kubectl apply -k deploy/kubernetes
+kubectl apply -k deploy/k8s/overlays/dev
 ```
 
-`kubectl apply -k deploy/kubernetes` 会部署 `aidd-system`、`aidd-model-jobs`、`aidd-storage` 三个命名空间内的基础设施和最小权限 RBAC。等待服务就绪：
+`kubectl apply -k deploy/k8s/overlays/dev` 会部署 `aidd-system`、`aidd-model-jobs`、`aidd-storage` 三个命名空间内的基础设施和最小权限 RBAC。等待服务就绪：
 
 ```bash
 kubectl -n aidd-system rollout status deployment/aidd-postgres
@@ -125,7 +142,7 @@ kubectl get nodes -o wide
 
 smoke image 遵循平台的 `aidd.platform/result` 契约，运行后在 `/workspace/output/result.json` 生成带 SHA-256 的 `run_report@1` 输出；配置对象存储凭据和输入描述符后，它还会验证 MinIO 输入 staging、输出上传和 `result.json` 最后提交，不替代真实模型镜像的推理验证。
 
-仓库只保留管理员使用的通用模型镜像构建模板：`deploy/kubernetes/model-image-template/`。具体模型的源码、权重、环境归档和镜像构建工作区（包括根目录下的 `model-build/`）均属于本地或制品存储，不应加入 Git 或随平台源码推送。
+仓库只保留管理员使用的通用模型镜像构建模板：`deploy/k8s/model-image-template/`。具体模型的源码、权重、环境归档和镜像构建工作区（包括根目录下的 `model-build/`）均属于本地或制品存储，不应加入 Git 或随平台源码推送。
 
 当前集群无法通过默认 Docker Hub 镜像代理拉取 MinIO，因此开发 Deployment 使用可访问的镜像代理，并固定到 manifest digest：
 
@@ -195,7 +212,7 @@ AIDD_RESULT_OBJECT=executions/<namespace>/<job-name>/result.json
 
 ## 4. 部署集群内执行 Worker
 
-`execution-worker.example.yaml` 是显式启用模板，默认不在 `deploy/kubernetes/kustomization.yaml` 中。它只启动一个 Celery Worker，负责消费 `k8s_job` 任务并在集群内创建模型 Job；不会重启或修改当前宿主机上的 `8000` API，也不会修改 `apps/api/.env`。
+`execution-worker.example.yaml` 是显式启用模板，默认不在 `deploy/k8s/overlays/dev/kustomization.yaml` 中。它只启动一个 Celery Worker，负责消费 `k8s_job` 任务并在集群内创建模型 Job；不会重启或修改当前宿主机上的 `8000` API，也不会修改 `apps/api/.env`。
 
 该模板部署前必须完成两处替换：
 
@@ -205,8 +222,8 @@ AIDD_RESULT_OBJECT=executions/<namespace>/<job-name>/result.json
 确认占位符已经清空后，由管理员显式部署：
 
 ```bash
-rg -n 'REPLACE_WITH|registry\.example\.com' deploy/kubernetes/execution-worker.example.yaml
-kubectl apply -f deploy/kubernetes/execution-worker.example.yaml
+rg -n 'REPLACE_WITH|registry\.example\.com' deploy/k8s/execution-worker.example.yaml
+kubectl apply -f deploy/k8s/execution-worker.example.yaml
 kubectl -n aidd-system rollout status deployment/aidd-execution-worker
 kubectl -n aidd-system logs deployment/aidd-execution-worker --tail=100
 ```
@@ -244,9 +261,9 @@ Smoke 镜像仍按以下命令单独构建：
 export IMAGE_REPOSITORY='registry.example/aidd/k8s-smoke'
 export IMAGE_VERSION='0.1.0'
 docker build \
-  -f deploy/kubernetes/smoke-image/Dockerfile \
+  -f deploy/k8s/smoke-image/Dockerfile \
   -t "$IMAGE_REPOSITORY:$IMAGE_VERSION" \
-  deploy/kubernetes/smoke-image
+  deploy/k8s/smoke-image
 docker push "$IMAGE_REPOSITORY:$IMAGE_VERSION"
 docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPOSITORY:$IMAGE_VERSION"
 ```

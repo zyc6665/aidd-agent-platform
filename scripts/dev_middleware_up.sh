@@ -43,7 +43,7 @@ fi
 export ADMIN_EMAIL ADMIN_PASSWORD
 
 echo "== namespaces =="
-kubectl apply -f deploy/kubernetes/namespace.yaml
+kubectl apply -f deploy/k8s/base/namespace.yaml
 
 echo "== secrets =="
 kubectl -n aidd-system create secret generic aidd-postgres-credentials \
@@ -60,9 +60,9 @@ kubectl -n aidd-storage create secret generic aidd-minio-credentials \
   --dry-run=client -o yaml | kubectl apply -f -
 
 echo "== apply data services =="
-kubectl apply -f deploy/kubernetes/data-services-dev.yaml
-kubectl apply -f deploy/kubernetes/minio-dev.yaml
-kubectl apply -f deploy/kubernetes/minio-dev-nodeport.yaml
+kubectl apply -f deploy/k8s/overlays/dev/data-services-dev.yaml
+kubectl apply -f deploy/k8s/overlays/dev/minio-dev.yaml
+kubectl apply -f deploy/k8s/overlays/dev/minio-dev-nodeport.yaml
 
 echo "== rollout =="
 kubectl -n aidd-system rollout status deployment/aidd-postgres --timeout=300s

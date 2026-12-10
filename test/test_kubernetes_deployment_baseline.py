@@ -8,16 +8,20 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPLOY_ROOT = ROOT / "deploy" / "kubernetes"
+DEPLOY_ROOT = ROOT / "deploy" / "k8s"
+BASE_DIR = DEPLOY_ROOT / "base"
+DEV_DIR = DEPLOY_ROOT / "overlays" / "dev"
 
 
-def _resources(filename: str) -> list[dict]:
-    content = (DEPLOY_ROOT / filename).read_text(encoding="utf-8")
+def _resources(filename: str, directory: Path = DEPLOY_ROOT) -> list[dict]:
+    content = (directory / filename).read_text(encoding="utf-8")
     return [item for item in yaml.safe_load_all(content) if item]
 
 
-def _resource(filename: str, kind: str, name: str) -> dict:
-    for item in _resources(filename):
+def _resource(
+    filename: str, kind: str, name: str, directory: Path = DEPLOY_ROOT
+) -> dict:
+    for item in _resources(filename, directory):
         if item.get("kind") == kind and item.get("metadata", {}).get("name") == name:
             return item
     raise AssertionError(f"missing {kind}/{name} in {filename}")
@@ -26,7 +30,7 @@ def _resource(filename: str, kind: str, name: str) -> dict:
 def test_execution_rbac_is_namespace_scoped_and_has_no_wildcards():
     namespaces = {
         item["metadata"]["name"]
-        for item in _resources("namespace.yaml")
+        for item in _resources("namespace.yaml", BASE_DIR)
         if item["kind"] == "Namespace"
     }
     assert {"aidd-system", "aidd-model-jobs", "aidd-storage"} <= namespaces
@@ -35,10 +39,13 @@ def test_execution_rbac_is_namespace_scoped_and_has_no_wildcards():
         "execution-rbac.yaml",
         "ServiceAccount",
         "aidd-execution-worker",
+        BASE_DIR,
     )
     assert worker["metadata"]["namespace"] == "aidd-system"
 
-    runner = _resource("execution-rbac.yaml", "ServiceAccount", "model-runner")
+    runner = _resource(
+        "execution-rbac.yaml", "ServiceAccount", "model-runner", BASE_DIR
+    )
     assert runner["metadata"]["namespace"] == "aidd-model-jobs"
     assert runner["automountServiceAccountToken"] is False
 
@@ -46,6 +53,7 @@ def test_execution_rbac_is_namespace_scoped_and_has_no_wildcards():
         "execution-rbac.yaml",
         "Role",
         "aidd-execution-worker",
+        BASE_DIR,
     )
     assert role["metadata"]["namespace"] == "aidd-model-jobs"
     resources = {
@@ -62,6 +70,7 @@ def test_execution_rbac_is_namespace_scoped_and_has_no_wildcards():
         "execution-rbac.yaml",
         "RoleBinding",
         "aidd-execution-worker",
+        BASE_DIR,
     )
     assert binding["metadata"]["namespace"] == "aidd-model-jobs"
     assert binding["roleRef"] == {
@@ -79,7 +88,8 @@ def test_execution_rbac_is_namespace_scoped_and_has_no_wildcards():
 
 
 def test_dev_minio_uses_secret_credentials_and_persistent_storage():
-    deployment = _resource("minio-dev.yaml", "Deployment", "aidd-minio")
+    deployment = _resource(
+        "minio-dev.yaml", "Deployment", "aidd-minio", DEV_DIR)
     container = deployment["spec"]["template"]["spec"]["containers"][0]
     assert "latest" not in container["image"]
     assert container["image"].startswith("docker.1panel.live/minio/minio@sha256:")
@@ -90,11 +100,13 @@ def test_dev_minio_uses_secret_credentials_and_persistent_storage():
             "aidd-minio-credentials"
         )
 
-    pvc = _resource("minio-dev.yaml", "PersistentVolumeClaim", "minio-data")
+    pvc = _resource(
+        "minio-dev.yaml", "PersistentVolumeClaim", "minio-data", DEV_DIR)
     assert pvc["spec"]["storageClassName"] == "local-path"
     assert pvc["spec"]["resources"]["requests"]["storage"] == "20Gi"
 
-    service = _resource("minio-dev.yaml", "Service", "aidd-minio")
+    service = _resource(
+        "minio-dev.yaml", "Service", "aidd-minio", DEV_DIR)
     assert service["spec"]["type"] == "ClusterIP"
     assert {port["port"] for port in service["spec"]["ports"]} == {9000, 9001}
 
@@ -105,12 +117,13 @@ def test_dev_registry_exposure_is_disabled_by_default():
         "registry-dev-nodeport.yaml",
         "Service",
         "aidd-registry-nodeport",
+        DEV_DIR,
     )
     assert service["spec"]["type"] == "ClusterIP"
     assert all("nodePort" not in port for port in service["spec"]["ports"])
 
     kustomization = yaml.safe_load(
-        (DEPLOY_ROOT / "kustomization.yaml").read_text(encoding="utf-8")
+        (DEV_DIR / "kustomization.yaml").read_text(encoding="utf-8")
     )
     assert "registry-dev-nodeport.yaml" not in kustomization["resources"]
 
@@ -252,17 +265,17 @@ def test_execution_worker_example_is_explicit_and_k8s_only():
         "k8s-artifacts"
     }
 
-    kustomization = (DEPLOY_ROOT / "kustomization.yaml").read_text(encoding="utf-8")
+    kustomization = (DEV_DIR / "kustomization.yaml").read_text(encoding="utf-8")
     assert "execution-worker.example.yaml" not in kustomization
 
 
 def test_dev_data_services_are_pinned_and_host_reachable():
     postgres = _resource(
-        "data-services-dev.yaml",
-        "Deployment",
-        "aidd-postgres",
+        "data-services-dev.yaml", "Deployment", "aidd-postgres", DEV_DIR
     )
-    redis = _resource("data-services-dev.yaml", "Deployment", "aidd-redis")
+    redis = _resource(
+        "data-services-dev.yaml", "Deployment", "aidd-redis", DEV_DIR
+    )
     assert postgres["metadata"]["namespace"] == "aidd-system"
     assert redis["metadata"]["namespace"] == "aidd-system"
 
@@ -280,14 +293,10 @@ def test_dev_data_services_are_pinned_and_host_reachable():
         assert "latest" not in container["image"]
 
     postgres_service = _resource(
-        "data-services-dev.yaml",
-        "Service",
-        "aidd-postgres",
+        "data-services-dev.yaml", "Service", "aidd-postgres", DEV_DIR
     )
     redis_service = _resource(
-        "data-services-dev.yaml",
-        "Service",
-        "aidd-redis",
+        "data-services-dev.yaml", "Service", "aidd-redis", DEV_DIR
     )
     assert postgres_service["spec"]["type"] == "ClusterIP"
     assert redis_service["spec"]["type"] == "ClusterIP"
@@ -298,7 +307,7 @@ def test_dev_data_services_are_pinned_and_host_reachable():
         ("data-services-dev.yaml", "aidd-postgres"),
         ("data-services-dev.yaml", "aidd-redis"),
     ):
-        deployment = _resource(filename, "Deployment", deployment_name)
+        deployment = _resource(filename, "Deployment", deployment_name, DEV_DIR)
         container = deployment["spec"]["template"]["spec"]["containers"][0]
         assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"].startswith(
             "aidd-"
@@ -307,26 +316,25 @@ def test_dev_data_services_are_pinned_and_host_reachable():
 
 def test_default_kustomization_contains_the_complete_hybrid_dev_infrastructure():
     kustomization = yaml.safe_load(
-        (DEPLOY_ROOT / "kustomization.yaml").read_text(encoding="utf-8")
+        (DEV_DIR / "kustomization.yaml").read_text(encoding="utf-8")
     )
 
     assert set(kustomization["resources"]) == {
-        "namespace.yaml",
-        "execution-rbac.yaml",
+        "../../base",
         "data-services-dev.yaml",
         "minio-dev.yaml",
         "registry-dev.yaml",
         "network-policies-dev.yaml",
     }
     for resource in kustomization["resources"]:
-        assert (DEPLOY_ROOT / resource).is_file()
+        assert (DEV_DIR / resource).exists()
     assert "execution-worker.example.yaml" not in kustomization["resources"]
 
 
 def test_hybrid_deployment_guide_documents_the_single_apply_entrypoint():
     readme = (DEPLOY_ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "kubectl apply -k deploy/kubernetes" in readme
+    assert "kubectl apply -k deploy/k8s/overlays/dev" in readme
     for component in ("PostgreSQL", "Redis", "MinIO", "Registry"):
         assert component in readme
     assert "平台 API 仍运行在当前开发机" in readme
@@ -342,7 +350,7 @@ def test_dev_workloads_run_non_root_and_drop_capabilities():
         ("registry-dev.yaml", "aidd-registry"),
     )
     for filename, name in targets:
-        deployment = _resource(filename, "Deployment", name)
+        deployment = _resource(filename, "Deployment", name, DEV_DIR)
         pod_spec = deployment["spec"]["template"]["spec"]
         pod_security = pod_spec["securityContext"]
         assert pod_security["runAsNonRoot"] is True
@@ -359,7 +367,7 @@ STORAGE_NAMESPACE = "aidd-storage"
 
 
 def _network_policy(name: str, namespace: str) -> dict:
-    for item in _resources("network-policies-dev.yaml"):
+    for item in _resources("network-policies-dev.yaml", DEV_DIR):
         meta = item.get("metadata", {})
         if (
             item.get("kind") == "NetworkPolicy"
@@ -390,7 +398,7 @@ def _rule_ports(rule: dict) -> set[tuple[str, int]]:
 
 def test_dev_network_policies_default_deny_and_allow_only_required_ports():
     """开发数据面必须有默认拒绝策略，且只放行必要端口。"""
-    policies = _resources("network-policies-dev.yaml")
+    policies = _resources("network-policies-dev.yaml", DEV_DIR)
     by_name = {}
     for policy in policies:
         assert policy["kind"] == "NetworkPolicy"
@@ -497,7 +505,7 @@ def test_dev_model_jobs_default_deny_and_minimal_egress():
     # 任务命名空间内不得出现其它放行策略，防止后续追加规则绕过隔离。
     model_jobs_policies = {
         item["metadata"]["name"]
-        for item in _resources("network-policies-dev.yaml")
+        for item in _resources("network-policies-dev.yaml", DEV_DIR)
         if item["metadata"]["namespace"] == MODEL_JOBS_NAMESPACE
     }
     assert model_jobs_policies == {
@@ -534,7 +542,7 @@ def _selector_matches(selector: dict, labels: dict) -> bool:
 def _kustomized_workloads() -> list[dict]:
     """默认 kustomization 实际会 apply 的工作负载。"""
     kustomization = yaml.safe_load(
-        (DEPLOY_ROOT / "kustomization.yaml").read_text(encoding="utf-8")
+        (DEV_DIR / "kustomization.yaml").read_text(encoding="utf-8")
     )
     # 若引入 commonLabels/labels 变换，下方基于源清单的匹配断言就不再等于渲染结果。
     assert "commonLabels" not in kustomization
@@ -542,7 +550,8 @@ def _kustomized_workloads() -> list[dict]:
     return [
         item
         for filename in kustomization["resources"]
-        for item in _resources(filename)
+        if not filename.startswith("../")
+        for item in _resources(filename, DEV_DIR)
         if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet", "Job"}
     ]
 

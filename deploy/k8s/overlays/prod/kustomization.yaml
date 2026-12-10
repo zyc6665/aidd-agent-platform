@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 生产环境基线：只有命名空间与执行 RBAC。
+#
+# 生产不在此仓库内置数据服务清单——PostgreSQL / Redis / MinIO 由托管服务或
+# 独立运维仓库提供，通过 Secret 与 Endpoint 注入。部署前需要按实际环境补：
+#
+#   * Secret：数据库、Redis、MinIO、K8s 执行凭据（见 execution-worker.example.yaml）；
+#   * images：把后端/Worker 固定到 registry 里的 digest，而不是 tag；
+#   * patches：副本数、资源配额、反亲和、PDB、TLS Ingress。
+#
+# 示例（取消注释后按实际 registry 填写）：
+#
+# images:
+#   - name: scitool-backend
+#     newName: registry.example.invalid/aidd/api
+#     newTag: "1.0.0"
+#
+resources:
+  - ../../base

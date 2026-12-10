@@ -70,7 +70,7 @@
 管理员在仓库外创建独立构建上下文，复制本目录模板后填入经审核的模型包：
 
 ```bash
-cp -a deploy/kubernetes/model-image-template /secure-build/<tool-slug>
+cp -a deploy/k8s/model-image-template /secure-build/<tool-slug>
 ```
 
 构建上下文中的 `model/` 放置模型代码、权重、依赖、说明和模型侧 `platform_run.sh`；`platform_adaptor/` 使用通用平台适配层。不得将模型源码、权重、环境归档或构建上下文提交到平台仓库。

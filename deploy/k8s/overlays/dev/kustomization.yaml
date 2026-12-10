@@ -1,12 +1,15 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+
+# 开发/联调环境：单节点 K3s 上的 PostgreSQL、Redis、MinIO、私有 Registry 与
+# 默认拒绝的 NetworkPolicy。平台 API 仍跑在开发机，不在此层部署。
 resources:
-  - namespace.yaml
-  - execution-rbac.yaml
+  - ../../base
   - data-services-dev.yaml
   - minio-dev.yaml
   - registry-dev.yaml
   - network-policies-dev.yaml
-# 不再默认启用任何 NodePort 暴露入口：
+
+# 不默认启用任何 NodePort 暴露入口：
 #   - minio-dev-nodeport.yaml / registry-dev-nodeport.yaml 仅作历史兼容文件保留，
 #     默认不 apply；从宿主访问请使用 kubectl port-forward。

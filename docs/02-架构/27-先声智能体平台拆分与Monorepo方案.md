@@ -33,7 +33,7 @@
 | 测试 | `test/` 为后端 pytest；前端 `frontend/test` + `e2e`（Playwright）；CI 在 `.github/workflows/ci.yml` |
 | 迁移链 | 交付分支头 `20261201_04`；共享库记录 `20261202_01`（同一迁移的两种取号，schema 等价）。当前临时对齐文件 `backend/alembic/versions/20261202_01_reconcile_shared_db_revision.py` **不得带入新仓** |
 
-### 2.2 4090 K3s 实际拓扑（与仓库 `deploy/kubernetes` 不一致，以实测为准）
+### 2.2 4090 K3s 实际拓扑（与仓库 `deploy/k8s` 不一致，以实测为准）
 
 | Namespace | 内容 | 标签/说明 |
 | --- | --- | --- |
@@ -406,4 +406,4 @@ redis-cli INFO keyspace
 mc ls cnpharm/
 ```
 
-> 备注：仓库内 `deploy/kubernetes/` 是面向 `aidd-system / aidd-model-jobs / aidd-storage` 的另一套集群清单，**与 4090 实际拓扑（`cnpharm-aidd / sciminer-storage`）不一致**。新仓部署清单必须以本文第 2.2 节实测结果为准重写，不能直接照搬。
+> 备注：仓库内 `deploy/k8s/` 是面向 `aidd-system / aidd-model-jobs / aidd-storage` 的另一套集群清单，**与 4090 实际拓扑（`cnpharm-aidd / sciminer-storage`）不一致**。新仓部署清单必须以本文第 2.2 节实测结果为准重写，不能直接照搬。

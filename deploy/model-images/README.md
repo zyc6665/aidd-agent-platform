@@ -111,4 +111,4 @@ cd deploy/model-images/lvpocket
 - `docs/19-模型镜像构建与权重外置流程.md` —— 完整流程、10 个适配问题与排查方法
 - `docs/07` §1.1（`K100-AI` 已验证模型清单）、§3.6（runner 契约与 MD-02）
 - `docs/03` §10（离线交付：镜像 + 权重包 + 内网 registry）
-- `deploy/kubernetes/model-image-template/` —— 通用模板（本目录的实例由它演化而来）
+- `deploy/k8s/model-image-template/` —— 通用模板（本目录的实例由它演化而来）
