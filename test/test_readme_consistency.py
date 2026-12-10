@@ -19,22 +19,20 @@ def _readme_text() -> str:
     return README.read_text(encoding="utf-8")
 
 
-def test_readme_declares_delivery_constraints() -> None:
-    """离线合规是甲方红线，README 必须显式声明，不能只写在 docs 里。"""
+def test_readme_declares_platform_scope() -> None:
+    """平台仓的定位必须写清楚，避免被当成交付仓或产品线副本。"""
     text = _readme_text()
 
-    assert "中国医药" in text
-    assert "私有化离线部署" in text
-    assert "K100-AI" in text
-    assert "禁止出现任何公网域名" in text
+    assert "先声智能体平台" in text
+    assert "独立仓" in text
 
 
 def test_readme_documents_the_fork_point() -> None:
-    """交付线从哪来必须可追溯，否则回产品线取补丁时无从下手。"""
+    """从哪来必须可追溯，否则回上游取补丁时无从下手。"""
     text = _readme_text()
 
-    assert "cnpharm-base-ce9a521" in text
-    assert "develop@ce9a521" in text
+    assert "cnpharm-aidd" in text
+    assert "560e965a" in text
 
 
 def test_readme_quickstart_commands_stay_runnable() -> None:
@@ -60,12 +58,12 @@ def test_readme_directory_tree_matches_repository_layout() -> None:
 
 
 def test_readme_documents_branch_model() -> None:
-    """分支模型是协作前提，主干名与 tag 规则要在门面上出现。"""
+    """分支模型是协作前提，主干名与提交规范要在门面上出现。"""
     text = _readme_text()
 
     assert "`main`" in text
-    assert "release/v1.x.y" in text
-    assert "Refs:" in text
+    assert "`feature/*`" in text
+    assert "Conventional Commits" in text
 
 
 def test_readme_links_all_exist() -> None:

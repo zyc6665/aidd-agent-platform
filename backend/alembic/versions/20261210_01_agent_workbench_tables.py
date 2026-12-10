@@ -46,7 +46,7 @@ def upgrade() -> None:
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sa.Column("updated_at", sa.DateTime(), nullable=False),
         )
-        op.create_index("ix_agent_sessions_project_id", "agent_sessions", ["project_id"])
+        # project_id 不单独建索引：已被复合索引 ix_agent_sessions_project_user 前缀覆盖。
         op.create_index("ix_agent_sessions_user_id", "agent_sessions", ["user_id"])
         op.create_index("ix_agent_sessions_status", "agent_sessions", ["status"])
         op.create_index(

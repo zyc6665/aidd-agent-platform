@@ -13,7 +13,8 @@ class AgentSession(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "agent_sessions"
     __table_args__ = (Index("ix_agent_sessions_project_user", "project_id", "user_id"),)
 
-    project_id = Column(String(36), ForeignKey("projects.id"), nullable=False, index=True)
+    # project_id 不单独建索引：已被复合索引 ix_agent_sessions_project_user 前缀覆盖。
+    project_id = Column(String(36), ForeignKey("projects.id"), nullable=False)
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
     title = Column(String(200), nullable=False, default="新会话")
     status = Column(String(32), nullable=False, default="idle", index=True)

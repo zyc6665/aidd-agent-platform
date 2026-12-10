@@ -51,7 +51,8 @@ npm run build
 
 # 基线校验
 cd ..
-python -m pytest test/ -q
+python -m flake8 backend/app --select F401
+python -m pytest test/ -v
 cd frontend && npm run test
 ```
 

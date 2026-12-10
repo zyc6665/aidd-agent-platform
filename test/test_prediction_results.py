@@ -1688,7 +1688,7 @@ def test_alembic_prediction_result_latest_index_upgrade_downgrade_and_sql(
 
     upgrade = _run_alembic("upgrade", "head", env=env)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
-    assert _version() == "20261209_03"
+    assert _version() == "20261210_01"
     assert index_name in _indexes()
     assert legacy_indexes.issubset(_indexes())
     with sqlite3.connect(db_path) as conn:
@@ -1711,7 +1711,7 @@ def test_alembic_prediction_result_latest_index_upgrade_downgrade_and_sql(
         )
     reupgrade = _run_alembic("upgrade", "head", env=env)
     assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
-    assert _version() == "20261209_03"
+    assert _version() == "20261210_01"
     assert index_name in _indexes()
 
     offline_up = _run_alembic("upgrade", "20261207_05:20261209_01", "--sql", env=env)

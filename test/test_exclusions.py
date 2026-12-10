@@ -1442,7 +1442,7 @@ def test_exclusion_migration_upgrade_downgrade(tmp_path: Path) -> None:
         }
 
     assert {"exclusion_list", "exclusion_item"}.issubset(tables)
-    assert version is not None and version[0] == "20261209_03"
+    assert version is not None and version[0] == "20261210_01"
     assert {
         "ix_exclusion_list_project_created",
         "ix_exclusion_item_list_created",
@@ -1476,7 +1476,7 @@ def test_exclusion_migration_upgrade_downgrade(tmp_path: Path) -> None:
         version_again = conn.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone()
-    assert version_again is not None and version_again[0] == "20261209_03"
+    assert version_again is not None and version_again[0] == "20261210_01"
 
 
 def test_exclusion_migration_offline_sql(tmp_path: Path) -> None:
