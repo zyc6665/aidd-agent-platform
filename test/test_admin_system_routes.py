@@ -339,6 +339,14 @@ async def test_system_health_reports_database_schema_revision(
     assert payload["data"]["environment"] == "hidden"
 
 
+def test_system_health_schema_root_contains_alembic_config():
+    """PROJECT_ROOT 必须指向含 alembic.ini 的 apps/api，目录重排后一度少算一层。"""
+    from app.api.v1.system import PROJECT_ROOT as health_root
+
+    assert (health_root / "alembic.ini").is_file()
+    assert (health_root / "alembic" / "versions").is_dir()
+
+
 @pytest.mark.asyncio
 async def test_system_health_reports_tool_package_runtime_readiness(
     api_client: httpx.AsyncClient,

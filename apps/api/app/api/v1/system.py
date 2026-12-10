@@ -29,7 +29,9 @@ from app.models.tool_packages import ToolPackage, ToolPackageVersion
 from app.tasks.executors.factory import supported_executor_types
 
 router = APIRouter()
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
+# apps/api/app/api/v1/system.py -> parents[0]=v1, [1]=api, [2]=app, [3]=apps/api（镜像内为 /app）
+# 该目录下同时有 alembic.ini 与 alembic/versions，健康检查据此比对迁移头。
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 logger = logging.getLogger(__name__)
 
 # 探针去抖状态：服务名 → 连续失败次数。
