@@ -39,8 +39,12 @@ kubectl -n aidd-agent-dev exec aidd-agent-postgres-0 --   pg_restore -U aidd_age
 `127.0.0.1:15432/aidd_agent` 的 port-forward），把版本从 `20261202_01` 推进到
 `20261210_01`，补上 20261207/20261209 产品线迁移与智能体工作台表。
 
-MinIO 侧：`aidd-agent-files` 从 `scitool-files` 复制 2218 个对象（约 14.8 GiB），
-通过 `port-forward 19000` 由脚本并发拉取后再写入，不使用服务端 copy（跨实例不支持）。
+MinIO 侧：`aidd-agent-files` 从 `scitool-files` 复制 2218 个对象 / 14.81 GiB，逐对象
+读取后写入独立 MinIO（跨实例不支持服务端 copy）。大对象上 port-forward 会断连，复制期间
+临时把 Service 切成 NodePort 30950，完成后已恢复 ClusterIP。
+
+共享实例上第一版方案留下的 `aidd_agent` 库与 `aidd-agent-files` bucket 已删除，
+避免同一份数据存两处；源库 `scitool` 与 `scitool-files` 全程只读。
 
 ## 3. 访问方式（开发机）
 
