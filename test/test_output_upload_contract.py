@@ -11,7 +11,7 @@ from pathlib import Path
 _UPLOADER_PATH = (
     Path(__file__).resolve().parents[1]
     / "deploy"
-    / "kubernetes"
+    / "k8s"
     / "model-image-template"
     / "platform_adaptor"
     / "object_storage.py"

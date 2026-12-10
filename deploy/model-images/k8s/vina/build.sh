@@ -3,7 +3,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-adaptor_src="${here}/../../../kubernetes/model-image-template/platform_adaptor"
+adaptor_src="${here}/../../../k8s/model-image-template/platform_adaptor"
 shared_dir="${here}/../../shared"
 entry_src="${here}/vina_platform.py"
 dockerfile_src="${here}/Dockerfile"

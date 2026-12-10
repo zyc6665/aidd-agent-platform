@@ -15,7 +15,7 @@ LDDM_PLATFORM = ROOT / "deploy" / "model-images" / "k8s" / "lddm" / "lddm_platfo
 POSTPROCESS = (
     ROOT
     / "deploy"
-    / "kubernetes"
+    / "k8s"
     / "model-image-template"
     / "platform_adaptor"
     / "postprocess_result.py"

@@ -22,7 +22,7 @@ IMAGE_TAG="${MODEL_VERSION}-cu122"
 IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
 MODEL_SRC="${MODEL_SRC:?需要设置 MODEL_SRC（模型源目录）}"
 WEIGHTS_DIR="${WEIGHTS_DIR:?需要设置 WEIGHTS_DIR（权重目录）}"
-ADAPTOR_SRC="${ADAPTOR_SRC:-../../kubernetes/model-image-template/platform_adaptor}"
+ADAPTOR_SRC="${ADAPTOR_SRC:-../../k8s/model-image-template/platform_adaptor}"
 GPU_DEVICE="${GPU_DEVICE:-2}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

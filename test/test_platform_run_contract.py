@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (
     ROOT
     / "deploy"
-    / "kubernetes"
+    / "k8s"
     / "model-image-template"
     / "platform_adaptor"
     / "platform_run_v2.sh"

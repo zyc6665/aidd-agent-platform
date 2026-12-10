@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TEMPLATE_ADAPTOR = ROOT / "deploy" / "kubernetes" / "model-image-template" / "platform_adaptor"
+TEMPLATE_ADAPTOR = ROOT / "deploy" / "k8s" / "model-image-template" / "platform_adaptor"
 MODEL_IMAGES = ROOT / "deploy" / "model-images"
 LVPOCKET = MODEL_IMAGES / "lvpocket"
 

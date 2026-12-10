@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SMILES_TO_SDF = (
     PROJECT_ROOT
     / "deploy"
-    / "kubernetes"
+    / "k8s"
     / "model-image-template"
     / "platform_adaptor"
     / "smiles_to_sdf.py"

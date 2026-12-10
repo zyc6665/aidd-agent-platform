@@ -21,7 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 POSTPROCESS = (
     PROJECT_ROOT
     / "deploy"
-    / "kubernetes"
+    / "k8s"
     / "model-image-template"
     / "platform_adaptor"
     / "postprocess_result.py"
