@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidd-agent-dev
+  labels:
+    app.kubernetes.io/part-of: aidd-agent-platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidd-agent-model-jobs
+  labels:
+    app.kubernetes.io/part-of: aidd-agent-platform
+    sciminer.io/purpose: aidd-agent-model-execution
