@@ -10,27 +10,28 @@
 
 ## 1. 当前状态
 
-P1 种子仓已就绪：平台基线取交付仓最新 `main`，智能体工作台已移植，迁移单头 `20261210_01`。目录结构暂沿用上游的 `backend/` + `frontend/` 平铺布局，`apps/api` + `apps/web` 的重排放到 P2，避免一次性改动过大。
+P1 种子仓已就绪：平台基线取交付仓最新 `main`，智能体工作台已移植，迁移单头 `20261210_01`。P2 已完成目录重排：`apps/api`（服务端）、`apps/web`（前端），`test/` 保留在仓库根目录承担跨端契约测试。
 
 ## 2. 目录
 
 ```
-backend/            FastAPI 服务端
-  app/
-    agent/          智能体编排（规划、工具调用、会话、流式输出）
-    api/v1/         REST 路由（按领域分文件）
-    models/         SQLAlchemy ORM
-    services/       业务编排
-    tasks/          任务队列、状态机、执行器
-    execution/      执行后端抽象（ExecutionPort + K8s/SSH 适配器）
-    tool_packages/  Tool Package v2 加载、校验、注册
-    tool_templates/ 工具模板
-    tools/          工具能力注册表与内建工具
-  alembic/          数据库迁移（当前单头 20261210_01）
-frontend/           Vue 3 + Vite + ant-design-vue 4
-  src/views/agent/  智能体工作台页面
-  src/views/        其余业务页面
-test/               后端 pytest
+apps/
+  api/              FastAPI 服务端
+    app/
+      agent/        智能体编排（规划、工具调用、会话、流式输出）
+      api/v1/       REST 路由（按领域分文件）
+      models/       SQLAlchemy ORM
+      services/     业务编排
+      tasks/        任务队列、状态机、执行器
+      execution/    执行后端抽象（ExecutionPort + K8s/SSH 适配器）
+      tool_packages/  Tool Package v2 加载、校验、注册
+      tool_templates/ 工具模板
+      tools/        工具能力注册表与内建工具
+    alembic/        数据库迁移（当前单头 20261210_01）
+  web/              Vue 3 + Vite + ant-design-vue 4
+    src/views/agent/ 智能体工作台页面
+    src/views/      其余业务页面
+test/               平台测试（后端 pytest + 跨端契约测试）
 deploy/             compose、K8s 与模型镜像资产（模型镜像后续可外置）
 docs/               方案、差异清单与平台文档
 example/            Tool Package v2 样例
@@ -40,20 +41,20 @@ example/            Tool Package v2 样例
 
 ```bash
 # 后端（Python 3.11）
-cd backend
+cd apps/api
 python -m venv .venv && . .venv/Scripts/activate   # Windows
 pip install -r requirements-dev.txt
 
 # 前端（Node 22.13+）
-cd ../frontend
+cd ../web
 npm ci
 npm run build
 
-# 基线校验
-cd ..
-python -m flake8 backend/app --select F401
+# 基线校验（回到仓库根目录）
+cd ../..
+python -m flake8 apps/api/app --select F401
 python -m pytest test/ -v
-cd frontend && npm run test
+cd apps/web && npm run test
 ```
 
 本地依赖（PostgreSQL + Redis + MinIO + 前后端）：

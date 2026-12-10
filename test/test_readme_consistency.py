@@ -41,7 +41,7 @@ def test_readme_quickstart_commands_stay_runnable() -> None:
 
     for command in (
         "pip install -r requirements-dev.txt",
-        "python -m flake8 backend/app --select F401",
+        "python -m flake8 apps/api/app --select F401",
         "python -m pytest test/ -v",
         "docker compose -f deploy/compose/docker-compose.dev.yml up -d",
     ):
@@ -52,9 +52,13 @@ def test_readme_directory_tree_matches_repository_layout() -> None:
     """目录树不能写成想象的样子——提到的目录必须真实存在。"""
     text = _readme_text()
 
-    for directory in ("backend", "frontend", "deploy", "docs", "test", "example"):
+    for directory in ("apps", "deploy", "docs", "test", "example"):
         assert f"{directory}/" in text, f"README 目录树缺少 {directory}/"
         assert (ROOT / directory).is_dir(), f"README 提到的 {directory}/ 在仓库中不存在"
+
+    for app_dir in ("apps/api", "apps/web"):
+        assert app_dir in text, f"README 目录树缺少 {app_dir}"
+        assert (ROOT / app_dir).is_dir(), f"README 提到的 {app_dir} 在仓库中不存在"
 
 
 def test_readme_documents_branch_model() -> None:

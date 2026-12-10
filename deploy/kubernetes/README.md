@@ -79,7 +79,7 @@ kubectl -n aidd-storage port-forward svc/aidd-registry 5000:5000
 | MinIO Console | `127.0.0.1:9001` | 管理 bucket 和开发凭据 |
 | Registry | `127.0.0.1:5000` | 仅在受控且已鉴权时推送开发镜像 |
 
-在本机 `backend/.env` 中设置（密码使用前面生成的值，MinIO 使用专用 client 凭据）：
+在本机 `apps/api/.env` 中设置（密码使用前面生成的值，MinIO 使用专用 client 凭据）：
 
 ```dotenv
 DATABASE_URL=postgresql+asyncpg://scitool:<POSTGRES_PASSWORD>@127.0.0.1:5432/scitool
@@ -195,7 +195,7 @@ AIDD_RESULT_OBJECT=executions/<namespace>/<job-name>/result.json
 
 ## 4. 部署集群内执行 Worker
 
-`execution-worker.example.yaml` 是显式启用模板，默认不在 `deploy/kubernetes/kustomization.yaml` 中。它只启动一个 Celery Worker，负责消费 `k8s_job` 任务并在集群内创建模型 Job；不会重启或修改当前宿主机上的 `8000` API，也不会修改 `backend/.env`。
+`execution-worker.example.yaml` 是显式启用模板，默认不在 `deploy/kubernetes/kustomization.yaml` 中。它只启动一个 Celery Worker，负责消费 `k8s_job` 任务并在集群内创建模型 Job；不会重启或修改当前宿主机上的 `8000` API，也不会修改 `apps/api/.env`。
 
 该模板部署前必须完成两处替换：
 
@@ -225,10 +225,10 @@ kubectl -n aidd-system delete deployment/aidd-execution-worker \
 
 ## 5. 构建 smoke image
 
-Worker 与 API 共用 `backend/Dockerfile` 的 `production` 阶段，Worker 仅通过 Kubernetes `command/args` 覆盖为 Celery 进程，不需要单独维护一份运行时依赖。请在 Docker daemon 可用且能够访问开发 Registry 的构建机上执行：
+Worker 与 API 共用 `apps/api/Dockerfile` 的 `production` 阶段，Worker 仅通过 Kubernetes `command/args` 覆盖为 Celery 进程，不需要单独维护一份运行时依赖。请在 Docker daemon 可用且能够访问开发 Registry 的构建机上执行：
 
 ```bash
-cd backend
+cd apps/api
 export IMAGE_REPOSITORY='<K3S节点IP>:30500/aidd/backend'
 export IMAGE_VERSION='worker-20261008'
 docker build --target production -t "$IMAGE_REPOSITORY:$IMAGE_VERSION" .

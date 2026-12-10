@@ -41,7 +41,7 @@ from datetime import timedelta
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_DIR = REPO_ROOT / "backend"
+BACKEND_DIR = REPO_ROOT / "apps" / "api"
 
 TERMINAL_STATUSES = ("success", "failure", "canceled", "timeout")
 ARTIFACT_TYPES = (
@@ -106,7 +106,7 @@ def _planned_totals(args: argparse.Namespace) -> dict:
 # 造数主逻辑（延迟导入，--help / --dry-run 不需要数据库）
 # --------------------------------------------------------------------------- #
 async def run_seed(args: argparse.Namespace) -> int:
-    # 让 ``app.*`` 可导入，并让 pydantic-settings 读到 backend/.env
+    # 让 ``app.*`` 可导入，并让 pydantic-settings 读到 apps/api/.env
     sys.path.insert(0, str(BACKEND_DIR))
     os.chdir(BACKEND_DIR)
 

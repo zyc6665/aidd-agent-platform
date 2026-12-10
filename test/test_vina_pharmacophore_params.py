@@ -24,7 +24,7 @@ from alembic.operations import Operations
 from app.services.platform_tool_seeding import build_platform_tool_specs
 from app.tools.schema_validator import ToolSchemaValidator
 
-_VERSIONS_DIR = Path(__file__).resolve().parents[1] / "backend" / "alembic" / "versions"
+_VERSIONS_DIR = Path(__file__).resolve().parents[1] / "apps" / "api" / "alembic" / "versions"
 
 _EXPECTED_NAMES = {
     "pharmacophore_filter",

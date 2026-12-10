@@ -69,7 +69,7 @@ docker push 127.0.0.1:30500/aidd/compute-molp-pc:1.0.0
 
 ## 4. 注册平台工具
 
-在 `backend/alembic/versions/` 增加一个迁移（参照 `20261031_09_model_packages.py`、
+在 `apps/api/alembic/versions/` 增加一个迁移（参照 `20261031_09_model_packages.py`、
 更早的 `20261030_01_lvpocket_model_package.py`）：
 
 * `tools` 行：`category=model`、`provider=platform`、`config.type=k8s_job`；
@@ -83,7 +83,7 @@ docker push 127.0.0.1:30500/aidd/compute-molp-pc:1.0.0
 
 ## 5. 平台配置
 
-`backend/.env`（生产用密钥管理，不落库）：
+`apps/api/.env`（生产用密钥管理，不落库）：
 
 ```
 EXECUTOR_ENABLED_K8S=true

@@ -11,7 +11,7 @@ import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 
 # Tests must never inherit the developer's persistent service endpoints.
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
@@ -24,7 +24,7 @@ os.environ.setdefault("JWT_SECRET_KEY", "test-only-jwt-secret-key-not-for-deploy
 os.environ.setdefault(
     "SETTINGS_ENCRYPTION_KEY", "test-only-settings-encryption-key-not-for-deployment"
 )
-# 测试不得继承开发者 backend/.env 里的真实 K8s 绑定配置，否则部分
+# 测试不得继承开发者 apps/api/.env 里的真实 K8s 绑定配置，否则部分
 # “缺少绑定应报错”的测试会被真实配置掩盖。空值等价于未配置。
 os.environ.setdefault("EXECUTOR_ENABLED_K8S", "false")
 for _k8s_setting in (

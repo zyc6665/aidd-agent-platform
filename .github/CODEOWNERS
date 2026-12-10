@@ -20,37 +20,37 @@
 # 兜底：未列出的路径由 Tech Lead（P1）把关
 *                                                   @zyc6665
 
-# ---- 前端（P3 独占整个 frontend/） -----------------------------------------
-/frontend/                                          @PLACEHOLDER_FE
+# ---- 前端（P3 独占整个 apps/web/） -----------------------------------------
+/apps/web/                                          @PLACEHOLDER_FE
 
 # ---- 部署与模型适配（P4 主责，P1 复核） ------------------------------------
 /deploy/                                            @PLACEHOLDER_OPS_MODEL @zyc6665
 /scripts/                                           @zyc6665
 /scripts/build-offline-package.sh                   @PLACEHOLDER_OPS_MODEL @zyc6665
-/backend/app/tool_templates/                        @PLACEHOLDER_OPS_MODEL @zyc6665
+/apps/api/app/tool_templates/                        @PLACEHOLDER_OPS_MODEL @zyc6665
 /example/                                           @PLACEHOLDER_OPS_MODEL
 
 # ---- 业务后端（P2 主责 + P1 复核；后续按实际模块拆细） ---------------------
 # 说明：api/v1 与 services 目前整体归 P2；待域划分落地后再按模块细化到具体子目录。
-/backend/app/api/v1/                                @PLACEHOLDER_BE2 @zyc6665
-/backend/app/services/                              @PLACEHOLDER_BE2 @zyc6665
+/apps/api/app/api/v1/                                @PLACEHOLDER_BE2 @zyc6665
+/apps/api/app/services/                              @PLACEHOLDER_BE2 @zyc6665
 
 # ---- 后端契约 / 高危区（强制 Tech Lead P1 审批；写在业务后端之后以覆盖之） --
-/backend/alembic/                                   @zyc6665
-/backend/app/models/                                @zyc6665
-/backend/app/config.py                              @zyc6665
-/backend/app/api/v1/__init__.py                     @zyc6665
-/backend/app/services/platform_tool_seeding.py      @zyc6665
+/apps/api/alembic/                                   @zyc6665
+/apps/api/app/models/                                @zyc6665
+/apps/api/app/config.py                              @zyc6665
+/apps/api/app/api/v1/__init__.py                     @zyc6665
+/apps/api/app/services/platform_tool_seeding.py      @zyc6665
 
 # ---- L1 执行调度与状态机（高危，P1） ---------------------------------------
-/backend/app/tasks/                                 @zyc6665
-/backend/app/tasks.py                               @zyc6665
-/backend/app/results.py                             @zyc6665
-/backend/app/execution/                             @zyc6665
-/backend/app/worker/                                @zyc6665
-/backend/app/tools/                                 @zyc6665
-/backend/app/tool_packages/                         @zyc6665
-/backend/app/artifact_standards/                    @zyc6665
+/apps/api/app/tasks/                                 @zyc6665
+/apps/api/app/tasks.py                               @zyc6665
+/apps/api/app/results.py                             @zyc6665
+/apps/api/app/execution/                             @zyc6665
+/apps/api/app/worker/                                @zyc6665
+/apps/api/app/tools/                                 @zyc6665
+/apps/api/app/tool_packages/                         @zyc6665
+/apps/api/app/artifact_standards/                    @zyc6665
 
 # ---- 交付门禁与合规（任何人不得绕过） --------------------------------------
 /.github/                                           @zyc6665

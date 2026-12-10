@@ -49,7 +49,7 @@ pytest test/test_molp_pc_tool_package_v2.py \
   model/MolP-PC/tests/test_molp_pc_runtime_contract.py -q
 ```
 
-从 `backend/` 运行平台 manifest 校验：
+从 `apps/api/` 运行平台 manifest 校验：
 
 ```bash
 python -m app.tool_packages.validator ../example/MolP-PC/tool-package

@@ -6,9 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SECRETS_FILE=backend/.tmp_mw.env
-ENV_FILE=backend/.env
-PF_DIR=backend/.tmp_portforward
+SECRETS_FILE=apps/api/.tmp_mw.env
+ENV_FILE=apps/api/.env
+PF_DIR=apps/api/.tmp_portforward
 
 if [ -f "$SECRETS_FILE" ]; then
   # 复用已生成的密码（PVC 数据仍在，密码必须一致）
@@ -90,7 +90,7 @@ start_pf minio    aidd-storage aidd-minio   19000 9000
 start_pf minio-ui aidd-storage aidd-minio   19001 9001
 sleep 3
 
-echo "== 生成 backend/.env（仅当不存在） =="
+echo "== 生成 apps/api/.env（仅当不存在） =="
 if [ ! -f "$ENV_FILE" ]; then
   JWT=$(openssl rand -hex 32)
   ENC=$(openssl rand -hex 32)
@@ -125,9 +125,9 @@ RATE_LIMIT_TRUST_PROXY_HEADERS=false
 CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000"]
 LOG_LEVEL=INFO
 EOF
-  echo "  已生成 backend/.env"
+  echo "  已生成 apps/api/.env"
 else
-  echo "  backend/.env 已存在，跳过"
+  echo "  apps/api/.env 已存在，跳过"
 fi
 
 echo "== 管理员账号自举 =="

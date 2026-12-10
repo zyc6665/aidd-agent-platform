@@ -6,7 +6,7 @@
 - 走查时间：2026-11-01 09:05–09:20（Asia/Shanghai）
 - 视口：桌面 1440×1000、移动 390×844，整页截图（fullPage）
 - 主题：`data-theme="dark"`（平台默认暗色）+ `colorScheme: dark`，语言 zh-CN
-- 登录：`admin` / 口令由 `backend/.tmp_mw.env` 的 `ADMIN_PASSWORD` 注入（未落盘、未打印）
+- 登录：`admin` / 口令由 `apps/api/.tmp_mw.env` 的 `ADMIN_PASSWORD` 注入（未落盘、未打印）
 - 账号数据：项目 1 个（默认项目 `9dc916fa…`）、任务 9 个（全部 success）、工具 9 个、工作流 0、靶点/结构/口袋/候选物/候选集均为 0
 - 截图根目录：`docs/evidence/ui-ux-2026-11/{desktop,mobile}/`
 - 原始数据：`docs/evidence/ui-ux-2026-11/walkthrough-data.json`（每页 URL/控制台/失败请求/交互结果）
@@ -69,61 +69,61 @@
 ### 1）【P1·走查时复现，09:17 已修复】任务详情实时事件流 URL 重复 `/api/v1`，SSE 404
 - 现象（走查时）：进入任务详情，`GET /api/v1/api/v1/tasks/{id}/events` 返回 404；浏览器控制台报 `Failed to load resource: 404`。实时状态/进度/日志推送失效，只靠 5s 轮询兜底。
 - 复现：登录 → `/tasks/41156b31-98d2-40fe-b5c7-cd38fca33321` → 看 Network。桌面与移动端均复现（`desktop/task-detail.png`、`mobile/task-detail.png`）。
-- 原因：`frontend/.env.development` 的 `VITE_API_BASE_URL=/api/v1`，而代码又拼了一次 `/api/v1`。
-- 当前状态（09:17 修复 / 09:20 复核）：主代理已修改 `frontend/src/api/task-events.ts:74-77` 为 `const prefix = base || '/api/v1'; return `${prefix}/tasks/${taskId}/events``；再次打开同一任务详情页，`response.status>=400` 采集为空，**404 已消失，本 P1 关闭**（截图仍保留修复前证据）。
+- 原因：`apps/web/.env.development` 的 `VITE_API_BASE_URL=/api/v1`，而代码又拼了一次 `/api/v1`。
+- 当前状态（09:17 修复 / 09:20 复核）：主代理已修改 `apps/web/src/api/task-events.ts:74-77` 为 `const prefix = base || '/api/v1'; return `${prefix}/tasks/${taskId}/events``；再次打开同一任务详情页，`response.status>=400` 采集为空，**404 已消失，本 P1 关闭**（截图仍保留修复前证据）。
 - 严重度：P1（走查时），修复后关闭
 
 ### 2）【P2】全局任务中心「项目」列显示项目 ID 片段而非项目名
 - 现象：`/tasks` 每张任务卡显示「项目：9dc916fa Artifact 谱系」，应为「项目：默认项目」。
 - 复现：`/tasks` → 任意任务卡底部项目行（`desktop/tasks.png`、`mobile/tasks.png`）。
 - 原因：全局任务页无 `currentProjectId/currentProjectName` 上下文，`getTaskProjectContextLabel` 退回 ID 前 8 位。
-- 建议改：`frontend/src/domain/tasks/navigation.ts:16` 的兜底分支；根治需任务列表接口返回 `project_name`（或前端按 `project_id` 查项目）；调用点 `frontend/src/components/tasks/TaskListCard.vue:179-182`。
+- 建议改：`apps/web/src/domain/tasks/navigation.ts:16` 的兜底分支；根治需任务列表接口返回 `project_name`（或前端按 `project_id` 查项目）；调用点 `apps/web/src/components/tasks/TaskListCard.vue:179-182`。
 - 严重度：P2
 
 ### 3）【P2】移动端项目总览：8 张统计卡单列堆叠，页面高达 3250px
 - 现象：390px 下「靶点/结构/口袋/候选物/候选集/Artifact/任务/工作流」8 张卡各占满一整行，且多数为 0，纵向滚动很长。
 - 复现：`/projects/:id` 移动视口（`mobile/project-overview.png`，390×3250）。
-- 原因：`frontend/src/views/projects/Overview.vue:497-500` 在 `@media (max-width: @screen-md)` 把 `.overview-stats` 置为 `grid-template-columns: 1fr`。
+- 原因：`apps/web/src/views/projects/Overview.vue:497-500` 在 `@media (max-width: @screen-md)` 把 `.overview-stats` 置为 `grid-template-columns: 1fr`。
 - 建议改：移动端改 `repeat(2, minmax(0,1fr))`（`Overview.vue:492-501` 的媒体查询内），仅 `.overview-grid` 保持单列。
 - 严重度：P2
 
 ### 4）【P2】移动端宽表格右侧列被裁切，且无横向滚动提示
 - 现象：结果中心、用户管理、审计日志、预测结果「指标矩阵」在 390px 下只露出左侧 1–2 列，右侧列被硬裁切，界面无渐变遮罩/滚动条，用户不知道可横滑；预测结果页因此被撑到 **12,712px** 高（逐指标直方图纵向堆叠）。
 - 复现：`mobile/project-results.png`（状态/完成时间/提交人/耗时不可见）、`mobile/admin-users.png`（「用户名」列被切半）、`mobile/admin-audit.png`、`mobile/task-predictions.png`（仅露 SMILES 列）。
-- 相关代码：`frontend/src/views/results/List.vue:57`（`:scroll="{ x: 'max-content' }"`）、`frontend/src/views/admin/Users.vue:101`、`frontend/src/views/admin/Audit.vue:103`、`frontend/src/views/predict/PropertyPredictResult.vue`（指标矩阵表）。
+- 相关代码：`apps/web/src/views/results/List.vue:57`（`:scroll="{ x: 'max-content' }"`）、`apps/web/src/views/admin/Users.vue:101`、`apps/web/src/views/admin/Audit.vue:103`、`apps/web/src/views/predict/PropertyPredictResult.vue`（指标矩阵表）。
 - 建议：移动端（≤768px）改为卡片/键值列表，或为表格容器加 `.table-scroll-hint`（右侧渐隐 + 「左右滑动查看更多」提示），并隐藏非关键列；预测结果页把「指标矩阵」与「分布直方图」改为 Tab 分栏。
 - 严重度：P2
 
 ### 5）【P2】提交类页面必填校验前置不一致：按钮该禁用却可点
 - 现象：`/predict`、`/screen` 在未上传文件/未选受体时，「提交」按钮仍为可用态，点击后才出现「请先上传 SMILES CSV 或选择候选集」「请上传受体结构」；而 `/md`、`/design/molecules` 按钮正确 `disabled`。
 - 复现：`desktop/interaction-predict-submit-empty.png`、`desktop/interaction-screen-submit-empty.png`；实测 `disabledBefore=false`（md/design 为 true）。
-- 相关代码：`frontend/src/views/predict/PropertyPredictSubmit.vue:85-98`（校验只在 `handleSubmit` 内做，按钮未绑定 `:disabled`）；`frontend/src/views/screening/ScreenConfig.vue` 提交按钮同理。
+- 相关代码：`apps/web/src/views/predict/PropertyPredictSubmit.vue:85-98`（校验只在 `handleSubmit` 内做，按钮未绑定 `:disabled`）；`apps/web/src/views/screening/ScreenConfig.vue` 提交按钮同理。
 - 建议：按钮 `:disabled="!canSubmit"`（与 md 页一致），并保留行内校验文案。
 - 严重度：P2
 
 ### 6）【P2】任务详情「输出结果」直接渲染原始 JSON 树，暗色下对比度差
 - 现象：「输出结果」区块是 Result Viewer 的裸 JSON 树，嵌套浅灰面板配浅色文字，层级靠边框堆叠，超长（页面高 4240px），关键指标（Binding Energy 等）淹没在 `path/sha256/size` 字段里。
 - 复现：`/tasks/:id` 向下滚动（`desktop/task-detail.png`）。
-- 建议改：`frontend/src/views/tasks/Detail.vue` 输出区（Artifact 卡片渲染）为「摘要字段 + 折叠原始 JSON」，并统一暗色 token（背景用 `@bg-elevated`，文本 `@text-secondary`）。
+- 建议改：`apps/web/src/views/tasks/Detail.vue` 输出区（Artifact 卡片渲染）为「摘要字段 + 折叠原始 JSON」，并统一暗色 token（背景用 `@bg-elevated`，文本 `@text-secondary`）。
 - 严重度：P2
 
 ### 7）【P2】文档路由与实际路由不一致，5 个文档页面直接 404
 - `/projects`（P-03）、`/projects/:id/members`（P-05）、`/results`（P-33）、`/workflows/templates`（P-29）、`/workflows/:id`（P-30）、`/workflows/templates/:id/edit`（P-40）均未注册，落到 `/404`（截图 `desktop/projects.png`、`desktop/project-members.png`、`desktop/results.png`、`desktop/workflows-templates.png`、`desktop/workflow-instance.png`）。
 - 影响：按文档走查/验收/外部链接会直接 404；用户从书签进入失败。
-- 建议：`frontend/src/router/index.ts` 增补别名或 302 到实际实现（`/projects`→`/workspace`，`/results`→ 项目内结果中心，`/workflows/*`→`/workflow`），或修订 `docs/02-架构/06-UI交互与原型说明.md` §3 路由列。
+- 建议：`apps/web/src/router/index.ts` 增补别名或 302 到实际实现（`/projects`→`/workspace`，`/results`→ 项目内结果中心，`/workflows/*`→`/workflow`），或修订 `docs/02-架构/06-UI交互与原型说明.md` §3 路由列。
 - 严重度：P2（若产品确认按文档交付则为 P1）
 
 ### 8）【P2】移动端项目导航 / 管理台 Tab 横向裁切，无滚动提示
 - 现象：390px 下项目二级导航（项目总览/靶点与结构/Workflow/任务中心/数据资产…）与后台 Tab（仪表盘/用户管理/工具管理…）在右边缘被直接切断，无渐隐或箭头。
 - 复现：`mobile/project-overview.png`、`mobile/admin-users.png`、`mobile/admin-audit.png`。
-- 相关代码：`frontend/src/components/projects/ProjectWorkspaceNav.vue:46-53`（`overflow-x:auto` 已可滑，但无可见提示；WebKit 默认隐藏滚动条）。
+- 相关代码：`apps/web/src/components/projects/ProjectWorkspaceNav.vue:46-53`（`overflow-x:auto` 已可滑，但无可见提示；WebKit 默认隐藏滚动条）。
 - 建议：加右侧渐隐遮罩与「滑动查看更多」提示，或在移动端收进「更多」下拉。
 - 严重度：P2（可用性）
 
 ### 9）【P3】工作台移动端项目行操作链接换行错位 / 空态占位过高
 - 现象：项目行右侧「项目总览 归档」在一行、「删除」掉到下一行且贴右，视觉断裂；「待审批与失败任务」空态固定高度约 300px，移动端大片空白。
 - 复现：`mobile/workspace.png`。
-- 建议改：`frontend/src/views/workspace/index.vue` 项目行操作区在小屏改为 `flex-wrap: wrap; justify-content: flex-end` 或折叠进「…」菜单；空态 `min-height` 在 ≤768px 降至 160px。
+- 建议改：`apps/web/src/views/workspace/index.vue` 项目行操作区在小屏改为 `flex-wrap: wrap; justify-content: flex-end` 或折叠进「…」菜单；空态 `min-height` 在 ≤768px 降至 160px。
 - 严重度：P3
 
 ### 10）【P3】零散视觉细节
@@ -201,8 +201,8 @@
 
 ## 附录 C：复现与产物
 
-- 走查脚本（临时，非产品代码）：`frontend/.tmp_walkthrough.mjs`
-  - 运行：`cd frontend && set -a; . ../backend/.tmp_mw.env; set +a; ADMIN_PASSWORD="$ADMIN_PASSWORD" node .tmp_walkthrough.mjs`
+- 走查脚本（临时，非产品代码）：`apps/web/.tmp_walkthrough.mjs`
+  - 运行：`cd frontend && set -a; . ../apps/api/.tmp_mw.env; set +a; ADMIN_PASSWORD="$ADMIN_PASSWORD" node .tmp_walkthrough.mjs`
   - 特性：真实 Playwright 登录（httpOnly Cookie）→ 40 路由 × 桌面/移动整页截图 → 采集 console/pageerror/≥400 请求 → 19 项交互截图 → 写 `walkthrough-data.json`；内置限速与 429 退避、登录失效自动重登。
 - 产物：
   - `docs/evidence/ui-ux-2026-11/desktop/*.png`（40 页 + 19 交互）

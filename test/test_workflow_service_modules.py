@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 def test_workflow_service_modules_exist():
-    root = Path(__file__).resolve().parents[1] / "backend" / "app" / "services"
+    root = Path(__file__).resolve().parents[1] / "apps" / "api" / "app" / "services"
     expected = [
         "workflow_artifacts.py",
         "workflow_cancellation.py",

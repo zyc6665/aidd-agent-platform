@@ -7,7 +7,7 @@
 # 全量手动运行：
 #   pre-commit run --all-files
 # 只跑某个钩子：
-#   pre-commit run ruff --files backend/app/xxx.py
+#   pre-commit run ruff --files apps/api/app/xxx.py
 #
 # —— 离线 / 内网可用性说明（重要）——
 #   pre-commit 首次运行时，会从 GitHub 拉取下列 hook 仓库并缓存到 ~/.cache/pre-commit。
@@ -18,7 +18,7 @@
 #        并把 rev 固定为镜像里存在的 tag；
 #     3) 临时跳过：`SKIP=gitleaks git commit`（只跳过单个钩子）。禁止 `--no-verify` 全跳过。
 #   说明：本文件是「开发者本机工具」配置，不进入交付运行时，也不在
-#   scripts/check_offline_compliance.py 的扫描范围内（该脚本只扫 backend/app 等运行目录）。
+#   scripts/check_offline_compliance.py 的扫描范围内（该脚本只扫 apps/api/app 等运行目录）。
 #
 # —— 与 CI 的关系 ——
 #   本配置是本地第一道防线，用于「增量检查本次提交涉及的文件」，**不会全量重排历史代码**。
@@ -27,7 +27,7 @@
 # =============================================================================
 
 # —— 前端检查说明 ——
-#   frontend/package.json 目前没有 lint / prettier 脚本（devDependencies 里虽有 eslint、prettier，
+#   apps/web/package.json 目前没有 lint / prettier 脚本（devDependencies 里虽有 eslint、prettier，
 #   但未配置 npm 脚本）。若在此 PR 引入 lint-staged + husky 统一前端格式，会改动
 #   package-lock.json 并触发重新安装，故本次不新增任何 npm 包；前端本地如需自检可临时跑：
 #     cd frontend && npx eslint "src/**/*.{ts,vue}" && npx prettier --check "src/**/*.{ts,vue}"
@@ -52,18 +52,18 @@ repos:
       # 私钥/证书防泄露：轻量、纯 Python、离线可用（无需外部二进制）
       - id: detect-private-key
 
-  # ---- 后端 ruff：仅作用于 backend/，做 lint（含自动修复）与 format 检查 ----
+  # ---- 后端 ruff：仅作用于 apps/api/，做 lint（含自动修复）与 format 检查 ----
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.6.9
     hooks:
       - id: ruff
         name: ruff (backend lint)
-        files: ^backend/
+        files: ^apps/api/
         types_or: [python]
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
         name: ruff (backend format)
-        files: ^backend/
+        files: ^apps/api/
         types_or: [python]
 
   # ---- 密钥泄露扫描（gitleaks，比 detect-private-key 更全面） ----

@@ -554,7 +554,7 @@ def test_cancelled_future_does_not_spin_the_waiting_loop() -> None:
     把排队 future 取消后，``await shield(future)`` 会立即重抛
     ``CancelledError``；若循环条件写成 ``while True``，就永远出不去。
     """
-    backend_dir = Path(__file__).resolve().parents[1] / "backend"
+    backend_dir = Path(__file__).resolve().parents[1] / "apps" / "api"
     env = os.environ.copy()
     env["PYTHONPATH"] = str(backend_dir)
     try:

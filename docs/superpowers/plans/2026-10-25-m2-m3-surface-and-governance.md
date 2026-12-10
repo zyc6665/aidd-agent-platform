@@ -17,11 +17,11 @@
 - 离线红线：源码与配置**禁止出现任何公网域名、外部 API、遥测上报**（`docs/03` §10 约束 C-1）。`scripts/check_offline_compliance.py` 必须阻断 0。
 - 主键一律 `String(36)` UUID（`UUIDMixin`）；时间列 `DateTime` + `default=utcnow`（`TimestampMixin`）。
 - 响应统一 `success_response(data)` / `paginated_response(items=, total=, page=, page_size=)`；列表接口**必须分页**，`page: int = Query(1, ge=1)`、`page_size: int = Query(20, ge=1, le=100)`。
-- 权限：项目内读写一律走 `backend/app/services/project_access.py` 的 `require_project_role(db, *, project_id, user, allowed_roles)`；写角色 `("owner", "editor")`，读角色 `("owner", "editor", "runner", "viewer")`。
+- 权限：项目内读写一律走 `apps/api/app/services/project_access.py` 的 `require_project_role(db, *, project_id, user, allowed_roles)`；写角色 `("owner", "editor")`，读角色 `("owner", "editor", "runner", "viewer")`。
 - 领域表只存 `urn` 与 `sha256`，文件内容永远在 `files` 表 + 存储后端（`docs/04` §1）。
 - 只追加表（`audit_logs`、`task_input_snapshots`、`decision_records`、`decision_items`）禁止 UPDATE/DELETE，用 ORM 事件守卫兜底（`docs/10` DB-09）。
 - 提交信息必须带 `Refs: <PRD 编号或 docs 章节>`；PR 必须先过 8 项 CI 检查再 squash 合入。
-- 本机跑后端测试必须 `export PYTHONUTF8=1 PYTHONIOENCODING=utf-8`；前端 vitest 必须 `export TZ=UTC` 且在 `frontend/` 目录下执行 `npx vue-tsc --noEmit -p tsconfig.app.json`。
+- 本机跑后端测试必须 `export PYTHONUTF8=1 PYTHONIOENCODING=utf-8`；前端 vitest 必须 `export TZ=UTC` 且在 `apps/web/` 目录下执行 `npx vue-tsc --noEmit -p tsconfig.app.json`。
 - 前端零 `any`；新增 i18n 键必须 **zh-CN 与 en-US 同时补齐**。
 
 # Review Focus
@@ -41,19 +41,19 @@
 
 | 能力 | 入口 | 状态 |
 |---|---|---|
-| 靶点/蛋白/结构/口袋 | `backend/app/api/v1/targets.py`（15 端点） | 已就绪 |
-| 化合物/候选物/候选集 | `backend/app/api/v1/compounds.py`（24 端点） | 已就绪 |
-| 结果与追溯包 | `backend/app/api/v1/results.py`（6 端点） | 已就绪 |
-| 审计日志 | `backend/app/api/v1/admin_audit.py`（2 端点） | 已就绪 |
-| 卡位与队列 | `backend/app/api/v1/gpu.py`（11 端点） | 已就绪 |
+| 靶点/蛋白/结构/口袋 | `apps/api/app/api/v1/targets.py`（15 端点） | 已就绪 |
+| 化合物/候选物/候选集 | `apps/api/app/api/v1/compounds.py`（24 端点） | 已就绪 |
+| 结果与追溯包 | `apps/api/app/api/v1/results.py`（6 端点） | 已就绪 |
+| 审计日志 | `apps/api/app/api/v1/admin_audit.py`（2 端点） | 已就绪 |
+| 卡位与队列 | `apps/api/app/api/v1/gpu.py`（11 端点） | 已就绪 |
 | 任务 SSE | `GET /api/v1/tasks/{id}/events` | 已就绪 |
-| 工作流 | `backend/app/api/v1/workflows.py`（9 端点） | 已就绪 |
+| 工作流 | `apps/api/app/api/v1/workflows.py`（9 端点） | 已就绪 |
 
 表 48 张，alembic head `20261026_04`，`test/*.py` 217 个，后端 1433 passed（6 failed 全为 Windows 环境差异）。
 
 ## 前端缺口（本次要补的主体）
 
-`frontend/src/views/` 只有 admin/auth/error/home/projects/tasks/tools/user/workflow/workspace 十个目录；`frontend/src/api/` **没有** targets / compounds / results / admin-audit / gpu 五个模块。`docs/06` 的 40 个页面里已实现约 12 个，**P-06/P-07/P-08/P-09/P-10/P-11（靶点域 6 页）、P-12/P-13/P-18/P-19/P-20（化合物候选物 5 页）、P-33/P-34/P-36/P-38（结果/算力/审计 4 页）全部缺失**。
+`apps/web/src/views/` 只有 admin/auth/error/home/projects/tasks/tools/user/workflow/workspace 十个目录；`apps/web/src/api/` **没有** targets / compounds / results / admin-audit / gpu 五个模块。`docs/06` 的 40 个页面里已实现约 12 个，**P-06/P-07/P-08/P-09/P-10/P-11（靶点域 6 页）、P-12/P-13/P-18/P-19/P-20（化合物候选物 5 页）、P-33/P-34/P-36/P-38（结果/算力/审计 4 页）全部缺失**。
 
 ## 后端缺口（PRD 要求但未实现）
 
@@ -65,9 +65,9 @@
 
 ## 技术债（顺手清）
 
-- `frontend/src/views/projects/Overview.vue:25` 仍有 `/projects/${projectId}/research` 死链（步骤 3 删了路由未删入口，点击 404），`Overview.spec.ts:137-138` 还断言该 href。
-- `frontend/src/types/api.d.ts:18` 仍声明 `VITE_WS_URL`（步骤 9 后已无用）。
-- `frontend/src/views/admin/Tools.vue:331` `.registration-option--remote` 遗留 CSS。
+- `apps/web/src/views/projects/Overview.vue:25` 仍有 `/projects/${projectId}/research` 死链（步骤 3 删了路由未删入口，点击 404），`Overview.spec.ts:137-138` 还断言该 href。
+- `apps/web/src/types/api.d.ts:18` 仍声明 `VITE_WS_URL`（步骤 9 后已无用）。
+- `apps/web/src/views/admin/Tools.vue:331` `.registration-option--remote` 遗留 CSS。
 
 ---
 
@@ -109,64 +109,64 @@
 
 | 路径 | PR1 | PR2 | PR3 | PR4 |
 |---|---|---|---|---|
-| `backend/app/models/decisions.py` | 新建 | | | |
-| `backend/app/schemas/decisions.py` | 新建 | | | |
-| `backend/app/services/decisions.py` | 新建 | | | |
-| `backend/app/services/project_stage.py` | 新建 | | | |
-| `backend/app/api/v1/decisions.py` | 新建 | | | |
-| `backend/alembic/versions/20261027_01_*` | 新建 | | | |
-| `backend/app/models/uploads.py` | | 新建 | | |
-| `backend/app/schemas/uploads.py` | | 新建 | | |
-| `backend/app/services/uploads.py` | | 新建 | | |
-| `backend/app/services/datasets.py` | | 新建 | | |
-| `backend/app/api/v1/uploads.py` | | 新建 | | |
-| `backend/app/api/v1/datasets.py` | | 新建 | | |
-| `backend/alembic/versions/20261027_0{2,3}_*` | | 新建 | | |
-| `frontend/src/api/targets.ts` | | | 新建 | |
-| `frontend/src/types/targets.ts` | | | 新建 | |
-| `frontend/src/domain/targets/` | | | 新建 | |
-| `frontend/src/views/targets/` | | | 新建 | |
-| `frontend/src/api/compounds.ts` | | | | 新建 |
-| `frontend/src/api/results.ts` | | | | 新建 |
-| `frontend/src/types/compounds.ts` | | | | 新建 |
-| `frontend/src/domain/compounds/` | | | | 新建 |
-| `frontend/src/views/compounds/` | | | | 新建 |
-| `frontend/src/views/results/` | | | | 新建 |
-| `frontend/src/api/gpu.ts`、`frontend/src/api/admin-audit.ts` | | | | |
-| `frontend/src/types/gpu.ts`、`frontend/src/types/audit.ts` | | | | |
-| `frontend/src/domain/admin/compute.ts`、`frontend/src/domain/admin/audit.ts` | | | | |
-| `frontend/src/views/admin/Compute.vue`、`frontend/src/views/admin/Audit.vue` | | | | |
+| `apps/api/app/models/decisions.py` | 新建 | | | |
+| `apps/api/app/schemas/decisions.py` | 新建 | | | |
+| `apps/api/app/services/decisions.py` | 新建 | | | |
+| `apps/api/app/services/project_stage.py` | 新建 | | | |
+| `apps/api/app/api/v1/decisions.py` | 新建 | | | |
+| `apps/api/alembic/versions/20261027_01_*` | 新建 | | | |
+| `apps/api/app/models/uploads.py` | | 新建 | | |
+| `apps/api/app/schemas/uploads.py` | | 新建 | | |
+| `apps/api/app/services/uploads.py` | | 新建 | | |
+| `apps/api/app/services/datasets.py` | | 新建 | | |
+| `apps/api/app/api/v1/uploads.py` | | 新建 | | |
+| `apps/api/app/api/v1/datasets.py` | | 新建 | | |
+| `apps/api/alembic/versions/20261027_0{2,3}_*` | | 新建 | | |
+| `apps/web/src/api/targets.ts` | | | 新建 | |
+| `apps/web/src/types/targets.ts` | | | 新建 | |
+| `apps/web/src/domain/targets/` | | | 新建 | |
+| `apps/web/src/views/targets/` | | | 新建 | |
+| `apps/web/src/api/compounds.ts` | | | | 新建 |
+| `apps/web/src/api/results.ts` | | | | 新建 |
+| `apps/web/src/types/compounds.ts` | | | | 新建 |
+| `apps/web/src/domain/compounds/` | | | | 新建 |
+| `apps/web/src/views/compounds/` | | | | 新建 |
+| `apps/web/src/views/results/` | | | | 新建 |
+| `apps/web/src/api/gpu.ts`、`apps/web/src/api/admin-audit.ts` | | | | |
+| `apps/web/src/types/gpu.ts`、`apps/web/src/types/audit.ts` | | | | |
+| `apps/web/src/domain/admin/compute.ts`、`apps/web/src/domain/admin/audit.ts` | | | | |
+| `apps/web/src/views/admin/Compute.vue`、`apps/web/src/views/admin/Audit.vue` | | | | |
 
 > PR5 的所有文件都在「新建」列，与 PR3/PR4 无交集；它与 PR3/PR4 共享的只有 `router/index.ts`、`views/admin/index.vue`、`locales/*`，靠 §2 的锚点错开。
 
 ## 共享文件的固定插入锚点（每个 PR 只在自己那一段动手）
 
-**`backend/app/api/v1/__init__.py`**
+**`apps/api/app/api/v1/__init__.py`**
 
 - PR1：import 块里在 `compounds,` 之后插 `decisions,`；注册块在 `compounds.router` 两行之后插 `api_router.include_router(decisions.project_router, prefix="/projects", tags=["研发决策与阶段"])`。
 - PR2：import 块里在 `datasets,` 之后插 `uploads,`（`datasets` 由 PR2 自己新增）；注册块在 `decisions` 两行之后插 `datasets.project_router` 与 `uploads.router`。
 
-**`backend/app/models/__init__.py`**
+**`apps/api/app/models/__init__.py`**
 
 - PR1：`from app.models.decisions import DecisionItem, DecisionRecord` + `__all__` 末尾 `"DecisionRecord", "DecisionItem",`。
 - PR2：`from app.models.uploads import DataFile, Dataset, UploadSession` + `__all__` 末尾 `"UploadSession", "Dataset", "DataFile",`。
 
-**`frontend/src/router/index.ts`**
+**`apps/web/src/router/index.ts`**
 
 - PR3：在 `name: 'ProjectSettings'` 那个路由对象**之后**插入 6 条靶点域路由。
 - PR4：在 `name: 'WorkflowRunDetail'` 那个路由对象**之后**插入 7 条化合物/结果路由。
 - PR5：在 admin 子路由里 `name: 'AdminSystem'` 那个对象**之后**插入 `{ path: 'compute', name: 'AdminCompute', component: () => import('@/views/admin/Compute.vue'), meta: { title: 'admin.compute' } }` 与 `{ path: 'audit', name: 'AdminAudit', component: () => import('@/views/admin/Audit.vue'), meta: { title: 'admin.audit' } }`。
 
-**`frontend/src/views/admin/index.vue`**
+**`apps/web/src/views/admin/index.vue`**
 
 - PR5（独占）：`adminTabs` 数组在 `{ key: 'system', ... }` **之前**插入 `{ key: 'compute', icon: DatabaseOutlined, labelKey: 'admin.compute' }` 与 `{ key: 'audit', icon: FileSearchOutlined, labelKey: 'admin.audit' }`，并在 `@ant-design/icons-vue` 的 import 里加这两个图标。PR3/PR4 不改这个文件。
 
-**`frontend/src/domain/projects/navigation.ts`**
+**`apps/web/src/domain/projects/navigation.ts`**
 
 - PR3：`ProjectWorkspaceNavKey` 联合类型末尾加 `| 'targets'`；`buildProjectWorkspaceNavItems` 的数组**第 2 项**（`overview` 之后）插入 `{ key: 'targets', label: '靶点与结构', to: /projects/${projectId}/targets }`。
 - PR4：`ProjectWorkspaceNavKey` 末尾**再**加 `| 'assets'`；数组**第 4 项之后**（`tasks` 之后）插入 `{ key: 'assets', label: '数据资产', to: /projects/${projectId}/assets }`；`isProjectWorkspaceNavItemActive` **不改**（默认分支已覆盖 `/projects/x/assets/...`）。
 
-**`frontend/src/locales/zh-CN/index.ts` / `en-US/index.ts`**
+**`apps/web/src/locales/zh-CN/index.ts` / `en-US/index.ts`**
 
 - PR3：在 `tools: {`（zh 第 904 行 / en 第 905 行）**之前**插入顶层命名空间 `targets: { ... }`。
 - PR4：在 `tasks: {`（zh 第 1084 行 / en 第 1085 行）**之前**插入顶层命名空间 `compounds`、`candidates`、`results`。
@@ -182,9 +182,9 @@
 
 **Files:**
 
-- Create: `backend/app/models/decisions.py`
-- Create: `backend/alembic/versions/20261027_01_decision_records.py`
-- Modify: `backend/app/models/__init__.py`
+- Create: `apps/api/app/models/decisions.py`
+- Create: `apps/api/alembic/versions/20261027_01_decision_records.py`
+- Modify: `apps/api/app/models/__init__.py`
 - Test: `test/test_decisions_model.py`
 
 **Interfaces:**
@@ -219,11 +219,11 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `backend/app/schemas/decisions.py`
-- Create: `backend/app/services/decisions.py`
-- Create: `backend/app/services/project_stage.py`
-- Create: `backend/app/api/v1/decisions.py`
-- Modify: `backend/app/api/v1/__init__.py`
+- Create: `apps/api/app/schemas/decisions.py`
+- Create: `apps/api/app/services/decisions.py`
+- Create: `apps/api/app/services/project_stage.py`
+- Create: `apps/api/app/api/v1/decisions.py`
+- Modify: `apps/api/app/api/v1/__init__.py`
 - Test: `test/test_decisions_api.py`
 
 **Interfaces:**
@@ -261,10 +261,10 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `backend/app/models/uploads.py`
-- Create: `backend/alembic/versions/20261027_02_upload_sessions_and_datasets.py`
-- Create: `backend/alembic/versions/20261027_03_merge_decisions_and_uploads.py`（merge 迁移，`upgrade`/`downgrade` 均为 `pass`）
-- Modify: `backend/app/models/__init__.py`
+- Create: `apps/api/app/models/uploads.py`
+- Create: `apps/api/alembic/versions/20261027_02_upload_sessions_and_datasets.py`
+- Create: `apps/api/alembic/versions/20261027_03_merge_decisions_and_uploads.py`（merge 迁移，`upgrade`/`downgrade` 均为 `pass`）
+- Modify: `apps/api/app/models/__init__.py`
 - Test: `test/test_uploads_model.py`
 
 **Interfaces:**
@@ -288,10 +288,10 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `backend/app/schemas/uploads.py`
-- Create: `backend/app/services/uploads.py`
-- Create: `backend/app/api/v1/uploads.py`
-- Modify: `backend/app/config.py`（新增 3 项）
+- Create: `apps/api/app/schemas/uploads.py`
+- Create: `apps/api/app/services/uploads.py`
+- Create: `apps/api/app/api/v1/uploads.py`
+- Modify: `apps/api/app/config.py`（新增 3 项）
 - Test: `test/test_uploads_api.py`
 
 **Interfaces:**
@@ -327,10 +327,10 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `backend/app/schemas/datasets.py`
-- Create: `backend/app/services/datasets.py`
-- Create: `backend/app/api/v1/datasets.py`
-- Modify: `backend/app/api/v1/__init__.py`
+- Create: `apps/api/app/schemas/datasets.py`
+- Create: `apps/api/app/services/datasets.py`
+- Create: `apps/api/app/api/v1/datasets.py`
+- Modify: `apps/api/app/api/v1/__init__.py`
 - Test: `test/test_datasets_api.py`
 
 **Interfaces:**
@@ -346,10 +346,10 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `frontend/src/api/targets.ts`
-- Create: `frontend/src/types/targets.ts`
-- Create: `frontend/src/domain/targets/index.ts`、`frontend/src/domain/targets/pockets.ts`
-- Test: `frontend/test/targets-domain.test.ts`
+- Create: `apps/web/src/api/targets.ts`
+- Create: `apps/web/src/types/targets.ts`
+- Create: `apps/web/src/domain/targets/index.ts`、`apps/web/src/domain/targets/pockets.ts`
+- Test: `apps/web/test/targets-domain.test.ts`
 
 **Interfaces:**
 
@@ -360,10 +360,10 @@ async def test_decision_record_rejects_update(db_session):
   - `predictStructure(proteinId, data: StructurePredictInput)`、`importStructure(proteinId, data)`、`listStructures(proteinId)`
   - `getStructure(structureId)`、`prepareStructure(structureId)`、`structurePdbUrl(structureId)`（返回 `/api/v1/structures/{id}/pdb`）
   - `listPockets(structureId)`、`predictPockets(structureId)`、`getPocket(pocketId)`、`selectPocket(pocketId, selected: boolean)`、`listPocketResidues(pocketId)`
-  - `frontend/src/types/targets.ts`：`TargetSummary`、`ProteinDetail`、`ProteinStructureDetail`、`PocketSummary`、`PocketResidue`，字段名与后端 `serialize_*` 的 snake_case 一致。
-  - `frontend/src/domain/targets/pockets.ts`：`sortPocketsByScore(pockets): PocketSummary[]`、`findSelectedPocket(pockets): PocketSummary | null`、`formatPocketCenter(pocket): string`（三位小数）、`pocketScoreTone(score): 'strong' | 'medium' | 'weak'`（`<= -8` / `<= -6` / 其他）。
+  - `apps/web/src/types/targets.ts`：`TargetSummary`、`ProteinDetail`、`ProteinStructureDetail`、`PocketSummary`、`PocketResidue`，字段名与后端 `serialize_*` 的 snake_case 一致。
+  - `apps/web/src/domain/targets/pockets.ts`：`sortPocketsByScore(pockets): PocketSummary[]`、`findSelectedPocket(pockets): PocketSummary | null`、`formatPocketCenter(pocket): string`（三位小数）、`pocketScoreTone(score): 'strong' | 'medium' | 'weak'`（`<= -8` / `<= -6` / 其他）。
 
-- [x] **Step 1: 写失败测试**（`frontend/test/targets-domain.test.ts`，6 个用例：排序降序、`selected` 唯一、center 格式化、tone 三档、空数组、`score=null` 归 `weak`）。
+- [x] **Step 1: 写失败测试**（`apps/web/test/targets-domain.test.ts`，6 个用例：排序降序、`selected` 唯一、center 格式化、tone 三档、空数组、`score=null` 归 `weak`）。
 - [x] **Step 2: 跑测试确认失败** — `export TZ=UTC && cd frontend && npx vitest run test/targets-domain.test.ts`。
 - [x] **Step 3: 实现 api/types/domain**。
 - [x] **Step 4: 跑测试确认通过**。
@@ -373,9 +373,9 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `frontend/src/views/targets/List.vue`（P-06）、`Detail.vue`（P-07）、`Predict.vue`（P-08）、`StructureDetail.vue`（P-09）、`Pockets.vue`（P-10）、`PocketResidues.vue`（P-11）
-- Modify: `frontend/src/router/index.ts`（在 `ProjectSettings` 之后插 6 条）、`frontend/src/domain/projects/navigation.ts`、`frontend/src/locales/{zh-CN,en-US}/index.ts`
-- Test: `frontend/test/targets-pages-surface.test.ts`
+- Create: `apps/web/src/views/targets/List.vue`（P-06）、`Detail.vue`（P-07）、`Predict.vue`（P-08）、`StructureDetail.vue`（P-09）、`Pockets.vue`（P-10）、`PocketResidues.vue`（P-11）
+- Modify: `apps/web/src/router/index.ts`（在 `ProjectSettings` 之后插 6 条）、`apps/web/src/domain/projects/navigation.ts`、`apps/web/src/locales/{zh-CN,en-US}/index.ts`
+- Test: `apps/web/test/targets-pages-surface.test.ts`
 
 **Interfaces:**
 
@@ -394,8 +394,8 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `frontend/src/api/compounds.ts`、`frontend/src/api/results.ts`、`frontend/src/types/compounds.ts`、`frontend/src/domain/compounds/`（`index.ts`、`properties.ts`、`compare.ts`）、`frontend/src/domain/results/index.ts`
-- Test: `frontend/test/compounds-domain.test.ts`
+- Create: `apps/web/src/api/compounds.ts`、`apps/web/src/api/results.ts`、`apps/web/src/types/compounds.ts`、`apps/web/src/domain/compounds/`（`index.ts`、`properties.ts`、`compare.ts`）、`apps/web/src/domain/results/index.ts`
+- Test: `apps/web/test/compounds-domain.test.ts`
 
 **Interfaces:**
 
@@ -410,9 +410,9 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `frontend/src/views/compounds/Assets.vue`（P-12）、`CompoundDetail.vue`（P-13）、`CandidateSetDetail.vue`（P-18）、`CandidateDetail.vue`（P-19）、`Compare.vue`（P-20）、`frontend/src/views/results/List.vue`（P-33）、`ResultDetail.vue`（P-34）
-- Modify: `frontend/src/router/index.ts`（在 `WorkflowRunDetail` 之后插 7 条）、`frontend/src/domain/projects/navigation.ts`、`frontend/src/locales/{zh-CN,en-US}/index.ts`
-- Test: `frontend/test/compounds-pages-surface.test.ts`
+- Create: `apps/web/src/views/compounds/Assets.vue`（P-12）、`CompoundDetail.vue`（P-13）、`CandidateSetDetail.vue`（P-18）、`CandidateDetail.vue`（P-19）、`Compare.vue`（P-20）、`apps/web/src/views/results/List.vue`（P-33）、`ResultDetail.vue`（P-34）
+- Modify: `apps/web/src/router/index.ts`（在 `WorkflowRunDetail` 之后插 7 条）、`apps/web/src/domain/projects/navigation.ts`、`apps/web/src/locales/{zh-CN,en-US}/index.ts`
+- Test: `apps/web/test/compounds-pages-surface.test.ts`
 
 **Interfaces:**
 
@@ -427,21 +427,21 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Create: `frontend/src/api/gpu.ts`、`frontend/src/api/admin-audit.ts`
-- Create: `frontend/src/types/gpu.ts`、`frontend/src/types/audit.ts`
-- Create: `frontend/src/domain/admin/compute.ts`、`frontend/src/domain/admin/audit.ts`
-- Create: `frontend/src/views/admin/Compute.vue`、`frontend/src/views/admin/Audit.vue`
-- Modify: `frontend/src/router/index.ts`（admin 子路由 `AdminSystem` 之后插 2 条）、`frontend/src/views/admin/index.vue`（tabs 插 2 项）、`frontend/src/locales/{zh-CN,en-US}/index.ts`（`admin` 下插 `compute`/`audit` 两组键）
-- Test: `frontend/test/admin-compute-audit-surface.test.ts`
+- Create: `apps/web/src/api/gpu.ts`、`apps/web/src/api/admin-audit.ts`
+- Create: `apps/web/src/types/gpu.ts`、`apps/web/src/types/audit.ts`
+- Create: `apps/web/src/domain/admin/compute.ts`、`apps/web/src/domain/admin/audit.ts`
+- Create: `apps/web/src/views/admin/Compute.vue`、`apps/web/src/views/admin/Audit.vue`
+- Modify: `apps/web/src/router/index.ts`（admin 子路由 `AdminSystem` 之后插 2 条）、`apps/web/src/views/admin/index.vue`（tabs 插 2 项）、`apps/web/src/locales/{zh-CN,en-US}/index.ts`（`admin` 下插 `compute`/`audit` 两组键）
+- Test: `apps/web/test/admin-compute-audit-surface.test.ts`
 
 **Interfaces:**
 
 - Consumes（api）：`getGpuSlotOverview()` → `GET /api/v1/gpu/slots`；`reportSlotState()` 不在前端调用（仅 Agent）；`getGpuSummary()` → `GET /api/v1/gpu/summary`；`listGpuAllocations()` → `GET /api/v1/gpu/allocations`；`listAuditLogs(params)` → `GET /api/v1/admin/audit-logs`；`getAuditFacets()` → `GET /api/v1/admin/audit-logs/facets`。
 - Produces（domain）：
-  - `frontend/src/domain/admin/compute.ts`：`SLOT_STATE_TONES: Record<'FREE'|'RESERVED'|'BUSY'|'FAULT'|'BORROWED', 'success'|'processing'|'warning'|'error'|'default'>`、`countSlotsByState(slots): Record<string, number>`、`formatSlotIdentifier(slot): string`（`nodeId/slotId`）、`summarizeSlotCapacity(nodes): { totalSlots, schedulableSlots, byVendor: Record<string, number> }`。
-  - `frontend/src/domain/admin/audit.ts`：`AUDIT_ACTION_OPTIONS`（从 `actions` facet 直接映射，不硬编码）、`formatAuditTimestamp(value)`、`describeAuditTarget(row): string`（`${resource_type}/${resource_id}`，缺 `resource_id` 时只显示类型）、`isImmutableAction(action): boolean`（`action` 以 `delete` 结尾时也返回 true 用于提示「只追加」）。
+  - `apps/web/src/domain/admin/compute.ts`：`SLOT_STATE_TONES: Record<'FREE'|'RESERVED'|'BUSY'|'FAULT'|'BORROWED', 'success'|'processing'|'warning'|'error'|'default'>`、`countSlotsByState(slots): Record<string, number>`、`formatSlotIdentifier(slot): string`（`nodeId/slotId`）、`summarizeSlotCapacity(nodes): { totalSlots, schedulableSlots, byVendor: Record<string, number> }`。
+  - `apps/web/src/domain/admin/audit.ts`：`AUDIT_ACTION_OPTIONS`（从 `actions` facet 直接映射，不硬编码）、`formatAuditTimestamp(value)`、`describeAuditTarget(row): string`（`${resource_type}/${resource_id}`，缺 `resource_id` 时只显示类型）、`isImmutableAction(action): boolean`（`action` 以 `delete` 结尾时也返回 true 用于提示「只追加」）。
 
-- [x] **Step 1: 写失败测试**（`frontend/test/admin-compute-audit-surface.test.ts`，9 个用例：2 个视图存在；router 含 `AdminCompute`/`AdminAudit`；`views/admin/index.vue` 的 `adminTabs` 含 `compute`/`audit` 且位于 `system` 之前；i18n zh/en 都含 `admin.compute.title` 与 `admin.audit.title`；`compute.ts` 的 `SLOT_STATE_TONES` 覆盖 5 个状态；`countSlotsByState` 对空数组返回 5 个 0；`audit.ts` 不硬编码动作列表；`Compute.vue` 不含 `reportSlotState`；`Audit.vue` 分页参数带 `page_size` 上限）。
+- [x] **Step 1: 写失败测试**（`apps/web/test/admin-compute-audit-surface.test.ts`，9 个用例：2 个视图存在；router 含 `AdminCompute`/`AdminAudit`；`views/admin/index.vue` 的 `adminTabs` 含 `compute`/`audit` 且位于 `system` 之前；i18n zh/en 都含 `admin.compute.title` 与 `admin.audit.title`；`compute.ts` 的 `SLOT_STATE_TONES` 覆盖 5 个状态；`countSlotsByState` 对空数组返回 5 个 0；`audit.ts` 不硬编码动作列表；`Compute.vue` 不含 `reportSlotState`；`Audit.vue` 分页参数带 `page_size` 上限）。
 - [x] **Step 2: 跑测试确认失败** — `export TZ=UTC && cd frontend && npx vitest run test/admin-compute-audit-surface.test.ts`。
 - [x] **Step 3: 实现 api/types/domain/两个页面 + 路由 + tabs + i18n**。约束：`Compute.vue` 展示「卡位网格（按节点分组，状态色块 + 可调度数）+ 节点表」，**不提供任何写操作**（卡位声明随部署版本化，后端也不给写接口）；`Audit.vue` 为只读列表 + facet 筛选（actor/action/result/resource_type/时间范围），分页 `page_size` 上限 100。
 - [x] **Step 4: 跑测试 + 类型检查** — `npx vitest run test/admin-compute-audit-surface.test.ts` 与 `npx vue-tsc --noEmit -p tsconfig.app.json` 均须通过。
@@ -452,8 +452,8 @@ async def test_decision_record_rejects_update(db_session):
 
 **Files:**
 
-- Modify: `frontend/src/views/projects/Overview.vue`（删 `open-research` 死链，改指向 `ProjectTargets`）、`frontend/src/views/projects/Overview.spec.ts`、`frontend/src/types/api.d.ts`（删 `VITE_WS_URL`）、`frontend/src/views/admin/Tools.vue`（删 `.registration-option--remote`）、`README.md`、`docs/17-交付仓库与分支策略.md`（§5 步骤表 + 新增 §5.7/§5.8/§5.9）
-- Test: `frontend/test/product-surface-pruning.test.ts`（补一条断言 `open-research` 不存在）
+- Modify: `apps/web/src/views/projects/Overview.vue`（删 `open-research` 死链，改指向 `ProjectTargets`）、`apps/web/src/views/projects/Overview.spec.ts`、`apps/web/src/types/api.d.ts`（删 `VITE_WS_URL`）、`apps/web/src/views/admin/Tools.vue`（删 `.registration-option--remote`）、`README.md`、`docs/17-交付仓库与分支策略.md`（§5 步骤表 + 新增 §5.7/§5.8/§5.9）
+- Test: `apps/web/test/product-surface-pruning.test.ts`（补一条断言 `open-research` 不存在）
 
 - [x] **Step 1~5**：先改 `Overview.spec.ts` 断言为 `/projects/project-1/targets`；改 `Overview.vue`；补 pruning 断言；跑全量；提交。
 
@@ -524,7 +524,7 @@ gh pr merge <pr2> --repo zyc6665/cnpharm-aidd --squash --delete-branch
 
 | 项 | 命令 | 通过标准 |
 |---|---|---|
-| 后端 flake8 | `python -m flake8 backend/app --select F401,F821,E9` | 零输出 |
+| 后端 flake8 | `python -m flake8 apps/api/app --select F401,F821,E9` | 零输出 |
 | 后端测试 | `python -m pytest test/ -q -p no:cacheprovider` | 失败数 ≤ 6（全为已知 Windows 差异） |
 | 迁移链 | `alembic heads` / `upgrade head` / `downgrade base` | 单 head、退出码 0 |
 | 前端类型 | `cd frontend && npx vue-tsc --noEmit -p tsconfig.app.json` | exit 0 |
@@ -554,7 +554,7 @@ gh pr merge <pr2> --repo zyc6665/cnpharm-aidd --squash --delete-branch
 1. **PR 数量从 5 个变 6 个**：计划里 Task 11 与「清理」合并在 PR6，实施时 PR6 顺带把「时区口径统一」也做了（原计划把它记在后续步骤），因此 `docs/17` §5 的步骤表多了第 11 行。
 2. **PR2 的四条评审阻塞在合入后才收口**：并发丢 `parts`、幂等键唯一性、分片暂存脱离 `StorageBackend`、会话过期生效，这四条的修复落在 PR #18（步骤 12），本计划内没有预见。教训是「JSON 列存列表 + read-modify-write」在并发下必丢数据，评审应在设计阶段就拦住。
 3. **每个 PR 都经了一轮「只读 reviewer + 派回修复」**：计划只写了「Code Review 8 条」，实际执行时给每个 PR 都起了独立 reviewer 子智能体，报回的阻塞项（PR1 反向一致性、PR3 时间戳差 8 小时、PR4 字段错位、PR5 分配字段虚构、PR2 四条）全部修完才合入。这一步发现的缺陷数量远超预期，不应省略。
-4. **前端共享文件的合并冲突**：`frontend/src/domain/projects/navigation.ts` 的 `ProjectWorkspaceNavKey` union 被 PR3、PR4、PR6 各自追加一次，rebase 时连续两轮冲突。教训：枚举式列表类共享文件应在计划里预先分配「插入位置与最终顺序」，而不是各自 append。
+4. **前端共享文件的合并冲突**：`apps/web/src/domain/projects/navigation.ts` 的 `ProjectWorkspaceNavKey` union 被 PR3、PR4、PR6 各自追加一次，rebase 时连续两轮冲突。教训：枚举式列表类共享文件应在计划里预先分配「插入位置与最终顺序」，而不是各自 append。
 
 ## 验收结果
 

@@ -12,7 +12,7 @@
 #   --out          输出根目录（默认 perf/results/<timestamp>）
 #   --project-id   要 EXPLAIN 的项目 id（默认 $PERF_PROJECT_ID）
 #   --base-url     API 根（默认 $PERF_BASE_URL 或 http://127.0.0.1:8000/api/v1）
-#   --database-url 覆盖数据库连接串（默认从 backend/.env 的 DATABASE_URL 派生）
+#   --database-url 覆盖数据库连接串（默认从 apps/api/.env 的 DATABASE_URL 派生）
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,10 +45,10 @@ mkdir -p "$SNAP_DIR"
 BASE_URL="${BASE_URL%/}"
 ORIGIN="${BASE_URL%/api/v1}"
 
-# 数据库连接串：优先参数，其次 backend/.env
+# 数据库连接串：优先参数，其次 apps/api/.env
 PGURL="$DATABASE_URL_ARG"
-if [ -z "$PGURL" ] && [ -f "$REPO_ROOT/backend/.env" ]; then
-  PGURL="$(grep -E '^DATABASE_URL=' "$REPO_ROOT/backend/.env" | head -1 | cut -d= -f2-)"
+if [ -z "$PGURL" ] && [ -f "$REPO_ROOT/apps/api/.env" ]; then
+  PGURL="$(grep -E '^DATABASE_URL=' "$REPO_ROOT/apps/api/.env" | head -1 | cut -d= -f2-)"
   PGURL="$(echo "$PGURL" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
 fi
 # psql 不认 +asyncpg，去掉驱动后缀
@@ -73,8 +73,8 @@ if [ "$METRICS_CODE" = "200" ]; then
 else
   {
     echo "# /metrics 未可取（HTTP $METRICS_CODE）。"
-    echo "# 注：backend/app/monitoring/prometheus_metrics.py 已实现 PrometheusMiddleware/metrics_endpoint，"
-    echo "#     且已在 backend/app/main.py 注册（METRICS_ENABLED=true），请确认后端已重启且未被网关拦截。"
+    echo "# 注：apps/api/app/monitoring/prometheus_metrics.py 已实现 PrometheusMiddleware/metrics_endpoint，"
+    echo "#     且已在 apps/api/app/main.py 注册（METRICS_ENABLED=true），请确认后端已重启且未被网关拦截。"
   } > "$SNAP_DIR/metrics.txt"
   echo "metrics: 不可取（HTTP $METRICS_CODE），已写说明 -> $SNAP_DIR/metrics.txt"
 fi

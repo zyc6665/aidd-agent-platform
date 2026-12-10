@@ -31,7 +31,7 @@ def test_remote_api_executor_is_gone():
     import app.tasks.executor as executor_module
 
     assert not hasattr(executor_module, "RemoteAPIExecutor")
-    backend_root = Path(__file__).resolve().parents[1] / "backend"
+    backend_root = Path(__file__).resolve().parents[1] / "apps" / "api"
     assert not (backend_root / "app" / "tasks" / "executors" / "remote_api.py").exists()
 
 

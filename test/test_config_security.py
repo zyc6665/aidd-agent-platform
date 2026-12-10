@@ -47,7 +47,7 @@ class TestCorsDefaults:
 
     def test_env_example_documents_safe_cors_and_settings_encryption_key(self):
         """环境示例不得启用通配 CORS，且必须说明独立配置加密密钥。"""
-        example = Path(__file__).resolve().parents[1] / "backend" / ".env.example"
+        example = Path(__file__).resolve().parents[1] / "apps" / "api" / ".env.example"
         contents = example.read_text(encoding="utf-8")
 
         cors_line = next(
@@ -724,7 +724,7 @@ class TestOidcSettings:
         assert settings.AUTH_OIDC_ISSUER == OIDC_PORTAL
 
     def test_env_example_documents_oidc_issuer_and_jwks(self):
-        example = Path(__file__).resolve().parents[1] / "backend" / ".env.example"
+        example = Path(__file__).resolve().parents[1] / "apps" / "api" / ".env.example"
         contents = example.read_text(encoding="utf-8")
         lines = contents.splitlines()
         assert "AUTH_OIDC_ISSUER=" in lines

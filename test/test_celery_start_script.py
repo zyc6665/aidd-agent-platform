@@ -26,6 +26,6 @@ def test_active_celery_deployment_files_use_the_real_app_module():
     for file_name in active_files:
         source = Path(file_name).read_text(encoding="utf-8")
         assert "app.celery_app.celery_app" not in source
-        assert "backend/app/celery_app" not in source
+        assert "apps/api/app/celery_app" not in source
         assert "from app.celery_app" not in source
         assert "app.worker.celery_app" in source

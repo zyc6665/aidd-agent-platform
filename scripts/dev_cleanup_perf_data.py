@@ -53,7 +53,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_DIR = REPO_ROOT / "backend"
+BACKEND_DIR = REPO_ROOT / "apps" / "api"
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -76,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--prefix", default="perf_", help="压测数据标记前缀；只删该前缀的项目/任务/工具")
     p.add_argument("--yes", action="store_true", help="真正执行删除；缺省只做 dry-run 打印")
-    p.add_argument("--database-url", default=None, help="覆盖 settings.DATABASE_URL（默认取 backend/.env）")
+    p.add_argument("--database-url", default=None, help="覆盖 settings.DATABASE_URL（默认取 apps/api/.env）")
     return p
 
 
@@ -247,7 +247,7 @@ async def _preflight_fk(session, ids: dict, deleted_tables: set[str]) -> None:
 
 
 async def run_cleanup(args: argparse.Namespace) -> int:
-    # 让 ``app.*`` 可导入，并让 pydantic-settings 读到 backend/.env
+    # 让 ``app.*`` 可导入，并让 pydantic-settings 读到 apps/api/.env
     sys.path.insert(0, str(BACKEND_DIR))
     os.chdir(BACKEND_DIR)
 

@@ -217,7 +217,7 @@ async def test_startup_flag_false_skips_execution(seed_db, monkeypatch):
 def _load_molp_112_migration():
     migration_path = (
         Path(__file__).resolve().parents[1]
-        / "backend"
+        / "apps" / "api"
         / "alembic"
         / "versions"
         / "20261202_01_molp_pc_smiles_header_image.py"

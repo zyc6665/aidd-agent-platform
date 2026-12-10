@@ -39,7 +39,7 @@ perf/
 
 * 后端已启动并可访问（如 `http://127.0.0.1:8000`）。
 * 数据库可写（造数直连 `DATABASE_URL`，默认 PostgreSQL）。
-* Python 依赖：`httpx`、`sqlalchemy`、`asyncpg`（均已在 `backend/requirements.txt`）。
+* Python 依赖：`httpx`、`sqlalchemy`、`asyncpg`（均已在 `apps/api/requirements.txt`）。
 * k6（可选）：从 <https://github.com/grafana/k6/releases> 下载单文件，放到 `perf/bin/k6`
   （Windows 为 `perf/bin/k6.exe`），或系统 PATH 里已有 `k6`。
 
@@ -142,8 +142,8 @@ perf/collect.sh --label after  --out perf/results/20261101-1200 --project-id "$P
   本套只压最小的 `POST /files/upload` 元数据路径。
 * **提交任务**：`POST /tasks` 会真实创建任务并尝试调度。建议配合 `perf_seed.py` 建的
   no-op 工具（`provider=noop`），避免真实算力消耗；如需真实工具请在测试环境进行。
-* **`/metrics` 未接线**：`backend/app/monitoring/prometheus_metrics.py` 已实现 Prometheus 指标与
-  middleware，但 `backend/app/main.py` 当前**未注册**该路由/中间件，`GET /metrics` 可能 404。
+* **`/metrics` 未接线**：`apps/api/app/monitoring/prometheus_metrics.py` 已实现 Prometheus 指标与
+  middleware，但 `apps/api/app/main.py` 当前**未注册**该路由/中间件，`GET /metrics` 可能 404。
   `collect.sh` 会降级写说明；启用 Prometheus 采集前需先在 `main.py` 接线。
 * **k6 二进制**：不入库（`perf/bin/` 已 gitignore），需自行下载放置。
 * **数据库**：造数直连写库，属破坏性准备动作；`--prefix`（默认 `perf_`）保证幂等与可清理，

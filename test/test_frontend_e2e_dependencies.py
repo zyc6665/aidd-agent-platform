@@ -4,8 +4,8 @@ import yaml
 
 
 def test_frontend_exposes_playwright_dependency_install_script():
-    package_json = Path("frontend/package.json").read_text(encoding="utf-8")
-    install_script = Path("frontend/scripts/install-playwright-deps.sh")
+    package_json = Path("apps/web/package.json").read_text(encoding="utf-8")
+    install_script = Path("apps/web/scripts/install-playwright-deps.sh")
 
     assert "test:e2e:deps" in package_json
     assert install_script.exists()
@@ -19,7 +19,7 @@ def test_frontend_exposes_playwright_dependency_install_script():
 
 
 def test_frontend_e2e_command_self_heals_runtime_dependencies():
-    package_json = Path("frontend/package.json").read_text(encoding="utf-8")
+    package_json = Path("apps/web/package.json").read_text(encoding="utf-8")
 
     assert "install-playwright-deps.sh --ensure-runtime && playwright test" in package_json
 

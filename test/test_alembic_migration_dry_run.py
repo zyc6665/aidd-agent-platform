@@ -74,8 +74,8 @@ def _run_alembic(*args: str, env: dict[str, str]) -> subprocess.CompletedProcess
 
 def _run_backend_alembic(*args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return _run_alembic_command(
-        [sys.executable, "-m", "alembic", "-c", "../alembic.ini", *args],
-        cwd=PROJECT_ROOT / "backend",
+        [sys.executable, "-m", "alembic", "-c", "../../alembic.ini", *args],
+        cwd=PROJECT_ROOT / "apps" / "api",
         env=env,
     )
 

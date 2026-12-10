@@ -9,8 +9,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG = REPO_ROOT / "example" / "mock-models" / "gmx-mmpbsa-free-energy"
-if str(REPO_ROOT / "backend") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "backend"))
+if str(REPO_ROOT / "apps" / "api") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "apps" / "api"))
 if str(PKG) not in sys.path:
     sys.path.insert(0, str(PKG))
 

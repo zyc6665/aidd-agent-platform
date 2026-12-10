@@ -15,7 +15,7 @@ The platform contract stays fixed:
 executes `platform_run.sh` from the model package. Do not add package-local adapters or
 legacy model logic here.
 
-Validate from `backend/`:
+Validate from `apps/api/`:
 
 ```bash
 python -m app.tool_packages.validator ../example/tool-package-template

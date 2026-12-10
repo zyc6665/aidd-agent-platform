@@ -36,7 +36,7 @@
    - 入参：`params.json`（平台上传），其中 `params` 为业务参数、`input_files` 为 `字段名 → input/<文件名>` 的相对路径；
    - 出参：`output/result.json`（必须含 `success`、`message`、`outputs`、`artifacts`、`metrics`）+ `output/artifacts/**`；
    - 日志：`output/logs/run.log`。
-4. **SSH 免密**：平台后端 `backend/.ssh/ssh_4090_zhouyc`（私钥，文件名必须等于工具配置的 `auth_ref`）+ `known_hosts`；`backend/.env` 配 `SSH_AUTH_REF_DIR`、`SSH_KNOWN_HOSTS`。
+4. **SSH 免密**：平台后端 `apps/api/.ssh/ssh_4090_zhouyc`（私钥，文件名必须等于工具配置的 `auth_ref`）+ `known_hosts`；`apps/api/.env` 配 `SSH_AUTH_REF_DIR`、`SSH_KNOWN_HOSTS`。
 5. **磁盘**：`remote_base_dir`（如 `/data/zhouyc/kaiwu/platform-jobs`）可写。
 
 ---
@@ -150,7 +150,7 @@ requests.post(f"{BASE}/tasks", json=payload, headers={"X-CSRF-Token": csrf})
 
 | 现象 | 根因 | 处理 |
 |---|---|---|
-| `SSH auth_ref 'xxx' is not configured on worker node` | `backend/.ssh/<auth_ref>` 文件名不匹配 | 私钥文件名必须**完全等于** `auth_ref` |
+| `SSH auth_ref 'xxx' is not configured on worker node` | `apps/api/.ssh/<auth_ref>` 文件名不匹配 | 私钥文件名必须**完全等于** `auth_ref` |
 | runner 报 `input_files.xxx is required` | 任务只传了 `file_ids`，没传 `params.input_files` 映射 | 按第 4 步构造 `input_files` |
 | `ModuleNotFoundError` / 模型 import 失败 | `env.PATH` 或 `MODEL_PYTHON` 指错 conda 环境 | 节点上 `which python` 后写入配置 |
 | 任务卡在 35% 长时间不动 | 模型推理本身慢，或 runner 未输出进度日志 | 看 `output/logs/run.log` 与 `progress_poll_interval_sec` |

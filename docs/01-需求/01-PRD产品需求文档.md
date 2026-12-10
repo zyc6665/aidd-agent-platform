@@ -1134,7 +1134,7 @@ V3.0 的 44 条需求是**按能力域横向切分**的，便于逐条验收；�
 | S4 | 计算评估 | 亲和力/ADMET 预测、虚拟筛选、MD、自由能 | `AIYF-ADMET-01`~`ADMET-05`、`AIYF-VS-01`~`VS-07` |
 | S5 | 决策与沉淀 | 候选比较、决策记录、报告与追溯导出 | `AIYF-MOL-06`、`AIYF-RES-01`~`RES-07` |
 
-阶段推进由 `backend/app/services/project_stage.py` 依据任务与决策数据计算，不改变 V3.0 的需求条目。
+阶段推进由 `apps/api/app/services/project_stage.py` 依据任务与决策数据计算，不改变 V3.0 的需求条目。
 
 ---
 
@@ -1145,14 +1145,14 @@ V3.0 `AIYF-RES-04` / `AIYF-RES-06` 要求任一计算结果可回溯到「输入
 
 | 追溯项 | 内容 | 实现落点 |
 |---|---|---|
-| 输入快照 | 输入文件清单 + SHA-256 + 数据版本 | `task_input_snapshots`（`backend/app/models/traceability.py`） |
+| 输入快照 | 输入文件清单 + SHA-256 + 数据版本 | `task_input_snapshots`（`apps/api/app/models/traceability.py`） |
 | 执行环境 | 计算镜像 digest、模型名+版本、工具名+版本 | `gpu_allocations.image_ref`、`tools`/`tool_versions` |
 | 运行参数 | 完整参数 JSON（含随机种子） | `Task.parameters` |
 | 执行过程 | 提交人、提交时间、起止时间、退出码、日志 | `Task` + `task_logs`（`log_data.source="runtime"`） |
 | 输出产物 | 产物清单 + 哈希 + 存储路径 + 大小 | `artifact_versions` + `artifact_version_files` |
 | 归属关系 | 项目 / 靶点 / 候选物 / 工作流节点 | `Task.project_id`、`TaskInputSnapshot.detail` |
 
-导出契约：`GET /api/v1/results/{id}/traceability/export`，`packageVersion = "traceability.v1"`（`backend/app/services/traceability.py` 的 `build_traceability_package`）。
+导出契约：`GET /api/v1/results/{id}/traceability/export`，`packageVersion = "traceability.v1"`（`apps/api/app/services/traceability.py` 的 `build_traceability_package`）。
 
 **已知缺口**（详见 `26` H-15）：追溯包内的执行过程一项**不含进程退出码**、日志只给索引不含正文。若甲方按「执行过程可复核」逐字验收，这两处会被追问。
 
@@ -1187,7 +1187,7 @@ V3.0 `AIYF-RES-04` / `AIYF-RES-06` 要求任一计算结果可回溯到「输入
 
 ### 9.3 自主可控与信创（V3.0 §6.3）
 
-**这是当前最大的合规缺口。** §6.3(2) 要求「支持国产数据库（达梦、人大金仓等），数据库访问层不绑定特定商业数据库特性」，而平台 `backend/app/config.py` 在生产环境校验里**主动拒绝非 PostgreSQL**：
+**这是当前最大的合规缺口。** §6.3(2) 要求「支持国产数据库（达梦、人大金仓等），数据库访问层不绑定特定商业数据库特性」，而平台 `apps/api/app/config.py` 在生产环境校验里**主动拒绝非 PostgreSQL**：
 
 ```python
 if not self.DATABASE_URL.startswith("postgresql"):

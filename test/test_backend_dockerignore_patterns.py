@@ -1,4 +1,4 @@
-"""backend/.dockerignore 备份规则的匹配器级回归测试。
+"""apps/api/.dockerignore 备份规则的匹配器级回归测试。
 
 `**/*.bak*` 这类宽通配会把 `app/.bakery.py` 之类正常模块一起排除，导致镜像里缺文件。
 这里按 docker 的匹配语义（`**` 可跨目录、`*`/`?`/`[..]` 不跨目录、不含 `/` 的规则
@@ -8,7 +8,7 @@
 import fnmatch
 from pathlib import Path
 
-DOCKERIGNORE = Path("backend/.dockerignore")
+DOCKERIGNORE = Path("apps/api/.dockerignore")
 
 
 def _patterns() -> list[str]:

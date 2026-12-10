@@ -16,7 +16,7 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1] / "backend"
+BACKEND_ROOT = Path(__file__).resolve().parents[1] / "apps" / "api"
 sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.api.v1 import system as system_module  # noqa: E402

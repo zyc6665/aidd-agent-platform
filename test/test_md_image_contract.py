@@ -18,7 +18,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 IMAGE_DIR = REPO_ROOT / "deploy" / "model-images" / "k8s" / "gromacs"
-STANDARD_YAML = REPO_ROOT / "backend" / "app" / "artifact_standards" / "schemas" / "md_trajectory.v1.yaml"
+STANDARD_YAML = REPO_ROOT / "apps" / "api" / "app" / "artifact_standards" / "schemas" / "md_trajectory.v1.yaml"
 
 if str(IMAGE_DIR) not in sys.path:
     sys.path.insert(0, str(IMAGE_DIR))

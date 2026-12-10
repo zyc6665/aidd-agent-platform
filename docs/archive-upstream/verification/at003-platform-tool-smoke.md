@@ -112,7 +112,7 @@ python "backend/scripts/run_at003_platform_smoke.py" \
 MolP-PC 平台任务完成后，可用以下脚本从平台 API 拉取任务、ToolVersion、输入/输出哈希和 ArtifactVersion 证据，并生成 Markdown 记录：
 
 ```bash
-python "backend/scripts/collect_at003_platform_evidence.py" \
+python "apps/api/scripts/collect_at003_platform_evidence.py" \
   --base-url "http://127.0.0.1:8000" \
   --token "<platform bearer token>" \
   --task-id "<molp-pc platform task id>" \
@@ -122,7 +122,7 @@ python "backend/scripts/collect_at003_platform_evidence.py" \
 如果只拿到工作流运行 ID，可从 MolP-PC 节点状态解析任务 ID：
 
 ```bash
-python "backend/scripts/collect_at003_platform_evidence.py" \
+python "apps/api/scripts/collect_at003_platform_evidence.py" \
   --base-url "http://127.0.0.1:8000" \
   --token "<platform bearer token>" \
   --workflow-run-id "<workflow run id>" \

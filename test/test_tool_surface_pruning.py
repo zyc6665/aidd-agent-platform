@@ -15,8 +15,8 @@ def read_source(relative_path: str) -> str:
 
 def test_backend_tool_review_and_user_tool_routes_are_removed():
     """后端不应再保留用户工具与审核流接口。"""
-    api_source = read_source("backend/app/api/v1/tools.py")
-    schema_source = read_source("backend/app/schemas/tools.py")
+    api_source = read_source("apps/api/app/api/v1/tools.py")
+    schema_source = read_source("apps/api/app/schemas/tools.py")
 
     assert "async def list_my_tools" not in api_source
     assert "submit-review" not in api_source
@@ -35,9 +35,9 @@ def test_backend_tool_review_and_user_tool_routes_are_removed():
 
 def test_frontend_api_and_store_no_longer_expose_review_flow():
     """前端 API 与 store 不应再暴露审核流或我的工具状态。"""
-    api_source = read_source("frontend/src/api/tools.ts")
-    store_source = read_source("frontend/src/stores/tools.ts")
-    types_source = read_source("frontend/src/types/models.d.ts")
+    api_source = read_source("apps/web/src/api/tools.ts")
+    store_source = read_source("apps/web/src/stores/tools.ts")
+    types_source = read_source("apps/web/src/types/models.d.ts")
 
     assert "getMyToolList" not in api_source
     assert "submitToolReview" not in api_source
@@ -71,9 +71,9 @@ def test_frontend_api_and_store_no_longer_expose_review_flow():
 
 def test_public_tool_entrypoints_are_pruned_from_main_flow():
     """普通用户入口不应再暴露创建工具和我的工具视图。"""
-    router_source = read_source("frontend/src/router/index.ts")
-    list_source = read_source("frontend/src/views/tools/List.vue")
-    create_source = read_source("frontend/src/views/tools/Create.vue")
+    router_source = read_source("apps/web/src/router/index.ts")
+    list_source = read_source("apps/web/src/views/tools/List.vue")
+    create_source = read_source("apps/web/src/views/tools/Create.vue")
 
     assert "path: '/tools/create'" not in router_source
     assert "name: 'ToolCreate'" not in router_source

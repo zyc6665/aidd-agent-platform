@@ -8,10 +8,10 @@
 
 ## Architecture（关键决定，不可改）
 
-1. **工具就是模型**。中国医药 21 份文档里没有「内置工具」这个角色（`grep -rn "内置工具" docs/*.md` → 零命中）。`backend/app/tools/builtin_tools.py` 的 7 个进程内工具是上游 CPUmodel_V2 遗留，**本计划不往里加任何东西**，也不删（另立项）。
+1. **工具就是模型**。中国医药 21 份文档里没有「内置工具」这个角色（`grep -rn "内置工具" docs/*.md` → 零命中）。`apps/api/app/tools/builtin_tools.py` 的 7 个进程内工具是上游 CPUmodel_V2 遗留，**本计划不往里加任何东西**，也不删（另立项）。
 2. mock 以 **Tool Package** 交付，目录与 `example/MolP-PC/tool-package/` 同构：`tool.yaml` + `schemas/` + `runner/` + `variants/` + `examples/` + `docs/`。
 3. 执行方式两档：
-   - `mock-local` 变体走 **`python_script` 执行器**（`backend/app/tasks/executors/python_script.py` 已存在），本机零镜像依赖，用于开发与演示；
+   - `mock-local` 变体走 **`python_script` 执行器**（`apps/api/app/tasks/executors/python_script.py` 已存在），本机零镜像依赖，用于开发与演示；
    - `haiguang-dcu` 变体走 **`docker_image`**，镜像名先占位，真模型到位后替换。
 4. **mock 必须在数据里可识别**：mock 包 `metadata.mock: true`；平台在建任务时把它写进 `task.extra_data["mock"] = True`；`GET /tasks/{id}`、`GET /results/{id}`、`GET /projects/{id}/results` 都返回 `mock` 布尔；产物 `manifest_json` 带 `"mock": true`。
 5. **数值必须诚实**：能用 RDKit 真算的（MW / logP / TPSA / HBD / HBA / RotB / QED / SA / 分子式）真算；不能真算的（结合自由能、MD 轨迹、模型打分）写确定性合成值，并在 `report_json.mock_disclaimer` 里写明「演示数据，不可用于科研决策」。
@@ -51,7 +51,7 @@
 - 输入：`complex`（`protein_structure@1`，required；接受 prepared PDB）
 - 输出：`trajectory`（`md_trajectory@1`，**新增标准**，required）、`report`（`run_report@1`，optional）
 - 参数：`force_field`（enum `amber99sb-ildn`/`charmm36`，默认前者）、`duration_ns`（默认 100，0.1..1000）、`temperature_k`（默认 300）、`pressure_bar`（默认 1.0）、`seed`
-- 新增标准 `backend/app/artifact_standards/schemas/md_trajectory.v1.yaml`：`type: md_trajectory`、`version: 1`，file roles
+- 新增标准 `apps/api/app/artifact_standards/schemas/md_trajectory.v1.yaml`：`type: md_trajectory`、`version: 1`，file roles
   - `topology_pdb` required, primary, allowed_formats `[pdb]`
   - `trajectory_dcd` required, allowed_formats `[dcd]`
   - `analysis_csv` required, allowed_formats `[csv]`（列：`time_ps, rmsd_nm, rmsf_nm, rg_nm, temperature_k, potential_kj_mol`）
@@ -80,20 +80,20 @@
 
 ## Global Constraints
 
-- 不得修改 `backend/app/tools/builtin_tools.py`、`backend/app/tools/capabilities.py` 的既有条目（只允许追加 mock 包对应的 capability）。
+- 不得修改 `apps/api/app/tools/builtin_tools.py`、`apps/api/app/tools/capabilities.py` 的既有条目（只允许追加 mock 包对应的 capability）。
 - 不得新增 REST 端点；mock 标记走既有响应字段。
 - 不得伪造「真实模型已验证」的表述：所有 mock 产物 `report_json.mock_disclaimer` 必填，UI 必显横幅。
 - 迁移号占位：后端 agent 独占 `20261029_01`，不与其它分支冲突。
-- 每个前端 agent 只改自己分配的 router / i18n 锚点，禁止改 `frontend/src/components/common/MockDataBanner.vue`（由 UI-1 创建）。
+- 每个前端 agent 只改自己分配的 router / i18n 锚点，禁止改 `apps/web/src/components/common/MockDataBanner.vue`（由 UI-1 创建）。
 
 ## PR 切分与文件所有权
 
 | PR | 分支 | 内容 | 独占文件 |
 |---|---|---|---|
-| A | `feat/mock-model-packages` | 6 个 mock 包 + 1 个新标准 + 迁移 + mock 标记链路 + 测试 | `example/mock-models/**`、`backend/app/artifact_standards/schemas/md_trajectory.v1.yaml`、`backend/alembic/versions/20261029_01_*.py`、`backend/app/tools/capabilities.py`（仅追加）、`backend/app/api/v1/results.py`（仅加 mock 字段）、`backend/app/tasks/service.py`（仅加 mock 标记） |
-| B | `feat/design-pages` | P-15/16/17 + `MockDataBanner.vue` + `api/design.ts` | `frontend/src/views/design/**`、`frontend/src/api/design.ts`、`frontend/src/types/design.ts`、`frontend/src/components/common/MockDataBanner.vue` |
-| C | `feat/predict-screen-pages` | P-21/22/23/24/25 + `api/predict.ts` + `api/screening.ts` | `frontend/src/views/predict/**`、`frontend/src/views/screening/**` |
-| D | `feat/md-pages` | P-26/27/28 + `api/md.ts` | `frontend/src/views/md/**` |
+| A | `feat/mock-model-packages` | 6 个 mock 包 + 1 个新标准 + 迁移 + mock 标记链路 + 测试 | `example/mock-models/**`、`apps/api/app/artifact_standards/schemas/md_trajectory.v1.yaml`、`apps/api/alembic/versions/20261029_01_*.py`、`apps/api/app/tools/capabilities.py`（仅追加）、`apps/api/app/api/v1/results.py`（仅加 mock 字段）、`apps/api/app/tasks/service.py`（仅加 mock 标记） |
+| B | `feat/design-pages` | P-15/16/17 + `MockDataBanner.vue` + `api/design.ts` | `apps/web/src/views/design/**`、`apps/web/src/api/design.ts`、`apps/web/src/types/design.ts`、`apps/web/src/components/common/MockDataBanner.vue` |
+| C | `feat/predict-screen-pages` | P-21/22/23/24/25 + `api/predict.ts` + `api/screening.ts` | `apps/web/src/views/predict/**`、`apps/web/src/views/screening/**` |
+| D | `feat/md-pages` | P-26/27/28 + `api/md.ts` | `apps/web/src/views/md/**` |
 
 router / i18n 插入锚点：B 在 `WorkflowRunDetail` 后插 `/design/molecules`、`/design/peptides`、`/tasks/:id/results`；C 在 B 的三个之后插 `/predict`、`/tasks/:id/predictions`、`/screen`、`/tasks/:id/screening`、`/docking-results/:id`；D 在 C 之后插 `/md`、`/tasks/:id/md`、`/tasks/:id/free-energy`。i18n 各用独立命名空间（`design.*`/`predict.*`/`screening.*`/`md.*`），插在 `tasks` 命名空间之前。
 

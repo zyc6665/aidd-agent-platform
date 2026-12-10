@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_APP_ROOT = PROJECT_ROOT / "backend" / "app"
+BACKEND_APP_ROOT = PROJECT_ROOT / "apps" / "api" / "app"
 
 
 def test_backend_app_does_not_use_datetime_utcnow_directly() -> None:
@@ -15,7 +15,7 @@ def test_backend_app_does_not_use_datetime_utcnow_directly() -> None:
         offenders.append(str(path.relative_to(PROJECT_ROOT)))
 
     assert offenders == [], (
-        "backend/app 中不应再直接使用 datetime.utcnow()，"
+        "apps/api/app 中不应再直接使用 datetime.utcnow()，"
         "请统一改为共享的 utcnow() helper: "
         + ", ".join(offenders)
     )
@@ -32,7 +32,7 @@ def test_backend_app_does_not_define_duplicate_utc_helpers() -> None:
             offenders.append(str(path.relative_to(PROJECT_ROOT)))
 
     assert offenders == [], (
-        "backend/app 中不应重复定义 UTC 时间 helper，"
+        "apps/api/app 中不应重复定义 UTC 时间 helper，"
         "请复用 app.common.time: "
         + ", ".join(offenders)
     )
@@ -49,7 +49,7 @@ def test_backend_app_does_not_use_datetime_fromtimestamp_directly() -> None:
             offenders.append(str(path.relative_to(PROJECT_ROOT)))
 
     assert offenders == [], (
-        "backend/app 中不应直接使用 datetime.fromtimestamp()，"
+        "apps/api/app 中不应直接使用 datetime.fromtimestamp()，"
         "请复用 app.common.time.utcfromtimestamp(): "
         + ", ".join(offenders)
     )
@@ -66,7 +66,7 @@ def test_backend_app_does_not_build_z_suffix_timestamps_manually() -> None:
             offenders.append(str(path.relative_to(PROJECT_ROOT)))
 
     assert offenders == [], (
-        "backend/app 中不应手写 isoformat() + 'Z'，"
+        "apps/api/app 中不应手写 isoformat() + 'Z'，"
         "请复用统一时间序列化 helper: "
         + ", ".join(offenders)
     )

@@ -11,7 +11,7 @@ from app.tasks.state_machine import TaskStateMachine, TaskStateError
 
 
 def _source_path(*parts: str) -> Path:
-    return Path(__file__).resolve().parents[1] / "backend" / "app" / "tasks" / Path(*parts)
+    return Path(__file__).resolve().parents[1] / "apps" / "api" / "app" / "tasks" / Path(*parts)
 
 
 def _assert_no_direct_status_assignment(source: Path) -> None:
@@ -304,7 +304,7 @@ class TestQueuedAndTimeoutStates:
 class TestNoDirectStatusAssignments:
     def test_worker_tasks_does_not_assign_status_directly(self):
         """Spot-check: worker/tasks.py should not contain direct task.status assignments."""
-        source = Path(__file__).resolve().parents[1] / "backend" / "app" / "worker" / "tasks.py"
+        source = Path(__file__).resolve().parents[1] / "apps" / "api" / "app" / "worker" / "tasks.py"
         _assert_no_direct_status_assignment(source)
 
     def test_service_does_not_assign_status_directly(self):

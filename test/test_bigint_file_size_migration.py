@@ -11,7 +11,7 @@ from alembic.operations import Operations
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_PATH = (
     PROJECT_ROOT
-    / "backend"
+    / "apps" / "api"
     / "alembic"
     / "versions"
     / "20261008_01_bigint_file_sizes.py"

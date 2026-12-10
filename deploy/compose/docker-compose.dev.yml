@@ -52,7 +52,7 @@ services:
 
   backend:
     build:
-      context: ../../backend
+      context: ../../apps/api
       target: development
     restart: unless-stopped
     ports:
@@ -84,7 +84,7 @@ services:
       minio: { condition: service_healthy }
     command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
-      - ../../backend:/app
+      - ../../apps/api:/app
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/system/health"]
       interval: 30s
@@ -94,7 +94,7 @@ services:
 
   celery-worker:
     build:
-      context: ../../backend
+      context: ../../apps/api
       target: development
     restart: unless-stopped
     command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${CELERY_WORKER_CONCURRENCY:-2} --queues=default,tool_tasks,high_priority,cpu_queue,maintenance,monitoring
@@ -104,11 +104,11 @@ services:
       redis: { condition: service_healthy }
       minio: { condition: service_healthy }
     volumes:
-      - ../../backend:/app
+      - ../../apps/api:/app
 
   celery-worker-heavy:
     build:
-      context: ../../backend
+      context: ../../apps/api
       target: development
     restart: unless-stopped
     command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${CELERY_HEAVY_WORKER_CONCURRENCY:-1} --queues=heavy_compute
@@ -118,7 +118,7 @@ services:
       redis: { condition: service_healthy }
       minio: { condition: service_healthy }
     volumes:
-      - ../../backend:/app
+      - ../../apps/api:/app
 
   flower:
     image: mher/flower:2.0

@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = PACKAGE_ROOT.parents[1]
-BACKEND_ROOT = REPOSITORY_ROOT / "backend"
+BACKEND_ROOT = REPOSITORY_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 

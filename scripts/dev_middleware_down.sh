@@ -2,7 +2,7 @@
 # 停止本地开发中间件的 port-forward；--purge 连同集群内数据服务一起删除（会丢数据！）
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PF_DIR=backend/.tmp_portforward
+PF_DIR=apps/api/.tmp_portforward
 
 echo "== 停止 port-forward =="
 if [ -d "$PF_DIR" ]; then

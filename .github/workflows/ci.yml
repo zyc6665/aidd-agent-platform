@@ -26,13 +26,13 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements-dev.txt
+          pip install -r apps/api/requirements-dev.txt
 
       - name: 未使用导入检查（F401）
-        run: python -m flake8 backend/app --select F401
+        run: python -m flake8 apps/api/app --select F401
 
       - name: 语法检查（F821 未定义名 / E9 语法错误）
-        run: python -m flake8 backend/app --select F821,E9
+        run: python -m flake8 apps/api/app --select F821,E9
 
   backend-test:
     name: 后端测试
@@ -48,7 +48,7 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements-dev.txt
+          pip install -r apps/api/requirements-dev.txt
 
       - name: 运行 pytest
         # `timeout` 是硬兜底，不是优化：整个作业曾因一个 `while True` 的巡检循环
@@ -91,28 +91,28 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements-dev.txt
+          pip install -r apps/api/requirements-dev.txt
 
       - name: 校验 alembic 单头
         # 单头约束：存在多个 migration head 说明迁移链分叉未合并，`upgrade head`
         # 只会升其中一条链，另一条被静默跳过。这里在真正建库前显式拦截。
         # `alembic heads` 每个 head 输出一行，正常应当恰好 1 行。
-        working-directory: ./backend
+        working-directory: ./apps/api
         run: |
           test "$(python -m alembic heads | wc -l)" -eq 1 || (echo "ERROR: Multiple alembic heads detected! Please rebase and merge heads." && exit 1)
 
       - name: upgrade head
-        working-directory: ./backend
+        working-directory: ./apps/api
         run: python -m alembic upgrade head
 
       - name: downgrade base
         # 回退路径同样要验证：`downgrade base` 的语义是把库清空，写错会留下残表，
         # 而残表的外键会让后续 re-upgrade 失败。这条只在 PG 上才真正有效。
-        working-directory: ./backend
+        working-directory: ./apps/api
         run: python -m alembic downgrade base
 
       - name: 确认库已清空
-        working-directory: ./backend
+        working-directory: ./apps/api
         run: |
           python - <<'PY'
           import asyncio
@@ -141,7 +141,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ./frontend
+        working-directory: ./apps/web
     steps:
       - uses: actions/checkout@v4
 
@@ -149,7 +149,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: 安装依赖
         run: npm ci
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ./frontend
+        working-directory: ./apps/web
     steps:
       - uses: actions/checkout@v4
 
@@ -170,7 +170,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: 安装依赖
         run: npm ci
@@ -185,7 +185,7 @@ jobs:
     if: github.event_name == 'push' || github.base_ref == 'main'
     defaults:
       run:
-        working-directory: ./frontend
+        working-directory: ./apps/web
     steps:
       - uses: actions/checkout@v4
 
@@ -193,7 +193,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: 安装依赖
         run: npm ci
@@ -252,7 +252,7 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements-dev.txt
+          pip install -r apps/api/requirements-dev.txt
           pip install pip-audit
 
       - name: 后端依赖审计（pip-audit）
@@ -261,7 +261,7 @@ jobs:
             --ignore-vuln PYSEC-2026-4298 | tee pip-audit.txt
 
       - name: 前端依赖审计（npm audit）
-        working-directory: ./frontend
+        working-directory: ./apps/web
         run: |
           npm ci
           npm audit --omit=dev --audit-level=high | tee npm-audit.txt || true
@@ -273,7 +273,7 @@ jobs:
           name: dependency-audit
           path: |
             pip-audit.txt
-            frontend/npm-audit.txt
+            apps/web/npm-audit.txt
           if-no-files-found: ignore
 
   docs-check:

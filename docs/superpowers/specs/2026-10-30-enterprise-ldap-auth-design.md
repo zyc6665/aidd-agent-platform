@@ -12,7 +12,7 @@
 - **不提供自助注册**，账号只能由管理员在后台创建/停用。
 - 需要一个**企业目录（LDAP/AD）认证**能力；但甲方 LDAP 目前**尚未提供**，因此该能力必须**可配置、默认关闭**，服务器地址/BaseDN/属性映射等留待 `Q-04` 给出后填入。
 
-当前代码与文档存在冲突（已向负责人报告）：`docs/04 §5.0` 设计的是 `sys_user`（username 登录、`auth_source`、`ldap_dn`、口令可空），但实际 `backend/app/models/users.py` 的 `users` 表是 **email 登录、口令 NOT NULL、无认证源字段**，且 `POST /api/v1/auth/register` 仍开放注册。本设计以“**扩展现有 `users` 表**”落地，不重建为 `sys_user`。
+当前代码与文档存在冲突（已向负责人报告）：`docs/04 §5.0` 设计的是 `sys_user`（username 登录、`auth_source`、`ldap_dn`、口令可空），但实际 `apps/api/app/models/users.py` 的 `users` 表是 **email 登录、口令 NOT NULL、无认证源字段**，且 `POST /api/v1/auth/register` 仍开放注册。本设计以“**扩展现有 `users` 表**”落地，不重建为 `sys_user`。
 
 ## 2. 目标（goals）
 
@@ -41,7 +41,7 @@
 
 - 迁移必须**单 head**，不得与未提交分支开叉；SQLite 与 PostgreSQL 都要能 `upgrade/downgrade`。
 - 不改动 `docs/04` 既有 `sys_user` 章节的语义；本设计是**代码侧向文档靠拢的最小实现**，差异记录在实现说明。
-- 无公网依赖：`ldap3` 必须来自离线可用包（本机已装 2.9.1，需 pin 进 `backend/requirements.txt`）。
+- 无公网依赖：`ldap3` 必须来自离线可用包（本机已装 2.9.1，需 pin 进 `apps/api/requirements.txt`）。
 - 口令哈希沿用现有 `app.auth.password`（bcrypt/Argon2 现状），不引入新哈希库。
 - 错误码沿用 `docs/05`：参数非法 `40002`、未认证 `40101`。
 
@@ -96,7 +96,7 @@ LDAP_TIMEOUT_SECONDS: float = 5.0
 
 ### 6.4 适配器接口
 
-`backend/app/auth/ldap_provider.py`：
+`apps/api/app/auth/ldap_provider.py`：
 
 ```python
 class LdapAuthResult(BaseModel):
@@ -120,7 +120,7 @@ def get_ldap_authenticator() -> LdapAuthenticator | None:
 
 ### 6.5 前端
 
-- 登录页 `frontend/src/views/auth/Login.vue`（或等价）：字段 `email` → `username`，文案“账号 / 口令”，移除“注册”链接。
+- 登录页 `apps/web/src/views/auth/Login.vue`（或等价）：字段 `email` → `username`，文案“账号 / 口令”，移除“注册”链接。
 - 若有注册页/路由：移除。
 - 用户管理页创建用户表单：加“账号名”“认证源（本地/LDAP）”选择；选 LDAP 时隐藏口令输入。
 - i18n `zh-CN`/`en` 同步。

@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -657,7 +657,7 @@ def test_importing_http_module_quiets_httpx_loggers(module_name):
         "importlib.import_module(sys.argv[1])\n"
         "print(logging.getLogger('httpx').level, logging.getLogger('httpcore').level)\n"
     )
-    backend_dir = Path(__file__).resolve().parents[1] / "backend"
+    backend_dir = Path(__file__).resolve().parents[1] / "apps" / "api"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         part for part in (str(backend_dir), env.get("PYTHONPATH")) if part

@@ -91,7 +91,7 @@ services:
     image: aidd-backend:${APP_VERSION:-k100-test}
     container_name: aidd-k100-backend
     build:
-      context: ../../backend
+      context: ../../apps/api
       dockerfile: Dockerfile
       target: production
     restart: unless-stopped
@@ -175,7 +175,7 @@ services:
     image: aidd-frontend:${APP_VERSION:-k100-test}
     container_name: aidd-k100-frontend
     build:
-      context: ../../frontend
+      context: ../../apps/web
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: /api/v1

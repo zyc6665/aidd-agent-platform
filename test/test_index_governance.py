@@ -198,7 +198,7 @@ def test_datasets_unique_constraint_declared():
 
     migration = (
         Path(__file__).resolve().parents[1]
-        / "backend"
+        / "apps" / "api"
         / "alembic"
         / "versions"
         / "20261031_01_index_hardening.py"

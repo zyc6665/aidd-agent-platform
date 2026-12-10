@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -256,7 +256,7 @@ def test_validate_rejects_tool_package_v2_config_without_resource_profile():
 
 def test_tool_presentation_uses_backend_package_import_for_tool_config() -> None:
     """工具契约校验不应通过修改 sys.path 依赖仓库根目录模块。"""
-    source = Path("backend/app/services/tool_presentation.py").read_text(encoding="utf-8")
+    source = Path("apps/api/app/services/tool_presentation.py").read_text(encoding="utf-8")
 
     assert "sys.path.insert" not in source
     assert "from tool_import_config import" not in source

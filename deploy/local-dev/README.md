@@ -45,7 +45,7 @@ autoProxy=true
 `wsl --shutdown` 后重启 Docker Desktop，NodePort 即可从 `127.0.0.1` 访问。
 届时把 `deploy/k8s-dev/cnpharm-aidd/10-data-services.yaml` 重新 apply，替换掉 docker 容器。
 
-## 3. 关键环境变量（backend/.env）
+## 3. 关键环境变量（apps/api/.env）
 
 | 变量 | 值 | 备注 |
 |---|---|---|
@@ -70,16 +70,16 @@ docker ps --format "{{.Names}} | {{.Status}}"
 foreach ($p in 30432,30379,30900) { "$p => " + (Test-NetConnection 127.0.0.1 -Port $p -InformationLevel Quiet) }
 
 # 应用
-cd backend;  E:\anaconda\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-cd backend;  E:\anaconda\python.exe -m celery -A app.worker.celery_app worker --loglevel=info --pool=solo -Q default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance,monitoring
-cd backend;  E:\anaconda\python.exe -m celery -A app.worker.celery_app beat --loglevel=info
-cd frontend; npm run dev -- --host 127.0.0.1 --port 5173
+cd apps/api;  E:\anaconda\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+cd apps/api;  E:\anaconda\python.exe -m celery -A app.worker.celery_app worker --loglevel=info --pool=solo -Q default,high_priority,gpu_queue,heavy_compute,cpu_queue,tool_tasks,maintenance,monitoring
+cd apps/api;  E:\anaconda\python.exe -m celery -A app.worker.celery_app beat --loglevel=info
+cd apps/web; npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
 健康检查应全部 healthy（含 `celery`）：`GET http://127.0.0.1:8000/api/v1/system/health`
 
 ## 5. 凭据
 
-- 平台账号：`admin` / 见 `backend/.env` 或本地私密记录
-- PG / Redis / MinIO 凭据：`backend/.env`（未入库），k8s 侧的 Secret 名为 `cnpharm-aidd-credentials`
+- 平台账号：`admin` / 见 `apps/api/.env` 或本地私密记录
+- PG / Redis / MinIO 凭据：`apps/api/.env`（未入库），k8s 侧的 Secret 名为 `cnpharm-aidd-credentials`
 - 旧 4090 库备份（重置前）：`/data/zhouyc/backup-4090-db-20261107.sql.gz`

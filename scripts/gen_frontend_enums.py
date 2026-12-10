@@ -2,7 +2,7 @@
 # scripts/gen_frontend_enums.py
 """从后端单一枚举源生成前端 TypeScript 枚举常量（计划 §3.2）。
 
-数据来源是 ``backend/app/common/enums.py`` 里的枚举类 —— 这里用 ``import`` 读取
+数据来源是 ``apps/api/app/common/enums.py`` 里的枚举类 —— 这里用 ``import`` 读取
 ``values()``，**不做正则解析**，因此后端一旦新增/删除取值，本脚本与守护测试
 ``test/test_frontend_enum_parity.py`` 会一起发现。
 
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = REPO_ROOT / "backend"
+BACKEND_ROOT = REPO_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -47,11 +47,11 @@ ENUM_GROUPS = [
     ("RESOURCE_TYPE", "ResourceType"),
 ]
 
-DEFAULT_OUTPUT = REPO_ROOT / "frontend" / "src" / "types" / "enums.generated.ts"
+DEFAULT_OUTPUT = REPO_ROOT / "apps" / "web" / "src" / "types" / "enums.generated.ts"
 
 _HEADER = """\
 // AUTO-GENERATED FILE — DO NOT EDIT BY HAND.
-// Source: backend/app/common/enums.py
+// Source: apps/api/app/common/enums.py
 // Regenerate: python scripts/gen_frontend_enums.py
 /* eslint-disable */
 """
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
-        help="生成文件路径（默认 frontend/src/types/enums.generated.ts）",
+        help="生成文件路径（默认 apps/web/src/types/enums.generated.ts）",
     )
     parser.add_argument(
         "--check",

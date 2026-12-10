@@ -22,14 +22,14 @@
 
 | 目录 | 内容 | 归属 |
 |---|---|---|
-| `backend/app/api/v1/` | 路由模块，API 入口 | 按域分（D1–D8，主责 P2） |
-| `backend/app/services/` | 业务服务模块，**绝大多数业务逻辑在这里** | 按域分（主责 P2；`platform_tool_seeding.py` 等契约区归 P1） |
-| `backend/app/tasks/`、`execution/`、`worker/`、`gpu/` | 任务状态机、执行器、Celery、卡位调度 | **L1 执行调度**（P1，红区） |
-| `backend/app/models/`、`alembic/` | ORM 模型与数据库迁移 | **契约层**（P1），改动要单独 PR |
-| `backend/app/tool_templates/` | 工具模板 YAML | **契约层**（P4 主责 + P1 复核） |
-| `frontend/src/views/`、`components/` | Vue 3 页面与组件（workflow/tasks/tools 三个目录最大） | 按域分（P3 独占 `frontend/`） |
-| `frontend/src/locales/` | 中英双语 `index.ts` 两份 | **汇聚点**（P3），改前先看第 6 节 |
-| `frontend/src/router/index.ts` | 单体路由表 | **汇聚点**（P3） |
+| `apps/api/app/api/v1/` | 路由模块，API 入口 | 按域分（D1–D8，主责 P2） |
+| `apps/api/app/services/` | 业务服务模块，**绝大多数业务逻辑在这里** | 按域分（主责 P2；`platform_tool_seeding.py` 等契约区归 P1） |
+| `apps/api/app/tasks/`、`execution/`、`worker/`、`gpu/` | 任务状态机、执行器、Celery、卡位调度 | **L1 执行调度**（P1，红区） |
+| `apps/api/app/models/`、`alembic/` | ORM 模型与数据库迁移 | **契约层**（P1），改动要单独 PR |
+| `apps/api/app/tool_templates/` | 工具模板 YAML | **契约层**（P4 主责 + P1 复核） |
+| `apps/web/src/views/`、`components/` | Vue 3 页面与组件（workflow/tasks/tools 三个目录最大） | 按域分（P3 独占 `apps/web/`） |
+| `apps/web/src/locales/` | 中英双语 `index.ts` 两份 | **汇聚点**（P3），改前先看第 6 节 |
+| `apps/web/src/router/index.ts` | 单体路由表 | **汇聚点**（P3） |
 | `deploy/` | compose（dev/prod/k100-test）、k8s 清单 | **L2 部署算力**（P4 主责 + P1 复核） |
 | `scripts/` | 校验、迁移、性能、环境脚本 | **契约层**（公共工具；`build-offline-package.sh` 归 P4） |
 | `docs/` | 交付文档集，先看 [docs/README.md](docs/README.md) | 全队 |
@@ -40,12 +40,12 @@
 **规模不要背数字**：本节刻意不写死文件数 / 行数（静态计数极易腐化）。要多少现查：
 
 ```bash
-find backend/app/api/v1 -maxdepth 1 -name '*.py' | wc -l   # 路由模块数
-find backend/app/services -maxdepth 1 -name '*.py' | wc -l # 服务模块数
-ls backend/alembic/versions/*.py | wc -l                    # 迁移版本数
+find apps/api/app/api/v1 -maxdepth 1 -name '*.py' | wc -l   # 路由模块数
+find apps/api/app/services -maxdepth 1 -name '*.py' | wc -l # 服务模块数
+ls apps/api/alembic/versions/*.py | wc -l                    # 迁移版本数
 find test -name 'test_*.py' | wc -l                         # 后端测试文件数
-wc -l frontend/src/router/index.ts                          # 路由表行数
-wc -l frontend/src/locales/zh-CN/index.ts                   # 中文词条文件行数
+wc -l apps/web/src/router/index.ts                          # 路由表行数
+wc -l apps/web/src/locales/zh-CN/index.ts                   # 中文词条文件行数
 ```
 
 ---
@@ -80,7 +80,7 @@ wc -l frontend/src/locales/zh-CN/index.ts                   # 中文词条文件
 
 ```bash
 # 1. 后端
-cd backend && . .venv/Scripts/activate
+cd apps/api && . .venv/Scripts/activate
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 # 2. worker —— 8 个队列必须全覆盖，漏一个任务就永远排队
@@ -91,12 +91,12 @@ celery -A app.worker.celery_app worker --pool=threads --concurrency=4 \
 celery -A app.worker.celery_app beat
 
 # 4. 前端
-cd frontend && npm run dev
+cd apps/web && npm run dev
 ```
 
 Windows 上 `--pool=threads`，**不要用 `solo`**（会串行卡死）。8 个队列名写错或漏写，前端表现为「任务一直排队、`worker_available=false`」。
 
-`DB_POOL_MODE` 不用手工设：默认 `auto`，worker / beat 会自动切到 `NullPool`（`backend/app/database/session.py` 的 `celery_runtime()` 看命令行判断）。asyncpg 的连接绑定创建它的事件循环，而 threads 池里两个任务可能跑在不同循环上——共享连接池就会报 `got Future ... attached to a different loop`，表现为**维护任务每次都失败**（取消超时清理、GPU 租约回收、执行记录对账全部静默失灵）。显式写 `DB_POOL_MODE=pooled` 会把这个坑踩回来；只有 compose 部署的 worker 才在清单里写死 `null`。
+`DB_POOL_MODE` 不用手工设：默认 `auto`，worker / beat 会自动切到 `NullPool`（`apps/api/app/database/session.py` 的 `celery_runtime()` 看命令行判断）。asyncpg 的连接绑定创建它的事件循环，而 threads 池里两个任务可能跑在不同循环上——共享连接池就会报 `got Future ... attached to a different loop`，表现为**维护任务每次都失败**（取消超时清理、GPU 租约回收、执行记录对账全部静默失灵）。显式写 `DB_POOL_MODE=pooled` 会把这个坑踩回来；只有 compose 部署的 worker 才在清单里写死 `null`。
 
 ### 自检
 
@@ -112,12 +112,12 @@ curl http://127.0.0.1:8000/api/v1/system/health     # celery 项应为 healthy
 
 | 目的 | 命令 |
 |---|---|
-| 后端静态检查 | `python -m flake8 backend/app --select F401` |
+| 后端静态检查 | `python -m flake8 apps/api/app --select F401` |
 | 后端测试 | `python -m pytest test/ -v` |
-| 前端测试 + 构建 | `cd frontend && npm run test && npm run build` |
-| 前端 E2E | `cd frontend && npm run test:e2e -- --project=chromium --reporter=list --workers=1` |
-| 迁移升级 / 回滚 | `cd backend && python -m alembic upgrade head` / `python -m alembic downgrade base` |
-| 迁移单头校验 | `cd backend && python -m alembic heads`（应恰为 1 行；CI 已强制） |
+| 前端测试 + 构建 | `cd apps/web && npm run test && npm run build` |
+| 前端 E2E | `cd apps/web && npm run test:e2e -- --project=chromium --reporter=list --workers=1` |
+| 迁移升级 / 回滚 | `cd apps/api && python -m alembic upgrade head` / `python -m alembic downgrade base` |
+| 迁移单头校验 | `cd apps/api && python -m alembic heads`（应恰为 1 行；CI 已强制） |
 | 离线合规 | `python scripts/check_offline_compliance.py` |
 | 文档链接 | `python scripts/check_doc_links.py` |
 | 注册新工具 | `python scripts/create_tool.py`（字段见 `docs/internal/28`） |
@@ -131,10 +131,10 @@ CI（`.github/workflows/ci.yml`）跑 10 个作业：后端规范、后端测试
 
 ### 6.1 契约层（改动要单独 PR，提前一天在群里报，指定一人合）
 
-- `backend/alembic/versions/` — 迁移取号前先说明，避免撞号；命名 `YYYYMMDD_NN_主题.py`，**必须写可用的 `downgrade()`**
-- `backend/app/api/v1/__init__.py` — 路由注册表
-- `backend/app/services/platform_tool_seeding.py` — 平台工具 slug 与时限的**唯一真源**（`REQUIRED_TOOL_SLUGS` / `TOOL_TIMEOUT_MINUTES`，gromacs-md 4320 分钟、pocket2mol 720、boltz2 各 360、多数 240、默认 60）
-- `backend/app/tool_templates/` — 工具模板 YAML
+- `apps/api/alembic/versions/` — 迁移取号前先说明，避免撞号；命名 `YYYYMMDD_NN_主题.py`，**必须写可用的 `downgrade()`**
+- `apps/api/app/api/v1/__init__.py` — 路由注册表
+- `apps/api/app/services/platform_tool_seeding.py` — 平台工具 slug 与时限的**唯一真源**（`REQUIRED_TOOL_SLUGS` / `TOOL_TIMEOUT_MINUTES`，gromacs-md 4320 分钟、pocket2mol 720、boltz2 各 360、多数 240、默认 60）
+- `apps/api/app/tool_templates/` — 工具模板 YAML
 - `docs/03-接口/05-API接口规格说明书.md` — 接口契约
 - `.github/`、`deploy/`、`scripts/` — 门禁、部署与公共脚本
 
@@ -142,11 +142,11 @@ CI（`.github/workflows/ci.yml`）跑 10 个作业：后端规范、后端测试
 
 | 文件 | 现状 | 怎么改 |
 |---|---|---|
-| `frontend/src/locales/zh-CN/index.ts` + `en-US/index.ts` | 中英双语词条，历史改动最频繁 | **两个文件必须同一次提交**，键名一致，缺键会让 en 界面显示原始 key |
-| `frontend/src/router/index.ts` | 单体路由表 | 加路由只在末尾追加，别重排 |
-| `backend/app/config.py` | 全局配置，改动频繁 | 新增配置项要同时改 `.env.example` 与部署清单 |
-| `frontend/src/types/models.d.ts` | 全局类型 | 改字段先确认后端 schema |
-| `backend/app/api/v1/__init__.py` | 路由表 | 与契约层同流程 |
+| `apps/web/src/locales/zh-CN/index.ts` + `en-US/index.ts` | 中英双语词条，历史改动最频繁 | **两个文件必须同一次提交**，键名一致，缺键会让 en 界面显示原始 key |
+| `apps/web/src/router/index.ts` | 单体路由表 | 加路由只在末尾追加，别重排 |
+| `apps/api/app/config.py` | 全局配置，改动频繁 | 新增配置项要同时改 `.env.example` 与部署清单 |
+| `apps/web/src/types/models.d.ts` | 全局类型 | 改字段先确认后端 schema |
+| `apps/api/app/api/v1/__init__.py` | 路由表 | 与契约层同流程 |
 
 ### 6.3 三个业务域在后端没有独立模块
 
@@ -164,7 +164,7 @@ CI（`.github/workflows/ci.yml`）跑 10 个作业：后端规范、后端测试
 | `kubectl apply` 把字段删没了 | 用只写 `image:` 的清单 apply 后，Deployment 的 `env` / `volumeMounts` / `command` 全被三方合并删掉，Pod 用镜像默认口令启动 | 只改一个字段用 `kubectl set image`；要 apply 就连完整清单一起；`test/test_kubernetes_deployment_baseline.py` 有回归防线 |
 | 工具 Pod 回读存储 | 用 `127.0.0.1` 的 MinIO 地址，Pod 在 4090 上连不到 | `K8S_ADAPTER_OBJECT_STORAGE_ENDPOINT` 写内网 IP `http://10.202.2.228:30900` |
 | 代理 | `gh auth refresh` / `git clone` 超时，浏览器却正常 | 系统代理只对浏览器生效；设 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:10808`，git 侧用 `git config --global http.proxy` |
-| 密钥泄漏 | `backend/.env.bak-*` 被提交 | `.gitignore` 只忽略了 `backend/.env`，任何备份文件都放仓库外 |
+| 密钥泄漏 | `apps/api/.env.bak-*` 被提交 | `.gitignore` 只忽略了 `apps/api/.env`，任何备份文件都放仓库外 |
 | 迁移链断裂 | 只写 `upgrade()`，`downgrade()` 报错 | CI 的「迁移链」作业会从 `head` 降到 `base` 再升回来 |
 
 ---
@@ -282,17 +282,17 @@ echo "最新main: $(git log -1 --format='%h %s' origin/main)"
 
 | 颜色 | 范围 | 规则 |
 |---|---|---|
-| 🟢 绿区（自主修改） | 当前开发者角色管辖的**业务代码与对应测试**：P3 = `frontend/src` 自己的页面/组件/测试；P2 = 自己域的 `api/v1/<域>.py`、`services/<域>_*.py` 及其测试 | 可直接改，改完按第 5 节跑测试 |
-| 🟡 黄区（先输出 Plan 再改） | `backend/app/api/v1/__init__.py`、`backend/app/tasks.py`、`backend/app/results.py`、前端共享类型（`frontend/src/types/`）与路由（`frontend/src/router/`）、公共组件（`frontend/src/components/common/`） | 先输出改动 Plan，经对应 Owner（P1/P3）确认后再动手 |
-| 🔴 红区（禁止夹带业务 PR） | `backend/alembic/`、`backend/app/config.py`、L1 执行调度与状态机（`backend/app/{tasks,execution,worker}/`、`tasks.py`、`results.py`）、`auth_sso` 认证链路、`backend/app/services/platform_tool_seeding.py`、`deploy/` 生产清单、`.github/` | **必须单独提小 PR**，且经 `@zyc6665`（P1）审批；禁止混进业务 PR |
+| 🟢 绿区（自主修改） | 当前开发者角色管辖的**业务代码与对应测试**：P3 = `apps/web/src` 自己的页面/组件/测试；P2 = 自己域的 `api/v1/<域>.py`、`services/<域>_*.py` 及其测试 | 可直接改，改完按第 5 节跑测试 |
+| 🟡 黄区（先输出 Plan 再改） | `apps/api/app/api/v1/__init__.py`、`apps/api/app/tasks.py`、`apps/api/app/results.py`、前端共享类型（`apps/web/src/types/`）与路由（`apps/web/src/router/`）、公共组件（`apps/web/src/components/common/`） | 先输出改动 Plan，经对应 Owner（P1/P3）确认后再动手 |
+| 🔴 红区（禁止夹带业务 PR） | `apps/api/alembic/`、`apps/api/app/config.py`、L1 执行调度与状态机（`apps/api/app/{tasks,execution,worker}/`、`tasks.py`、`results.py`）、`auth_sso` 认证链路、`apps/api/app/services/platform_tool_seeding.py`、`deploy/` 生产清单、`.github/` | **必须单独提小 PR**，且经 `@zyc6665`（P1）审批；禁止混进业务 PR |
 
 > 注：`tasks.py` / `results.py` 同时被黄区（改前出 Plan）与红区（不可夹带、需 P1 单独审批）覆盖——因为它们承载 L1 调度与结果契约，默认按红区处理，仅当 P1 明确同意才可按黄区走。
 
 **跨端铁律（硬约束，没有例外）：**
 
-- 前端任务的 AI **严禁**改动 `backend/` 与 `deploy/`；
-- 后端任务的 AI **严禁**改动 `frontend/`；
-- 部署与模型适配任务的 AI **严禁**改动业务数据库表结构（`backend/alembic/` 迁移、`backend/app/models/`）。
+- 前端任务的 AI **严禁**改动 `apps/api/` 与 `deploy/`；
+- 后端任务的 AI **严禁**改动 `apps/web/`；
+- 部署与模型适配任务的 AI **严禁**改动业务数据库表结构（`apps/api/alembic/` 迁移、`apps/api/app/models/`）。
 
 > 颜色归属不明时，默认按黄色处理（先出 Plan），不要凭感觉直接改。
 
@@ -319,7 +319,7 @@ echo "最新main: $(git log -1 --format='%h %s' origin/main)"
 3. **不绕过门禁**：不要 `--no-verify`、不要强推、不要为了过 CI 删测试或放宽断言。
 4. **迁移必须可回滚**：写 `downgrade()`，本地跑 `upgrade head` → `downgrade base` → `upgrade head`；改动前先 `python -m alembic heads` 确认单头。
 5. **报完成前先跑基线**：第 5 节的四件套（flake8 / pytest / npm test / npm build）加上改动相关的检查，贴出实际输出再下结论。
-6. **不写死密钥**：`backend/.env` 不进仓库；文档里用 `<密码>` 占位。
+6. **不写死密钥**：`apps/api/.env` 不进仓库；文档里用 `<密码>` 占位。
 7. **文档与代码同批**：改了接口就改 `docs/03-接口/05-API接口规格说明书.md`，改了部署就改 `docs/05-部署/13-部署架构与上线方案.md`/`docs/internal/21`，否则下一个人按旧文档操作。
 
 ---
@@ -328,7 +328,7 @@ echo "最新main: $(git log -1 --format='%h %s' origin/main)"
 
 | 天 | 做什么 |
 |---|---|
-| D1 | 读 `README.md` → 本文 → `docs/02-架构/00-项目总览与研发流程总纲.md`（总纲）→ `docs/01-需求/02-需求追踪矩阵.md`；改好 `backend/.env`，把后端、worker、beat、前端四进程跑起来，`/health` 全绿 |
+| D1 | 读 `README.md` → 本文 → `docs/02-架构/00-项目总览与研发流程总纲.md`（总纲）→ `docs/01-需求/02-需求追踪矩阵.md`；改好 `apps/api/.env`，把后端、worker、beat、前端四进程跑起来，`/health` 全绿 |
 | D2 | 读 `docs/internal/30`（域划分）+ `docs/02-架构/03-系统架构设计说明书.md`（架构）+ `docs/03-接口/05-API接口规格说明书.md`（接口）；跑一遍基线测试，确认本地全绿 |
 | D3 | 认领一个 `Ready` 列的小 Issue（≤ 1 天），走完「切分支 → 小步提交 → PR → 1 人评审 → squash 合并」全流程 |
 | D4–D5 | 在自己域内认领一个真实需求（对应 M1–M7 的某条），按 `docs/01-需求/02-需求追踪矩阵.md` 的验收标准交付 |

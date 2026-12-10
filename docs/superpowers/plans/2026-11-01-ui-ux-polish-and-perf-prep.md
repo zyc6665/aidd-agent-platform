@@ -11,13 +11,13 @@
 
 ## 现状证据（2026-11-01 勘查）
 
-- 前端：`frontend/src/views` 下 62 个 `.vue`，`frontend/src/router/index.ts` 定义 59 条路由；UI 文档要求 40 页。
-- 设计系统：`frontend/src/assets/styles/variables.less` 已 Dark-first、含 `@spacing-*`/`@font-size-*`/`@radius`/`@shadow-*` 与 `--theme-*` CSS 变量；`global.less`、`antd-override.less` 提供全局与 AntDV 覆写。
-- 复用组件已存在：`frontend/src/components/common/` 下 `AppPageHeader.vue`、`AppEmptyState.vue`、`AppErrorState.vue`、`AppFilterBar.vue`、`SkeletonList.vue`、`SkeletonDetail.vue`、`SkeletonCard.vue`、`ProtectedAvatar.vue`、`CommandPalette.vue`。
-- 现存不一致：`frontend/src/views` 内仍有 **49 处硬编码十六进制色值**（`#f0f0f0`×6、`#8c8c8c`×6、`#1677ff`×5、`#5b8ff9`×4、`#61ddaa`×3、`#595959`×3、`#52c41a`×3 等），暗/浅主题切换时会出现「一处变色、一处不变」。
-- 可观测性：`backend/app/monitoring/prometheus_metrics.py`、`backend/app/monitoring/metrics_collector.py`、`backend/app/middleware/trace.py` 已存在；无 k6 可执行文件，无现成压测脚本。
+- 前端：`apps/web/src/views` 下 62 个 `.vue`，`apps/web/src/router/index.ts` 定义 59 条路由；UI 文档要求 40 页。
+- 设计系统：`apps/web/src/assets/styles/variables.less` 已 Dark-first、含 `@spacing-*`/`@font-size-*`/`@radius`/`@shadow-*` 与 `--theme-*` CSS 变量；`global.less`、`antd-override.less` 提供全局与 AntDV 覆写。
+- 复用组件已存在：`apps/web/src/components/common/` 下 `AppPageHeader.vue`、`AppEmptyState.vue`、`AppErrorState.vue`、`AppFilterBar.vue`、`SkeletonList.vue`、`SkeletonDetail.vue`、`SkeletonCard.vue`、`ProtectedAvatar.vue`、`CommandPalette.vue`。
+- 现存不一致：`apps/web/src/views` 内仍有 **49 处硬编码十六进制色值**（`#f0f0f0`×6、`#8c8c8c`×6、`#1677ff`×5、`#5b8ff9`×4、`#61ddaa`×3、`#595959`×3、`#52c41a`×3 等），暗/浅主题切换时会出现「一处变色、一处不变」。
+- 可观测性：`apps/api/app/monitoring/prometheus_metrics.py`、`apps/api/app/monitoring/metrics_collector.py`、`apps/api/app/middleware/trace.py` 已存在；无 k6 可执行文件，无现成压测脚本。
 - 数据库：本地 kind 内 `aidd-postgres`（NodePort 30532）、`aidd-redis`、`aidd-storage`（MinIO NodePort 30900）；后端本地 uvicorn 运行于 8000，前端 vite 运行于 5173。
-- 列表分页：结果中心 / 产物 / 工作流运行 / 任务 / 审计日志均已支持 keyset 游标（`backend/app/common/keyset.py`），压测应覆盖「深页」路径。
+- 列表分页：结果中心 / 产物 / 工作流运行 / 任务 / 审计日志均已支持 keyset 游标（`apps/api/app/common/keyset.py`），压测应覆盖「深页」路径。
 
 ## 范围与非目标
 
@@ -30,19 +30,19 @@
 
 ### 1.1 设计 token 单一真源
 
-- `frontend/src/assets/styles/variables.less`：补/统一以下语义 token（已有则对齐命名）：
+- `apps/web/src/assets/styles/variables.less`：补/统一以下语义 token（已有则对齐命名）：
   - 表面：`@surface-base`（页面底）、`@surface-elevated`（卡片）、`@surface-sunken`（表格斑马/输入底）
   - 文本：`@text-primary` / `@text-secondary` / `@text-tertiary` / `@text-inverse`
   - 边框：`@border-base` / `@border-strong` / `@border-subtle`
   - 状态：`@success/warning/error/info`（已有），补对应 `*-bg` 弱底
   - 图表：`@chart-1..@chart-8`（供 ECharts 主题）
-- `frontend/src/assets/styles/global.less`：把 `body`/滚动条/选中态/表格斑马纹/卡片阴影统一到上述 token；暗/浅主题必须在 `[data-theme="light"]` 下逐项有覆盖。
-- 产出 `frontend/src/assets/styles/design-tokens.md`（一页速查：token → 用途 → 暗/浅值）。
+- `apps/web/src/assets/styles/global.less`：把 `body`/滚动条/选中态/表格斑马纹/卡片阴影统一到上述 token；暗/浅主题必须在 `[data-theme="light"]` 下逐项有覆盖。
+- 产出 `apps/web/src/assets/styles/design-tokens.md`（一页速查：token → 用途 → 暗/浅值）。
 
 ### 1.2 清除视图层硬编码颜色
 
-- 目标：`frontend/src/views/**/*.vue` 内十六进制色值 **49 → 0**（允许极少数第三方组件内联色，但必须注释原因）。
-- 执行顺序：`grep -rnE '#[0-9a-fA-F]{6}' frontend/src/views` 逐文件替换为 token；图表色统一走 `@chart-*` 或 `frontend/src/utils/chartTheme.ts`（新建）。
+- 目标：`apps/web/src/views/**/*.vue` 内十六进制色值 **49 → 0**（允许极少数第三方组件内联色，但必须注释原因）。
+- 执行顺序：`grep -rnE '#[0-9a-fA-F]{6}' apps/web/src/views` 逐文件替换为 token；图表色统一走 `@chart-*` 或 `apps/web/src/utils/chartTheme.ts`（新建）。
 - 验收：`grep` 仅剩注释/白名单；暗/浅截图逐页对照无色差断层。
 
 ### 1.3 卡片/表格/表单密度统一
@@ -54,7 +54,7 @@
 
 ### 1.4 侧边栏与全局框架
 
-- `frontend/src/components/layout/AppShell.vue`：分组标题 12px/大写/字距、当前项左侧 3px 强调条；折叠态 tooltip；移动端抽屉。
+- `apps/web/src/components/layout/AppShell.vue`：分组标题 12px/大写/字距、当前项左侧 3px 强调条；折叠态 tooltip；移动端抽屉。
 - 顶部：面包屑/页面标题/全局搜索（CommandPalette 入口）对齐；`AppPageHeader.vue` 统一标题+描述+主操作区。
 
 **阶段 1 验收**：`vue-tsc -b` 0；`grep` 硬编码色 0；暗/浅主题各 10 个代表页截图通过人工对照；无布局抖动。
@@ -74,18 +74,18 @@
 | 错误 | `AppErrorState.vue` | 现象 + 原因 + 重试按钮；网络错误自动重试 1 次 |
 | 有数据 | 表格/卡片 | 分页/加载更多、总数、排序、筛选回显 |
 
-- 盘点命令：`grep -rL "AppEmptyState" frontend/src/views/**/List.vue`，逐页补齐。
-- 翻页统一复用 `frontend/src/utils/pagination.api.ts` 与「加载更多」；不允许整页 reload。
+- 盘点命令：`grep -rL "AppEmptyState" apps/web/src/views/**/List.vue`，逐页补齐。
+- 翻页统一复用 `apps/web/src/utils/pagination.api.ts` 与「加载更多」；不允许整页 reload。
 
 ### 2.2 详情/任务页统一「过程可见」
 
-- 任务详情 `frontend/src/views/tasks/Detail.vue`：状态时间轴（排队→运行→成功/失败）、阶段与百分比、日志自动滚动+暂停、产物卡片、失败「哪里错+怎么办」。
+- 任务详情 `apps/web/src/views/tasks/Detail.vue`：状态时间轴（排队→运行→成功/失败）、阶段与百分比、日志自动滚动+暂停、产物卡片、失败「哪里错+怎么办」。
 - 长任务（>30s）一律异步化提示；>10min 提示去任务中心，不在页面转圈（docs/06 §6.2）。
 - 所有提交按钮：提交中 loading + 防重复点击；危险操作（删除/取消长任务）二次确认。
 
 ### 2.3 表单与校验
 
-- Schema 驱动表单（`frontend/src/components/tasks/ParamSchemaForm.vue` 或等价）：必填、单位、默认值、范围提示；错误定位到字段。
+- Schema 驱动表单（`apps/web/src/components/tasks/ParamSchemaForm.vue` 或等价）：必填、单位、默认值、范围提示；错误定位到字段。
 - 文件上传：格式/大小前置校验，错误文案按 docs/06 §7 模板（现象+原因+下一步）。
 - 统一 `useFormDirtyGuard`：有未保存修改离开时确认（新建/编辑页）。
 
@@ -93,7 +93,7 @@
 
 - 可交互元素 `aria-label`/`role`；键盘可达（Tab 顺序、Esc 关弹窗、Enter 提交）；焦点可见。
 - 颜色对比度 ≥ WCAG AA（正文 4.5:1、大字 3:1）。
-- 所有新增文案进 `frontend/src/locales/{zh-CN,en-US}/index.ts`；禁止视图内硬编码中文（现有存量逐步收口，新增零硬编码）。
+- 所有新增文案进 `apps/web/src/locales/{zh-CN,en-US}/index.ts`；禁止视图内硬编码中文（现有存量逐步收口，新增零硬编码）。
 
 **阶段 2 验收**：8 个列表页四态齐全；任务详情过程可见；`vitest` 相关组件测试通过；Playwright 冒烟 12 条关键动线通过。
 

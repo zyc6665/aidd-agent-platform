@@ -62,7 +62,7 @@ def test_prepare_protein_can_emit_prepared_pdb_without_external_conversion(tmp_p
         engine,
         "_run_open_source_preparation",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            engine.OpenSourcePreparationUnavailable("未安装开源蛋白修复依赖 PDBFixer，请安装 backend/requirements.txt")
+            engine.OpenSourcePreparationUnavailable("未安装开源蛋白修复依赖 PDBFixer，请安装 apps/api/requirements.txt")
         ),
     )
     result = engine.prepare_protein(
@@ -74,7 +74,7 @@ def test_prepare_protein_can_emit_prepared_pdb_without_external_conversion(tmp_p
 
     assert set(result.files) == {"prepared_pdb"}
     assert "WAT" not in result.files["prepared_pdb"].path.read_text(encoding="utf-8")
-    assert result.report["fallback_reason"] == "未安装开源蛋白修复依赖 PDBFixer，请安装 backend/requirements.txt"
+    assert result.report["fallback_reason"] == "未安装开源蛋白修复依赖 PDBFixer，请安装 apps/api/requirements.txt"
     assert result.warnings
 
 

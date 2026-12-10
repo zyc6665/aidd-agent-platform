@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -219,7 +219,7 @@ def _open_engine(ctx: SmokeContext):
         return create_engine(_sync_url(ctx.database_url), pool_pre_ping=True)
     except Exception as exc:  # noqa: BLE001
         raise SmokeFailure(
-            f"无法创建引擎（DM8 需先离线安装 backend/requirements-dm8.txt）：{exc}"
+            f"无法创建引擎（DM8 需先离线安装 apps/api/requirements-dm8.txt）：{exc}"
         ) from exc
 
 

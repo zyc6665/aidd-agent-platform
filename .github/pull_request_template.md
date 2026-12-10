@@ -36,10 +36,10 @@
 
 提交前请在本地跑过，勾选实际执行过的项：
 
-- [ ] `python -m flake8 backend/app --select F401`
+- [ ] `python -m flake8 apps/api/app --select F401`
 - [ ] `python -m pytest test/ -v`
-- [ ] `cd frontend && npm run build`
-- [ ] `cd frontend && npm run test`
+- [ ] `cd apps/web && npm run build`
+- [ ] `cd apps/web && npm run test`
 - [ ] `python scripts/check_offline_compliance.py`（离线合规，阻断项必须为 0）
 - [ ] `python scripts/check_doc_links.py`（文档链接）
 - [ ] 新增/变更的接口已更新 `05-API接口规格说明书.md`

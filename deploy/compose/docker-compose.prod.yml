@@ -46,7 +46,7 @@ services:
   backend:
     image: scitool-backend:${APP_VERSION:-latest}
     build:
-      context: ../../backend
+      context: ../../apps/api
       target: production
     restart: unless-stopped
     ports:

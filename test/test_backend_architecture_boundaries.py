@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 
-BACKEND_APP = Path("backend/app")
+BACKEND_APP = Path("apps/api/app")
 API_COMPOSITION_ROOTS = {Path("main")}
 API_ROUTE_ROOT = BACKEND_APP / "api" / "v1"
 TOOL_ROUTE_MODULES = {
@@ -17,7 +17,7 @@ TOOL_ROUTE_MODULES = {
 
 
 def _python_source_files() -> list[Path]:
-    """返回 backend/app 下的生产 Python 源文件。"""
+    """返回 apps/api/app 下的生产 Python 源文件。"""
     return sorted(
         path
         for path in BACKEND_APP.rglob("*.py")

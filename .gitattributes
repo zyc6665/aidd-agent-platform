@@ -36,4 +36,4 @@
 
 # 第三方目录不参与语言统计与 diff
 reference/** linguist-vendored
-frontend/node_modules/** -diff
+apps/web/node_modules/** -diff

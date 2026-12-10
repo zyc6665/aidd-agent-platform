@@ -2,7 +2,7 @@
 
 这条契约此前是断的（`docs/26` H-1）：镜像 `mmpbsa_platform.py` 只写一行汇总
 （`molecule_id, delta_g_bind_kcal_mol, delta_g_std_kcal_mol, frames`），而前端
-`frontend/src/views/md/analysis.ts` 的 `buildFreeEnergyRows()` 按
+`apps/web/src/views/md/analysis.ts` 的 `buildFreeEnergyRows()` 按
 `frame / delta_g_*` 逐帧解析——任务成功、页面却是「暂无可用的自由能数据」。
 mock 包 `example/mock-models/gmx-mmpbsa-free-energy` 一直是按逐帧契约写的，
 所以这类不一致在 mock 演示里看不出来，只有真镜像跑完才露。
@@ -20,7 +20,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 IMAGE_DIR = REPO_ROOT / "deploy" / "model-images" / "k8s" / "gromacs"
-FRONTEND_ANALYSIS = REPO_ROOT / "frontend" / "src" / "views" / "md" / "analysis.ts"
+FRONTEND_ANALYSIS = REPO_ROOT / "apps" / "web" / "src" / "views" / "md" / "analysis.ts"
 
 if str(IMAGE_DIR) not in sys.path:
     sys.path.insert(0, str(IMAGE_DIR))

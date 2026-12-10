@@ -3,7 +3,7 @@
 - 日期：2026-11-04
 - 状态：**已实现**（2026-11-04；实现见分支 `feat/design-pipeline-ux`，计划见 `plans/2026-11-04-design-pipeline-ux.md`）
 - 关联：`docs/02-架构/06-UI交互与原型说明.md`、`docs/07-验收/16-用户操作手册.md`、`docs/01-PRD`（P-06~P-17）
-- 涉及代码：`frontend/src/components/layout/AppShell.vue`、`frontend/src/views/design/*`、`frontend/src/domain/design/runs.ts`、`frontend/src/views/targets/*`、`frontend/src/api/{design,targets}.ts`、`frontend/src/locales/*`
+- 涉及代码：`apps/web/src/components/layout/AppShell.vue`、`apps/web/src/views/design/*`、`apps/web/src/domain/design/runs.ts`、`apps/web/src/views/targets/*`、`apps/web/src/api/{design,targets}.ts`、`apps/web/src/locales/*`
 
 ## 1. 为什么做（intent）
 
@@ -149,12 +149,12 @@
 
 ## 9. 数据与接口（技术可行性）
 
-- 复用 `frontend/src/api/targets.ts`：`predictStructure(proteinId, data)`、`predictPockets(structureId, data)`、`selectPocket(pocketId, selected)`、`listStructures`、`listPockets`。
-- 复用 `frontend/src/api/design.ts`：`listDesignProjects / listProjectTargets / loadTargetProteins / listProteinStructures / listStructurePockets`（`PocketPicker` 已在用）。
+- 复用 `apps/web/src/api/targets.ts`：`predictStructure(proteinId, data)`、`predictPockets(structureId, data)`、`selectPocket(pocketId, selected)`、`listStructures`、`listPockets`。
+- 复用 `apps/web/src/api/design.ts`：`listDesignProjects / listProjectTargets / loadTargetProteins / listProteinStructures / listStructurePockets`（`PocketPicker` 已在用）。
 - **任务 slug 常量**（对齐后端 `app/services/domain_targets.py`）：
   - 结构预测：`boltz2-structure-prediction`（候选别名 `boltz-2`、`boltz2-structure-prediction`）
   - 口袋预测：`lvpocket-pocket-prediction`
-- **新增 `frontend/src/domain/design/pipeline.ts`（薄适配，非并行真相）**：把 `ProjectStage` 的 S0–S6 映射到设计视角的 5 段——结构预测←`counters.structures`、口袋预测←`counters.selected_pockets`、分子设计←`counters.candidates`、筛选与评估←`counters.submitted_tasks`、计算验证←`counters.finished_tasks`；`gaps[]`（`NO_STRUCTURE / NO_POCKET_SELECTED / NO_CANDIDATE…`，含 `action` 与 `link`）直接驱动总览页的「下一步 / 去补」按钮。**就绪判定的唯一真相仍是后端 `compute_project_stage`**，前端只做展示映射，避免与「项目成果」页出现两套口径。
+- **新增 `apps/web/src/domain/design/pipeline.ts`（薄适配，非并行真相）**：把 `ProjectStage` 的 S0–S6 映射到设计视角的 5 段——结构预测←`counters.structures`、口袋预测←`counters.selected_pockets`、分子设计←`counters.candidates`、筛选与评估←`counters.submitted_tasks`、计算验证←`counters.finished_tasks`；`gaps[]`（`NO_STRUCTURE / NO_POCKET_SELECTED / NO_CANDIDATE…`，含 `action` 与 `link`）直接驱动总览页的「下一步 / 去补」按钮。**就绪判定的唯一真相仍是后端 `compute_project_stage`**，前端只做展示映射，避免与「项目成果」页出现两套口径。
 - **引导式流程复用 `views/workflow/GuidedWorkflow.vue`**：该组件已内嵌分子生成/多肽/ADMET/筛选，本次把「结构预测」「口袋识别」两步从「跳外链」改为**就地预测**（复用 §8.2 的共享组件），并把组件提升为「设计流程」的引导视图（`/design` 落地页内嵌或复用同一组件），不再只藏在「工作流」页签。
 - **共享预测逻辑（满足 §4 反目标）**：把 `Predict.vue`（结构预测）与 `Pockets.vue`（口袋预测 + 选定）的「表单 + 提交 + 轮询」抽成共享 composable/组件（如 `useStructurePrediction` / `usePocketPrediction` + `StructurePredictForm` / `PocketPredictPanel`），供既有页面与上游接力条**同源复用**，不写第二套。
 

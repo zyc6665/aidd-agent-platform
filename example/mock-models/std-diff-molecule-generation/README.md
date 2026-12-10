@@ -22,11 +22,11 @@ metadata:
 
 识别链路：
 
-1. 建任务时 `backend/app/tasks/service.py` 读取 `tool_version.config["tool_package_manifest"]`，
+1. 建任务时 `apps/api/app/tasks/service.py` 读取 `tool_version.config["tool_package_manifest"]`，
    若其 `metadata.mock` 为真，则写入 `task.extra_data["mock"] = True`。
 2. `GET /api/v1/tasks/{task_id}`、`GET /api/v1/results/{task_id}`、
    `GET /api/v1/projects/{project_id}/results` 的响应体都带 `mock: bool`。
-3. 写入产物时 `backend/app/services/standard_artifacts.py` 在 `manifest_json` 中写 `"mock": true`。
+3. 写入产物时 `apps/api/app/services/standard_artifacts.py` 在 `manifest_json` 中写 `"mock": true`。
 
 ## 目录结构
 

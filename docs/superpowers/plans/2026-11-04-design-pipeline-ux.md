@@ -34,11 +34,11 @@
 ### Task 1: 任务 slug 常量 + 设计任务新增「结构预测 / 口袋预测」两类
 
 **Files:**
-- Modify: `frontend/src/types/design.ts`
-- Modify: `frontend/src/domain/design/runs.ts`
-- Modify: `frontend/src/locales/zh-CN/index.ts` (`design.runs.category.structure/pocket`)
-- Modify: `frontend/src/locales/en-US/index.ts` (同 key)
-- Test: `frontend/src/domain/design/runs.spec.ts` (新建)
+- Modify: `apps/web/src/types/design.ts`
+- Modify: `apps/web/src/domain/design/runs.ts`
+- Modify: `apps/web/src/locales/zh-CN/index.ts` (`design.runs.category.structure/pocket`)
+- Modify: `apps/web/src/locales/en-US/index.ts` (同 key)
+- Test: `apps/web/src/domain/design/runs.spec.ts` (新建)
 
 **Interfaces:**
 - Produces: `types/design.ts` 追加
@@ -52,7 +52,7 @@
 - [ ] **Step 1: 写失败测试**
 
 ```ts
-// frontend/src/domain/design/runs.spec.ts
+// apps/web/src/domain/design/runs.spec.ts
 import { describe, it, expect } from 'vitest'
 import {
   DESIGN_RUN_CATEGORIES, ALL_DESIGN_TOOL_SLUGS, findDesignRunCategory, resolveDesignRunPath
@@ -100,7 +100,7 @@ Expected: PASS
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/types/design.ts frontend/src/domain/design/runs.ts frontend/src/domain/design/runs.spec.ts frontend/src/locales
+git add apps/web/src/types/design.ts apps/web/src/domain/design/runs.ts apps/web/src/domain/design/runs.spec.ts apps/web/src/locales
 git commit -m "feat(design): add structure/pocket task categories to design runs"
 ```
 
@@ -109,8 +109,8 @@ git commit -m "feat(design): add structure/pocket task categories to design runs
 ### Task 2: `pipeline.ts` —— 从 `ProjectStage` 映射设计视角 5 段
 
 **Files:**
-- Create: `frontend/src/domain/design/pipeline.ts`
-- Test: `frontend/src/domain/design/pipeline.spec.ts`
+- Create: `apps/web/src/domain/design/pipeline.ts`
+- Test: `apps/web/src/domain/design/pipeline.spec.ts`
 
 **Interfaces:**
 - Consumes: `ProjectStage`, `StageGap`, `StageCounters` from `@/types/decisions`。
@@ -138,7 +138,7 @@ git commit -m "feat(design): add structure/pocket task categories to design runs
 - [ ] **Step 1: 写失败测试**
 
 ```ts
-// frontend/src/domain/design/pipeline.spec.ts
+// apps/web/src/domain/design/pipeline.spec.ts
 import { describe, it, expect } from 'vitest'
 import { buildDesignStages, firstMissingStage, DESIGN_STAGES } from './pipeline'
 import type { ProjectStage } from '@/types/decisions'
@@ -175,7 +175,7 @@ describe('buildDesignStages', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/domain/design/pipeline.ts frontend/src/domain/design/pipeline.spec.ts
+git add apps/web/src/domain/design/pipeline.ts apps/web/src/domain/design/pipeline.spec.ts
 git commit -m "feat(design): add ProjectStage -> design pipeline stage adapter"
 ```
 
@@ -184,13 +184,13 @@ git commit -m "feat(design): add ProjectStage -> design pipeline stage adapter"
 ### Task 3: 共享预测逻辑（composables + 组件）
 
 **Files:**
-- Create: `frontend/src/composables/useTaskCompletion.ts`
-- Create: `frontend/src/composables/useStructurePrediction.ts`
-- Create: `frontend/src/composables/usePocketPrediction.ts`
-- Create: `frontend/src/composables/useStructurePockets.ts`
-- Create: `frontend/src/components/design/StructurePredictForm.vue`
-- Create: `frontend/src/components/design/PocketPredictPanel.vue`
-- Test: `frontend/src/composables/useStructurePrediction.spec.ts`, `useStructurePockets.spec.ts`, `useTaskCompletion.spec.ts`
+- Create: `apps/web/src/composables/useTaskCompletion.ts`
+- Create: `apps/web/src/composables/useStructurePrediction.ts`
+- Create: `apps/web/src/composables/usePocketPrediction.ts`
+- Create: `apps/web/src/composables/useStructurePockets.ts`
+- Create: `apps/web/src/components/design/StructurePredictForm.vue`
+- Create: `apps/web/src/components/design/PocketPredictPanel.vue`
+- Test: `apps/web/src/composables/useStructurePrediction.spec.ts`, `useStructurePockets.spec.ts`, `useTaskCompletion.spec.ts`
 
 **Interfaces:**
 - Produces `waitForTaskCompletion(taskId: string, opts?: { pollMs?: number; timeoutMs?: number }): Promise<{ status: TaskStatus; ok: boolean }>` — 用 `openTaskEventStream`（`onDone`/`onStatus` 终态）resolve；`available===false` 或 error 时回退 `getTaskDetail` 轮询（默认 `pollMs=3000`、`timeoutMs=600000`）。
@@ -277,7 +277,7 @@ describe('waitForTaskCompletion', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/composables/use*.ts frontend/src/components/design frontend/src/composables/*.spec.ts
+git add apps/web/src/composables/use*.ts apps/web/src/components/design apps/web/src/composables/*.spec.ts
 git commit -m "feat(design): add shared structure/pocket prediction composables and components"
 ```
 
@@ -286,10 +286,10 @@ git commit -m "feat(design): add shared structure/pocket prediction composables 
 ### Task 4: 侧栏按阶段分组（设计流程）
 
 **Files:**
-- Create: `frontend/src/domain/design/navigation.ts`
-- Modify: `frontend/src/components/layout/AppShell.vue`（`designNav` → 分组渲染）
-- Modify: `frontend/src/locales/zh-CN/index.ts`、`en-US/index.ts`（nav 分组与新增项）
-- Test: `frontend/src/domain/design/navigation.spec.ts`
+- Create: `apps/web/src/domain/design/navigation.ts`
+- Modify: `apps/web/src/components/layout/AppShell.vue`（`designNav` → 分组渲染）
+- Modify: `apps/web/src/locales/zh-CN/index.ts`、`en-US/index.ts`（nav 分组与新增项）
+- Test: `apps/web/src/domain/design/navigation.spec.ts`
 
 **Interfaces:**
 - Produces:
@@ -323,7 +323,7 @@ describe('buildDesignNavGroups', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/domain/design/navigation.ts frontend/src/domain/design/navigation.spec.ts frontend/src/components/layout/AppShell.vue frontend/src/locales
+git add apps/web/src/domain/design/navigation.ts apps/web/src/domain/design/navigation.spec.ts apps/web/src/components/layout/AppShell.vue apps/web/src/locales
 git commit -m "feat(nav): group design sidebar into pipeline stages, add structure/pocket entries"
 ```
 
@@ -332,10 +332,10 @@ git commit -m "feat(nav): group design sidebar into pipeline stages, add structu
 ### Task 5: `/design` 流程总览页（含引导流程入口）
 
 **Files:**
-- Create: `frontend/src/views/design/Pipeline.vue`
-- Modify: `frontend/src/router/index.ts`（新增 `/design` 路由，`name:'DesignPipeline'`，`meta.title:'design.pipeline.title'`）
-- Modify: `frontend/src/locales/zh-CN/index.ts`、`en-US/index.ts`（`design.pipeline.*`）
-- Test: `frontend/src/views/design/Pipeline.spec.ts`
+- Create: `apps/web/src/views/design/Pipeline.vue`
+- Modify: `apps/web/src/router/index.ts`（新增 `/design` 路由，`name:'DesignPipeline'`，`meta.title:'design.pipeline.title'`）
+- Modify: `apps/web/src/locales/zh-CN/index.ts`、`en-US/index.ts`（`design.pipeline.*`）
+- Test: `apps/web/src/views/design/Pipeline.spec.ts`
 
 **Interfaces:**
 - Consumes: `listDesignProjects`(`api/design`)、`getProjectStage`(`api/decisions`)、`buildDesignStages`/`firstMissingStage`(`domain/design/pipeline`)、`GuidedWorkflow`(`views/workflow/GuidedWorkflow.vue`, props `{ projectId: string }`)。
@@ -378,7 +378,7 @@ describe('Pipeline', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/views/design/Pipeline.vue frontend/src/views/design/Pipeline.spec.ts frontend/src/router/index.ts frontend/src/locales
+git add apps/web/src/views/design/Pipeline.vue apps/web/src/views/design/Pipeline.spec.ts apps/web/src/router/index.ts apps/web/src/locales
 git commit -m "feat(design): add /design pipeline overview page"
 ```
 
@@ -387,8 +387,8 @@ git commit -m "feat(design): add /design pipeline overview page"
 ### Task 6: GuidedWorkflow 前两步就地化（结构预测 / 口袋预测）
 
 **Files:**
-- Modify: `frontend/src/views/workflow/GuidedWorkflow.vue`
-- Test: `frontend/src/views/workflow/GuidedWorkflow.spec.ts`
+- Modify: `apps/web/src/views/workflow/GuidedWorkflow.vue`
+- Test: `apps/web/src/views/workflow/GuidedWorkflow.spec.ts`
 
 **Interfaces:**
 - Consumes: `StructurePredictForm`、`PocketPredictPanel`（Task 3）；`listStructures`/`listPockets`（`api/targets`）。
@@ -427,7 +427,7 @@ describe('GuidedWorkflow', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/views/workflow/GuidedWorkflow.vue frontend/src/views/workflow/GuidedWorkflow.spec.ts
+git add apps/web/src/views/workflow/GuidedWorkflow.vue apps/web/src/views/workflow/GuidedWorkflow.spec.ts
 git commit -m "feat(workflow): inline structure/pocket prediction in guided workflow"
 ```
 
@@ -436,8 +436,8 @@ git commit -m "feat(workflow): inline structure/pocket prediction in guided work
 ### Task 7: 上游接力条 —— PocketPicker 改造为步骤条 + 就地补票
 
 **Files:**
-- Modify: `frontend/src/views/design/components/PocketPicker.vue`
-- Test: `frontend/src/views/design/components/PocketPicker.spec.ts`
+- Modify: `apps/web/src/views/design/components/PocketPicker.vue`
+- Test: `apps/web/src/views/design/components/PocketPicker.spec.ts`
 
 **Interfaces:**
 - Consumes: 既有 `listDesignProjects/listProjectTargets/loadTargetProteins/listProteinStructures/listStructurePockets`；`StructurePredictForm`、`PocketPredictPanel`（Task 3）。
@@ -476,7 +476,7 @@ describe('PocketPicker', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/views/design/components/PocketPicker.vue frontend/src/views/design/components/PocketPicker.spec.ts
+git add apps/web/src/views/design/components/PocketPicker.vue apps/web/src/views/design/components/PocketPicker.spec.ts
 git commit -m "feat(design): turn pocket picker into upstream relay with inline predict/select"
 ```
 
@@ -485,9 +485,9 @@ git commit -m "feat(design): turn pocket picker into upstream relay with inline 
 ### Task 8: 设计任务页增强（继续设计流程 + 下一步）
 
 **Files:**
-- Modify: `frontend/src/views/design/Runs.vue`
-- Modify: `frontend/src/locales/zh-CN/index.ts`、`en-US/index.ts`（`design.runs.continueFlow`、`design.runs.nextStep`）
-- Test: `frontend/src/views/design/Runs.spec.ts`
+- Modify: `apps/web/src/views/design/Runs.vue`
+- Modify: `apps/web/src/locales/zh-CN/index.ts`、`en-US/index.ts`（`design.runs.continueFlow`、`design.runs.nextStep`）
+- Test: `apps/web/src/views/design/Runs.spec.ts`
 
 **Interfaces:**
 - 类别页签已由 `DESIGN_RUN_CATEGORIES` 驱动（Task 1 自动含 structure/pocket），无需改 tabs 循环。
@@ -521,7 +521,7 @@ describe('Runs', () => {
 - [ ] **Step 5: 提交**
 
 ```bash
-git add frontend/src/views/design/Runs.vue frontend/src/views/design/Runs.spec.ts frontend/src/locales
+git add apps/web/src/views/design/Runs.vue apps/web/src/views/design/Runs.spec.ts apps/web/src/locales
 git commit -m "feat(design): design runs continue-flow and next-step affordances"
 ```
 
@@ -534,7 +534,7 @@ git commit -m "feat(design): design runs continue-flow and next-step affordances
 
 - [ ] **Step 1: 全量单测** — `cd frontend && npm run test` → 全部 PASS（含既有用例无回归）
 - [ ] **Step 2: 类型检查 + 构建** — `cd frontend && npm run build` → 成功（`vue-tsc -b` 无错）
-- [ ] **Step 3: 真机截图核对** — 用 `frontend/_shots/shoot_mockups.mjs` 同类脚本，对 `/design`、`/design/molecules`（无已选口袋的项目态）、`/design/runs` 截图，和 `docs/superpowers/specs/assets/*.png` 比对结构一致
+- [ ] **Step 3: 真机截图核对** — 用 `apps/web/_shots/shoot_mockups.mjs` 同类脚本，对 `/design`、`/design/molecules`（无已选口袋的项目态）、`/design/runs` 截图，和 `docs/superpowers/specs/assets/*.png` 比对结构一致
 - [ ] **Step 4: 更新设计状态** — 在 `specs/2026-11-04-design-pipeline-ux-design.md` 顶部把「设计待评审」改为「已实现」
 - [ ] **Step 5: 提交**
 

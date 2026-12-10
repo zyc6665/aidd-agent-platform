@@ -14,7 +14,7 @@ from alembic.operations import Operations
 
 from app.services.platform_tool_seeding import build_platform_tool_specs
 
-_VERSIONS_DIR = Path(__file__).resolve().parents[1] / "backend" / "alembic" / "versions"
+_VERSIONS_DIR = Path(__file__).resolve().parents[1] / "apps" / "api" / "alembic" / "versions"
 
 
 def _load_migration_module(filename: str):

@@ -14,7 +14,7 @@ from pathlib import Path
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
 REPOSITORY_ROOT = SCRIPT_ROOT.parent
-BACKEND_ROOT = REPOSITORY_ROOT / "backend"
+BACKEND_ROOT = REPOSITORY_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 

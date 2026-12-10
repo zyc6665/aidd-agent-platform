@@ -706,7 +706,7 @@ def _load_tool_yaml() -> dict:
 
 def test_template_declares_same_required_outputs_as_tool_package():
     yaml = pytest.importorskip("yaml")
-    path = REPO_ROOT / "backend/app/tool_templates/drug_discovery/gnina-docking.yaml"
+    path = REPO_ROOT / "apps/api/app/tool_templates/drug_discovery/gnina-docking.yaml"
     template = yaml.safe_load(path.read_text(encoding="utf-8"))
     template_outputs = {item["name"]: item["required"] for item in template["artifacts"]["outputs"]}
     package_outputs = {item["name"]: item["required"] for item in _load_tool_yaml()["artifacts"]["outputs"]}
@@ -779,7 +779,7 @@ def test_tool_package_yaml_is_offline_safe():
 def test_tool_package_validates_against_backend_contract():
     """用后端 ToolPackage v2 校验器兜底，确保导入不被契约层拒绝。"""
     pytest.importorskip("pydantic")
-    backend_root = REPO_ROOT / "backend"
+    backend_root = REPO_ROOT / "apps" / "api"
     if str(backend_root) not in sys.path:
         sys.path.insert(0, str(backend_root))
     try:

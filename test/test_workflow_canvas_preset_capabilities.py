@@ -12,14 +12,14 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.tools.capabilities import AIDD_TOOL_CAPABILITIES  # noqa: E402
 
 
-PRESET_SOURCE = PROJECT_ROOT / "frontend" / "src" / "workflow" / "canvas-presets.ts"
+PRESET_SOURCE = PROJECT_ROOT / "apps" / "web" / "src" / "workflow" / "canvas-presets.ts"
 
 
 def _preset_tool_slugs() -> set[str]:

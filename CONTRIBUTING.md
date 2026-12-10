@@ -100,11 +100,11 @@ Refs: <需求编号 / 决策编号 / Issue 号>
 
 ```bash
 # 后端
-python -m flake8 backend/app --select F401
+python -m flake8 apps/api/app --select F401
 python -m pytest test/ -v
 
 # 前端
-cd frontend
+cd apps/web
 npm run test
 npm run build
 
@@ -139,11 +139,11 @@ PR 标题同提交规范。一个 PR 只做一件事：改了 30 个文件、跨
 
 | 路径 | 归属 |
 |---|---|
-| `/frontend/` | P3 `@PLACEHOLDER_FE`（前端独占） |
-| `/backend/app/api/v1/`、`/backend/app/services/` | P2 `@PLACEHOLDER_BE2` + P1 `@zyc6665` 复核 |
-| `/backend/app/models/`、`/backend/alembic/`、`/backend/app/config.py`、`/backend/app/api/v1/__init__.py`、`platform_tool_seeding.py` | P1 `@zyc6665`（契约 / 高危，**改表必须双人确认**，见 4.1） |
-| `/backend/app/{tasks,execution,worker}/` | P1 `@zyc6665`（L1 调度） |
-| `/deploy/`、`/scripts/build-offline-package.sh`、`/backend/app/tool_templates/`、`/example/` | P4 `@PLACEHOLDER_OPS_MODEL` + P1 复核 |
+| `/apps/web/` | P3 `@PLACEHOLDER_FE`（前端独占） |
+| `/apps/api/app/api/v1/`、`/apps/api/app/services/` | P2 `@PLACEHOLDER_BE2` + P1 `@zyc6665` 复核 |
+| `/apps/api/app/models/`、`/apps/api/alembic/`、`/apps/api/app/config.py`、`/apps/api/app/api/v1/__init__.py`、`platform_tool_seeding.py` | P1 `@zyc6665`（契约 / 高危，**改表必须双人确认**，见 4.1） |
+| `/apps/api/app/{tasks,execution,worker}/` | P1 `@zyc6665`（L1 调度） |
+| `/deploy/`、`/scripts/build-offline-package.sh`、`/apps/api/app/tool_templates/`、`/example/` | P4 `@PLACEHOLDER_OPS_MODEL` + P1 复核 |
 | `/.github/` | P1 `@zyc6665` |
 
 > `@PLACEHOLDER_BE2` / `@PLACEHOLDER_FE` / `@PLACEHOLDER_OPS_MODEL` 是占位符，**启用 Code Owners 强制审批前必须替换为真实 GitHub 账号**（见 `.github/CODEOWNERS` 顶部说明）。
@@ -163,13 +163,13 @@ PR 标题同提交规范。一个 PR 只做一件事：改了 30 个文件、跨
 
 ### 4.2 任务状态机与执行器
 
-改 `backend/app/tasks/state_machine.py` 或 `backend/app/execution/` 会影响所有在跑任务。要求：
+改 `apps/api/app/tasks/state_machine.py` 或 `apps/api/app/execution/` 会影响所有在跑任务。要求：
 - 补状态转换的单测（现有测试在 `test/test_task_state*.py`）；
 - 说明对**已在运行中的任务**的影响。
 
 ### 4.3 删除代码
 
-拆包/删除前先在 Issue 里列出所有引用点（`grep -rn "from app.<模块>" backend/`），确认无遗漏。参考已完成的 `agents/aidd` 拆包（步骤 3）：它混装了三种东西——真 Agent（planner/graph/llm，已删）、工具能力注册表（`tools/capability_registry.py`，工作流成功回调依赖）、内建工具执行（`tools/builtin_tools.py`，Vina 对接依赖），所以**只能拆包不能整目录删**。教训与对照表见 [docs/17](docs/internal/17-交付仓库与分支策略.md) 第 5 节。
+拆包/删除前先在 Issue 里列出所有引用点（`grep -rn "from app.<模块>" apps/api/`），确认无遗漏。参考已完成的 `agents/aidd` 拆包（步骤 3）：它混装了三种东西——真 Agent（planner/graph/llm，已删）、工具能力注册表（`tools/capability_registry.py`，工作流成功回调依赖）、内建工具执行（`tools/builtin_tools.py`，Vina 对接依赖），所以**只能拆包不能整目录删**。教训与对照表见 [docs/17](docs/internal/17-交付仓库与分支策略.md) 第 5 节。
 
 ### 4.4 离线合规
 
@@ -183,7 +183,7 @@ PR 标题同提交规范。一个 PR 只做一件事：改了 30 个文件、跨
 |---|---|
 | 多人改同一文件 | 按模块切分支；`models/` 与 `alembic/` 由后端指定一人当「迁移串行口」，其他人排期 |
 | 迁移文件序号撞车 | 迁移文件名用 `日期_序号_主题`，取号前先在群里报一声 |
-| 前端路由/菜单同时改 | `frontend/src/router/` 的改动集中在 PR 末尾做，避免所有分支都碰 |
+| 前端路由/菜单同时改 | `apps/web/src/router/` 的改动集中在 PR 末尾做，避免所有分支都碰 |
 | 依赖版本同时升级 | 依赖升级单独开 `chore/deps-*` PR，不与功能混提 |
 | 文档与代码不同步 | 涉及接口/表结构变更，PR 内必须同时改对应 `docs/05`/`docs/04` |
 
@@ -235,7 +235,7 @@ git cherry-pick -x <commit>
 
 # 3. 全量回归
 python -m pytest test/ -v
-cd frontend && npm run test && npm run test:e2e
+cd apps/web && npm run test && npm run test:e2e
 
 # 4. 打 tag（受保护，见仓库 rulesets）
 git tag -a v1.0.0 -m "中国医药交付 标准版 v1.0.0"
@@ -279,12 +279,12 @@ bash scripts/build-offline-package.sh --version v1.0.0
 目标：**当天**把环境跑通、跑绿基线、提出第一个 10 行小 PR。
 
 - [ ] **克隆** `cnpharm-aidd`（只配 `origin`）：`git clone <repo-url> && cd cnpharm-aidd`
-- [ ] **配 `.env`**：按 `deploy/compose/README.md` 从 `.env.example` 复制 `backend/.env`；本机开发连接串指向 `127.0.0.1`（联调才指 `10.202.2.228`），见 `AGENTS.md` §4
+- [ ] **配 `.env`**：按 `deploy/compose/README.md` 从 `.env.example` 复制 `apps/api/.env`；本机开发连接串指向 `127.0.0.1`（联调才指 `10.202.2.228`），见 `AGENTS.md` §4
 - [ ] **起本机数据栈**：`docker compose -f deploy/compose/docker-compose.dev.yml up -d`
-- [ ] **跑通后端**：`cd backend && python -m venv .venv && . .venv/Scripts/activate && pip install -r requirements-dev.txt` → `uvicorn app.main:app --reload`；`curl 127.0.0.1:8000/api/v1/system/health` 全绿
+- [ ] **跑通后端**：`cd apps/api && python -m venv .venv && . .venv/Scripts/activate && pip install -r requirements-dev.txt` → `uvicorn app.main:app --reload`；`curl 127.0.0.1:8000/api/v1/system/health` 全绿
 - [ ] **跑通 worker / beat**：`celery -A app.worker.celery_app worker --pool=threads -Q high_priority,gpu_queue,heavy_compute,cpu_queue,default,tool_tasks,maintenance,monitoring` + `celery -A app.worker.celery_app beat`
-- [ ] **跑通前端**：`cd frontend && npm ci && npm run dev`（Node 用 `.nvmrc` 的 20）
-- [ ] **跑绿基线**：`python -m flake8 backend/app --select F401`、`python -m pytest test/ -v`、`cd frontend && npm run test && npm run build`
+- [ ] **跑通前端**：`cd apps/web && npm ci && npm run dev`（Node 用 `.nvmrc` 的 20）
+- [ ] **跑绿基线**：`python -m flake8 apps/api/app --select F401`、`python -m pytest test/ -v`、`cd apps/web && npm run test && npm run build`
 - [ ] **提首个 10 行测试 PR**：认领一个 `Ready` 小 Issue，写一个小测试 / 小修，走完「切分支 → 小步提交 → PR → 1 人评审 → squash 合并」
 
 > 卡住先看 `AGENTS.md` 第 7 节「已知的坑」，仍不通就在 Issue 里开 `blocker`。

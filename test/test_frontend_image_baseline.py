@@ -8,7 +8,7 @@ import yaml
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-FRONTEND_DIR = ROOT_DIR / "frontend"
+FRONTEND_DIR = ROOT_DIR / "apps" / "web"
 
 # Node 22 基线的下界：jsdom@29.1.1 要求 ^22.13.0，低于 22.13 会装不上。
 NODE_BASELINE = (22, 13, 0)
@@ -80,7 +80,7 @@ def test_frontend_runtime_nginx_meets_security_baseline() -> None:
     """前端运行时 nginx 必须满足集团 2026-11-19 预警的修复基线。"""
     dockerfile = (FRONTEND_DIR / "Dockerfile").read_text(encoding="utf-8")
     match = _NGINX_RUNTIME_RE.search(dockerfile)
-    assert match, "frontend/Dockerfile 必须定义带版本号的 nginx alpine 运行阶段"
+    assert match, "apps/web/Dockerfile 必须定义带版本号的 nginx alpine 运行阶段"
 
     version = _version_tuple(match.group("version"))
     assert version >= (1, 30, 7), (
@@ -94,7 +94,7 @@ def test_frontend_runtime_nginx_pins_digest() -> None:
     """运行时基础镜像必须带 digest 锁定，防止 tag 漂移引入未审计内容。"""
     dockerfile = (FRONTEND_DIR / "Dockerfile").read_text(encoding="utf-8")
     match = _NGINX_RUNTIME_RE.search(dockerfile)
-    assert match, "frontend/Dockerfile 必须定义 nginx 运行阶段"
+    assert match, "apps/web/Dockerfile 必须定义 nginx 运行阶段"
 
     assert "@sha256:" in match.group(0), "nginx 运行时镜像必须以 digest 锁定"
 
@@ -196,4 +196,4 @@ def test_frontend_dockerignore_excludes_non_build_inputs() -> None:
         "*.png",
         "演示截图",
     ):
-        assert pattern in patterns, f"frontend/.dockerignore 缺少 {pattern}"
+        assert pattern in patterns, f"apps/web/.dockerignore 缺少 {pattern}"

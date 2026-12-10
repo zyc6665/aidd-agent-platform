@@ -7,25 +7,25 @@
 三件遗留收口，全部不改对外业务语义、所有既有测试继续通过：
 
 1. **B｜直达页导航**：5 个「有路由、零入口」的直达页补导航入口，并加守卫测试防复发。
-2. **C｜三列表游标分页**：结果中心、产物列表、工作流运行列表补完整 keyset 游标分页（任务列表与审计日志已支持，复用 `backend/app/common/keyset.py`），补所需复合索引，真 PG 实测深页恒定。
+2. **C｜三列表游标分页**：结果中心、产物列表、工作流运行列表补完整 keyset 游标分页（任务列表与审计日志已支持，复用 `apps/api/app/common/keyset.py`），补所需复合索引，真 PG 实测深页恒定。
 3. **A｜产物三列身份收口**：`artifact_type` / `semantic_type` / `standard_type` 三列同事实「合一」，加不变量守护，杜绝「A 写、B 降级、C 拒收」。
 
 ## 证据（勘查结论）
 
-- **B**：`frontend/src/router/index.ts` 有路由但全局零入口 —— `/design/molecules`:124、`/design/peptides`:130、`/predict`:143、`/screen`:155、`/md`:174；而 `AppShell.vue:150-179` 仅 4 项主导航、`CommandPalette.vue:87-151` 仅 4 条导航命令。
+- **B**：`apps/web/src/router/index.ts` 有路由但全局零入口 —— `/design/molecules`:124、`/design/peptides`:130、`/predict`:143、`/screen`:155、`/md`:174；而 `AppShell.vue:150-179` 仅 4 项主导航、`CommandPalette.vue:87-151` 仅 4 条导航命令。
 - **C**：
-  - 结果中心 `backend/app/api/v1/results.py:186-229`：`page/page_size` + `count(*)` + `ORDER BY finished_at DESC NULLS LAST, created_at DESC` + `offset`。
-  - 产物列表 `backend/app/api/v1/artifacts.py:240-323`：**先 `selectinload` 全量 `.all()`，再 Python 侧按 `latest_version` 状态与 manifest 元数据过滤、再切片**（内存/响应随项目产物总数线性增长）。
-  - 工作流运行 `backend/app/services/workflow_run_queries.py:63-100`：`count(*)` + `offset` + `ORDER BY created_at DESC, id DESC`。
-  - 现有游标实现：`backend/app/common/keyset.py`（`encode_cursor`/`decode_cursor`/`apply_desc_keyset`/`next_cursor`）；样板 `backend/app/services/task_views.py:107-168`、`backend/app/api/v1/admin_audit.py`。契约：不传 `cursor` 保持 page/total；传 `cursor` 不算 total，返回 `nextCursor`/`hasMore`（`docs/20` §5.13）。
-- **A**：`backend/app/models/artifacts.py:45-47` 三列同事实；写入点 `backend/app/services/standard_artifacts.py:231-233`、`standard_input_uploads.py:65-69`、`artifact_writer.py:262-288`；`artifact_binding_resolver.py` 用 `artifact_type or semantic_type` 兜底。8 值资产类型已单真源（`artifact_standards/asset_types.py:26-35`），不在本次范围。
+  - 结果中心 `apps/api/app/api/v1/results.py:186-229`：`page/page_size` + `count(*)` + `ORDER BY finished_at DESC NULLS LAST, created_at DESC` + `offset`。
+  - 产物列表 `apps/api/app/api/v1/artifacts.py:240-323`：**先 `selectinload` 全量 `.all()`，再 Python 侧按 `latest_version` 状态与 manifest 元数据过滤、再切片**（内存/响应随项目产物总数线性增长）。
+  - 工作流运行 `apps/api/app/services/workflow_run_queries.py:63-100`：`count(*)` + `offset` + `ORDER BY created_at DESC, id DESC`。
+  - 现有游标实现：`apps/api/app/common/keyset.py`（`encode_cursor`/`decode_cursor`/`apply_desc_keyset`/`next_cursor`）；样板 `apps/api/app/services/task_views.py:107-168`、`apps/api/app/api/v1/admin_audit.py`。契约：不传 `cursor` 保持 page/total；传 `cursor` 不算 total，返回 `nextCursor`/`hasMore`（`docs/20` §5.13）。
+- **A**：`apps/api/app/models/artifacts.py:45-47` 三列同事实；写入点 `apps/api/app/services/standard_artifacts.py:231-233`、`standard_input_uploads.py:65-69`、`artifact_writer.py:262-288`；`artifact_binding_resolver.py` 用 `artifact_type or semantic_type` 兜底。8 值资产类型已单真源（`artifact_standards/asset_types.py:26-35`），不在本次范围。
 
 ## B｜直达页导航（前端，低风险）
 
-- `frontend/src/components/layout/AppShell.vue`：新增 `designNav` 数组（分子生成 `/design/molecules`、多肽设计 `/design/peptides`、性质预测 `/predict`、虚拟筛选 `/screen`、分子动力学 `/md`），在主导航后渲染为一个带 `aria-label="设计工具"` 的 nav 区块；**移动端底部 Tab 只保留现有 4 项**（对该区块加类并在 `@media (max-width: @screen-md)` 内 `display:none`）。
-- `frontend/src/components/common/CommandPalette.vue`：同样 5 条命令加入 `navigate` 组（搜索可达）。
-- `frontend/src/locales/{zh-CN,en-US}/index.ts`：`nav` 下补 `molecules/peptides/predict/screen/md/designSection`。
-- 守卫测试 `frontend/test/design-nav-reachability.test.ts`：断言 5 条路由在 `router/index.ts` 存在，且在 `AppShell.vue` 与 `CommandPalette.vue` 均有引用；缺任一即失败。
+- `apps/web/src/components/layout/AppShell.vue`：新增 `designNav` 数组（分子生成 `/design/molecules`、多肽设计 `/design/peptides`、性质预测 `/predict`、虚拟筛选 `/screen`、分子动力学 `/md`），在主导航后渲染为一个带 `aria-label="设计工具"` 的 nav 区块；**移动端底部 Tab 只保留现有 4 项**（对该区块加类并在 `@media (max-width: @screen-md)` 内 `display:none`）。
+- `apps/web/src/components/common/CommandPalette.vue`：同样 5 条命令加入 `navigate` 组（搜索可达）。
+- `apps/web/src/locales/{zh-CN,en-US}/index.ts`：`nav` 下补 `molecules/peptides/predict/screen/md/designSection`。
+- 守卫测试 `apps/web/test/design-nav-reachability.test.ts`：断言 5 条路由在 `router/index.ts` 存在，且在 `AppShell.vue` 与 `CommandPalette.vue` 均有引用；缺任一即失败。
 - 详情页 `/tasks/:id/free-energy` 当前也无入链 —— 作为可选补链（从 MD 结果/任务详情跳转），若成本高则单列跟进，不阻塞 B。
 
 ## C｜三列表游标分页（后端 + 前端 + 迁移 + 真 PG 实测）
@@ -48,7 +48,7 @@
 - 补索引 `(project_id, created_at)`、`(owner_id, created_at)`（取 `artifacts`/`workflow_runs` 现有索引去重）。
 
 ### C-4 前端
-- 结果中心、产物列表、工作流运行列表的「分页」改为游标「加载更多」（保留首屏 offset 兼容）；复用 `frontend/src/utils/pagination.spec.ts` 既有约定与 `paginated_response` 结构。
+- 结果中心、产物列表、工作流运行列表的「分页」改为游标「加载更多」（保留首屏 offset 兼容）；复用 `apps/web/src/utils/pagination.spec.ts` 既有约定与 `paginated_response` 结构。
 - i18n 补「加载更多 / 已全部加载」。
 
 ### C-5 真 PG 实测

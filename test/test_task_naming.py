@@ -17,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -960,7 +960,7 @@ async def test_existing_task_without_name_returns_fallback_display_name(
 
 def test_task_name_sql_migration_script_exists() -> None:
     """应提供给现有数据库补列的 SQL 迁移脚本。"""
-    script_path = PROJECT_ROOT / "backend" / "scripts" / "add_task_name_column.sql"
+    script_path = PROJECT_ROOT / "apps" / "api" / "scripts" / "add_task_name_column.sql"
 
     assert script_path.exists() is True
 

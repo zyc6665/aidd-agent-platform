@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """模型接入 E2E：上传输入文件 → 创建任务 → 轮询到终态 → 打印产出。
 
-用法（在 backend/ 目录、平台后端已启动时）：
+用法（在 apps/api/ 目录、平台后端已启动时）：
     python ../scripts/e2e_model_task.py --tool <tool_id> --version <version_id> \
         --file protein_pdb=./protein.pdb --file ligand_pdb=./ligand.pdb \
         --params '{"distance": 5.0, "device": "cpu"}'
 
 --file 的 key 必须与工具 input_schema 中 format=file 的字段名一致。
-登录账号默认读 backend/.tmp_mw.env 的 ADMIN_EMAIL/ADMIN_PASSWORD，也可用
+登录账号默认读 apps/api/.tmp_mw.env 的 ADMIN_EMAIL/ADMIN_PASSWORD，也可用
 环境变量 E2E_USERNAME / E2E_PASSWORD 覆盖。
 """
 
@@ -25,7 +25,7 @@ BASE = "http://127.0.0.1:8000/api/v1"
 
 
 def _load_credentials() -> tuple[str, str]:
-    env_path = pathlib.Path("backend/.tmp_mw.env")
+    env_path = pathlib.Path("apps/api/.tmp_mw.env")
     if not env_path.exists():
         env_path = pathlib.Path(".tmp_mw.env")
     values: dict[str, str] = {}

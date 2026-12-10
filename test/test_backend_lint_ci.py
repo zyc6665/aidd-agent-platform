@@ -18,7 +18,7 @@ def _commands(job: dict) -> list[str]:
 
 
 def test_backend_development_dependencies_pin_flake8():
-    requirements = Path("backend/requirements-dev.txt").read_text(encoding="utf-8").splitlines()
+    requirements = Path("apps/api/requirements-dev.txt").read_text(encoding="utf-8").splitlines()
 
     assert "flake8==7.1.1" in requirements
 
@@ -28,9 +28,9 @@ def test_backend_lint_job_checks_unused_imports_and_syntax():
     job = _workflow()["jobs"]["backend-lint"]
     commands = _commands(job)
 
-    assert any("pip install -r backend/requirements-dev.txt" in command for command in commands)
-    assert any("python -m flake8 backend/app --select F401" in command for command in commands)
-    assert any("python -m flake8 backend/app --select F821,E9" in command for command in commands)
+    assert any("pip install -r apps/api/requirements-dev.txt" in command for command in commands)
+    assert any("python -m flake8 apps/api/app --select F401" in command for command in commands)
+    assert any("python -m flake8 apps/api/app --select F821,E9" in command for command in commands)
 
 
 def test_backend_test_job_gates_on_lint():

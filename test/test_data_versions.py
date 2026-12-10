@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -927,7 +927,7 @@ async def test_deleted_dataset_history_is_not_reachable(
 
     追加式账本不删历史行（下面断言仍在库里），但读接口走 ``load_dataset`` 会先
     404。放开就得允许「已删除实体的历史可查」，那是产品口径问题（见
-    ``backend/app/api/v1/data_versions.py`` 里 ``_require_entity_read_access``
+    ``apps/api/app/api/v1/data_versions.py`` 里 ``_require_entity_read_access``
     的注释）。此用例把这个现状钉住：口径一旦改变，这里会红，提醒同步改注释。
     """
     dataset = await _create_dataset(api_client, project.id, file_urn="file:to-delete")

@@ -70,7 +70,7 @@ pytest test/test_model_platformization_template.py \
   example/model-platformization-template/tests/test_model_platformization_contract.py -q
 ```
 
-从 `backend/` 运行平台 manifest 校验：
+从 `apps/api/` 运行平台 manifest 校验：
 
 ```bash
 python -m app.tool_packages.validator ../example/model-platformization-template

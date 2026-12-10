@@ -81,7 +81,7 @@ Login.vue（用户名+口令）
 
 ### 任务 1：数据模型与迁移
 
-- `backend/app/models/users.py`
+- `apps/api/app/models/users.py`
   - 新增 `username`：`String(64)`，`nullable=False`，`unique=True`，`index=True`。
   - `email` 改为 `nullable=True`，去掉列级 `unique=True`（改为 `index=True`；唯一性移出，
     避免 LDAP 用户无邮箱时约束冲突）。
@@ -89,7 +89,7 @@ Login.vue（用户名+口令）
   - `username` 的 Python 端 `default` 从 `email` 本地部分派生：
     `lambda ctx: (ctx.get_current_parameters().get("email") or "user").split("@")[0]`
     + `str(uuid.uuid4())[:8]` 兜底避免空值；历史测试夹具沿用 `User(email=...)` 不炸。
-- `backend/alembic/versions/20261031_07_user_username_auth_source.py`（down `20261031_06`，保持单头）
+- `apps/api/alembic/versions/20261031_07_user_username_auth_source.py`（down `20261031_06`，保持单头）
   - 三步幂等：① 加 `username`/`auth_source` 列（先 nullable）→ ② 回填：
     `username = split_part(email,'@',1)` 去重（重名追加 `_<id前8>`），`auth_source='LOCAL'` → ③
     `username` 置 `NOT NULL` + `UNIQUE` 约束，并把 `email` 唯一约束/索引改为普通索引。
@@ -99,7 +99,7 @@ Login.vue（用户名+口令）
 
 ### 任务 2：配置与 LDAP 客户端
 
-- `backend/app/core/config.py` 的 `Settings` 增加：
+- `apps/api/app/core/config.py` 的 `Settings` 增加：
   ```python
   LDAP_ENABLED: bool = False
   LDAP_SERVER_URI: str = ""              # ldap://host:389
@@ -112,7 +112,7 @@ Login.vue（用户名+口令）
   LDAP_ATTR_DISPLAY_NAME: str = "displayName"
   LDAP_TIMEOUT_SECONDS: int = 5
   ```
-- `backend/app/services/ldap_provider.py`（新增）：
+- `apps/api/app/services/ldap_provider.py`（新增）：
   - `class LdapUnavailableError(Exception)`。
   - `authenticate(settings, username, password) -> LdapIdentity | None`：空口令直接 None；
     `Connection(server=Server(uri, use_ssl=..., connect_timeout=...), user=bind_dn, password=...)`
@@ -121,11 +121,11 @@ Login.vue（用户名+口令）
     `LdapUnavailableError`（上层转 `50301`）。
   - 服务端异常绝不把口令写日志。
 - `requirements.txt`：加 `ldap3==2.9.1`（纯 Python，无系统依赖；与 Python 3.11 兼容）。
-- `backend/tests`：用 monkeypatch 假 `ldap3` 模块单测 provider（成功/口令错/超时），**不连真 LDAP**。
+- `apps/api/tests`：用 monkeypatch 假 `ldap3` 模块单测 provider（成功/口令错/超时），**不连真 LDAP**。
 
 ### 任务 3：认证服务与登录接口
 
-- `backend/app/services/auth.py`
+- `apps/api/app/services/auth.py`
   - `LoginResponse`/`AuthService.login` 改为按 `username` 查 `User`；校验 `status == ACTIVE`。
   - `auth_source == "LOCAL"` → `verify_password`。
   - `auth_source == "LDAP"` → 调 `ldap_provider`；`LDAP_ENABLED=False` 时直接 `40007`
@@ -133,19 +133,19 @@ Login.vue（用户名+口令）
   - 登录成功写 `log_login(..., username=user.username)`（审计事件新增 `username` 字段，
     `email` 保留可选）。
   - 新增 `register` **保留函数但直接 raise `ValidationException(403, 40300, "注册功能已关闭")`**；
-    或直接在路由层拦截。选路由层（`backend/app/api/v1/auth.py`）返回 `403/40300`。
-- `backend/app/schemas/users.py`
+    或直接在路由层拦截。选路由层（`apps/api/app/api/v1/auth.py`）返回 `403/40300`。
+- `apps/api/app/schemas/users.py`
   - `UserLogin`：`email` → `username: str`（`min_length=1`）。
   - `UserCreate`（注册用）可删或保留但不再被注册路由使用。
   - `UserResponse` 增加 `username: str`、`auth_source: str`。
-- `backend/app/api/v1/auth.py`：`/register` 改为恒返 `403`（`40300`）；`/login` 用新 `UserLogin`；
+- `apps/api/app/api/v1/auth.py`：`/register` 改为恒返 `403`（`40300`）；`/login` 用新 `UserLogin`；
   `/refresh` 不变。
-- `backend/app/auth/jwt_handler.py`：JWT payload 的 `email` 字段改名 `username`（签发时传
+- `apps/api/app/auth/jwt_handler.py`：JWT payload 的 `email` 字段改名 `username`（签发时传
   `user.username`）；`get_current_user` 只依赖 `sub`，**不受影响**（保留 `email` 兼容可选）。
 
 ### 任务 4：用户接口按 auth_source 分流
 
-- `backend/app/api/v1/users.py`
+- `apps/api/app/api/v1/users.py`
   - `AdminUserCreate` 增加 `username: str`、`auth_source: str = "LOCAL"`，`email` 改 `Optional`。
   - `admin_create_user`：校验 username 唯一；`auth_source==LDAP` → `password_hash=None`
     （忽略传入口令）、可空 email；否则走 LOCAL 口令。
@@ -158,30 +158,30 @@ Login.vue（用户名+口令）
 
 ### 任务 5：前端
 
-- `frontend/src/views/auth/Login.vue`：邮箱输入改**用户名**；移除「注册」「忘记密码」链接；
+- `apps/web/src/views/auth/Login.vue`：邮箱输入改**用户名**；移除「注册」「忘记密码」链接；
   提交体 `{username, password}`。
-- `frontend/src/router/index.ts`：删除 `/register`、`/forgot-password` 路由（或指向 404）。
-- 删除/停用 `frontend/src/views/auth/Register.vue`、`ForgotPassword.vue`（无引用后删）。
-- `frontend/src/views/admin/Users.vue` + `frontend/src/api/users.ts`：
+- `apps/web/src/router/index.ts`：删除 `/register`、`/forgot-password` 路由（或指向 404）。
+- 删除/停用 `apps/web/src/views/auth/Register.vue`、`ForgotPassword.vue`（无引用后删）。
+- `apps/web/src/views/admin/Users.vue` + `apps/web/src/api/users.ts`：
   - 建号表单：`username` 必填、`auth_source` 下拉（LOCAL/LDAP）、LOCAL 时显示口令、LDAP 时
     隐藏口令并提示「口令由域控校验」。
   - 列表展示 `username` 为主、`email` 次。
   - `AdminUserCreateParams` 增加 `username`、`auth_source`，`email` 可选。
   - 对 LDAP 用户隐藏「重置密码」按钮（或点击后提示 40002）。
-- `frontend/src/types/models.ts`：`UserInfo` 加 `username`、`auth_source`。
-- `frontend/src/locales/zh-CN/index.ts`、`en/index.ts`：新增 `auth.username`、
+- `apps/web/src/types/models.ts`：`UserInfo` 加 `username`、`auth_source`。
+- `apps/web/src/locales/zh-CN/index.ts`、`en/index.ts`：新增 `auth.username`、
   `admin.authSource`、`admin.ldapPasswordHint` 等 key，去掉注册相关 key（保留无引用 key 不报错）。
 
 ### 任务 6：测试与文档
 
-- 后端新增 `backend/test/test_ldap_auth.py`：
+- 后端新增 `apps/api/test/test_ldap_auth.py`：
   - provider 单测（monkeypatch `ldap3`）：成功/口令错/超时/空口令。
   - 登录接口：LOCAL 用户成功、LDAP 用户 mock provider 成功/失败、`LDAP_ENABLED=False` 时
     LDAP 用户 `40007`、`/register` `403/40300`。
   - 管理端：LDAP 用户 reset `40002`、自助改密 `40007`、建 LDAP 用户 `password_hash is None`。
   - 全部用**独立 SQLite 内存库**，不依赖 dev/verify 库。
-- 前端 `frontend/src/views/auth/Login.spec.ts`（提交体 username）、
-  `frontend/test/ldap-auth-ui.test.ts`（LDAP 用户隐藏重置按钮、表单 auth_source 切换）。
+- 前端 `apps/web/src/views/auth/Login.spec.ts`（提交体 username）、
+  `apps/web/test/ldap-auth-ui.test.ts`（LDAP 用户隐藏重置按钮、表单 auth_source 切换）。
 - 文档：`docs/04-接口规范.md`（登录/注册/用户接口变更）、`docs/05-错误码.md`（新增 40007/40300/50301
   说明）、`docs/07-验收/18-项目验收报告.md`（§3.25 企业 LDAP 认证落地、G-8/D-04 关闭）、
   `docs/README.md`（如涉及接口清单）、本计划 Status 追加。
@@ -196,7 +196,7 @@ Login.vue（用户名+口令）
   PG）各跑一次 `upgrade head` 为准。
 - **口令不落库/不写日志**：LDAP 用户 `password_hash=NULL`；审计/日志不得出现明文口令。
 - **文档同步**：接口/错误码/验收报告同一提交内更新；不得代码与文档不一致。
-- **门禁**：`flake8 backend/app --select F401,F821,E9` 零输出；后端全量 pytest 绿；前端
+- **门禁**：`flake8 apps/api/app --select F401,F821,E9` 零输出；后端全量 pytest 绿；前端
   `vue-tsc -b` 0、目标 vitest 绿。
 - **提交规范**：`<type>(<scope>): <subject>` + 正文为什么 + `Refs: docs/superpowers/specs/2026-10-30-enterprise-ldap-auth-design.md`。
 

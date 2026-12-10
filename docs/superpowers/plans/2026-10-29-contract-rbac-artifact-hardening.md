@@ -19,7 +19,7 @@
 3. 迁移必须 `upgrade head` + `downgrade` 双向可执行；必须能在既有数据上回填且可重入。
 4. 单 head 必须保持；新迁移号一律 `20261030_03` 起顺延，禁止与在途分支撞号。
 5. 只追加表（`audit_logs`、`task_input_snapshots`、`decision_records`）不得 UPDATE/DELETE。
-6. 每个 PR 本地必须过：`flake8 backend/app --select F401,F821,E9`、`pytest test/`（Windows 允许 6 个已知差异）、`npx vue-tsc -p tsconfig.app.json`、`npx vitest run`（`TZ=UTC`）、`check_doc_links.py`、`check_offline_compliance.py`。
+6. 每个 PR 本地必须过：`flake8 apps/api/app --select F401,F821,E9`、`pytest test/`（Windows 允许 6 个已知差异）、`npx vue-tsc -p tsconfig.app.json`、`npx vitest run`（`TZ=UTC`）、`check_doc_links.py`、`check_offline_compliance.py`。
 7. 提交信息必须带 `Refs:` 指向本计划小节或 docs 条款。
 
 **Review Focus**（每个 PR 的 reviewer 必看）：
@@ -36,8 +36,8 @@
 
 | 项 | 数值 | 取证方式 |
 |---|---|---|
-| 裸返回端点（`return {`） | **23** 处 | `grep -rn "^\s*return {" backend/app/api/v1/*.py \| wc -l` |
-| `HTTPException` 使用 | users.py 12 / gpu.py 12 / artifacts.py 11 / projects.py 6 / workflows.py 5 … | `grep -rc HTTPException backend/app/api/v1/*.py` |
+| 裸返回端点（`return {`） | **23** 处 | `grep -rn "^\s*return {" apps/api/app/api/v1/*.py \| wc -l` |
+| `HTTPException` 使用 | users.py 12 / gpu.py 12 / artifacts.py 11 / projects.py 6 / workflows.py 5 … | `grep -rc HTTPException apps/api/app/api/v1/*.py` |
 | `require_project_role(` 调用点 | **34** | grep 排除定义 |
 | `load_project_membership(` 调用点 | **26** | 同上 |
 | `set_task_project_id(` 调用点 | **2** | 同上（**这是孤儿任务的直接证据**：只有 2 处写项目归属） |
@@ -82,26 +82,26 @@
 ## §3 Task 1：契约收敛（`fix/contract-consistency`）
 
 ### 3.1 单一枚举源
-- 新建 `backend/app/common/enums.py`：集中 `PROJECT_STATUS`、`PROJECT_ROLE`、`TASK_PRIORITY`、`ARTIFACT_TYPE`、`AUDIT_ACTION`、`AUDIT_RESULT`、`RESOURCE_TYPE`，每项带 `values()` 与 `Literal` 类型别名。
+- 新建 `apps/api/app/common/enums.py`：集中 `PROJECT_STATUS`、`PROJECT_ROLE`、`TASK_PRIORITY`、`ARTIFACT_TYPE`、`AUDIT_ACTION`、`AUDIT_RESULT`、`RESOURCE_TYPE`，每项带 `values()` 与 `Literal` 类型别名。
 - 现有 `models/*.py` 里的枚举类**保留**（避免 import 环、避免一次性改 200 处），但改为从 `common/enums.py` 取 `values()` 做校验；`schemas/*.py` 的 `Literal` 改为引用 `common.enums` 的类型别名。
 - `schemas/projects.py` 的 `ProjectStatus` 增加 `"paused"`。
-- **Files**：`backend/app/common/enums.py`（新）、`schemas/projects.py`、`schemas/tasks.py`、`schemas/artifacts.py`、`models/tasks.py`（只改默认值来源）。
-- **验证**：`grep -rn "Literal\[" backend/app/schemas | wc -l` 应显著下降；每个 `Literal` 只剩一处定义。
+- **Files**：`apps/api/app/common/enums.py`（新）、`schemas/projects.py`、`schemas/tasks.py`、`schemas/artifacts.py`、`models/tasks.py`（只改默认值来源）。
+- **验证**：`grep -rn "Literal\[" apps/api/app/schemas | wc -l` 应显著下降；每个 `Literal` 只剩一处定义。
 
 ### 3.2 前端枚举 codegen
-- 新建 `scripts/gen_frontend_enums.py`：读 `backend/app/common/enums.py`（用 `import` 而非正则），输出 `frontend/src/types/enums.generated.ts`，含 `export const PROJECT_STATUS = [...] as const` + `export type ProjectStatus = typeof PROJECT_STATUS[number]`。
-- `frontend/src/types/models.d.ts` 里对应的联合类型改为 re-export 自 generated 文件。
+- 新建 `scripts/gen_frontend_enums.py`：读 `apps/api/app/common/enums.py`（用 `import` 而非正则），输出 `apps/web/src/types/enums.generated.ts`，含 `export const PROJECT_STATUS = [...] as const` + `export type ProjectStatus = typeof PROJECT_STATUS[number]`。
+- `apps/web/src/types/models.d.ts` 里对应的联合类型改为 re-export 自 generated 文件。
 - 加守护测试 `test/test_frontend_enum_parity.py`：断言 generated 文件与 `common/enums.py` 逐值一致（跑 codegen 到临时文件再 diff，不改仓库文件）。
-- **Files**：`scripts/gen_frontend_enums.py`（新）、`frontend/src/types/enums.generated.ts`（新，入库）、`frontend/src/types/models.d.ts`、`test/test_frontend_enum_parity.py`（新）。
+- **Files**：`scripts/gen_frontend_enums.py`（新）、`apps/web/src/types/enums.generated.ts`（新，入库）、`apps/web/src/types/models.d.ts`、`test/test_frontend_enum_parity.py`（新）。
 
 ### 3.3 统一异常与响应
-- `backend/app/main.py` 新增两个 handler：`HTTPException` → `error_response(message=exc.detail, code=exc.status_code)`；`RequestValidationError` → `error_response(message="请求参数校验失败", code=422, detail=exc.errors())`。
+- `apps/api/app/main.py` 新增两个 handler：`HTTPException` → `error_response(message=exc.detail, code=exc.status_code)`；`RequestValidationError` → `error_response(message="请求参数校验失败", code=422, detail=exc.errors())`。
 - 保留 `AppException` handler 不变（362 处不动）。
 - 23 处裸 `return {` 改为 `success_response(...)`，逐文件改，涉及 `gpu.py`（`/slots`、`/allocations` 已在早前改过，本次只改其余）、`users.py`、`tasks.py`、`admin_audit.py`、`targets.py`、`workspace.py`、`artifacts.py`。
 - **同步改对应测试断言**：`test/test_gpu_slots.py`、`test/test_gpu_api.py` 等凡断言裸结构的，改为取 `["data"]`。
-- 前端 `frontend/src/api/request.ts:176` 错误消息读 `error.response.data?.detail ?? error.response.data?.message`。
-- **Files**：`backend/app/main.py`、7 个 api 文件、`frontend/src/api/request.ts`、约 6 个测试文件。
-- **验收**：`grep -rn "^\s*return {" backend/app/api/v1/*.py` 为 **0**；前端 vitest 全绿。
+- 前端 `apps/web/src/api/request.ts:176` 错误消息读 `error.response.data?.detail ?? error.response.data?.message`。
+- **Files**：`apps/api/app/main.py`、7 个 api 文件、`apps/web/src/api/request.ts`、约 6 个测试文件。
+- **验收**：`grep -rn "^\s*return {" apps/api/app/api/v1/*.py` 为 **0**；前端 vitest 全绿。
 
 ### 3.4 文档
 - `docs/04` §4.2 角色表改为投影说明；§4.2 优先级标注 `BULK 二期`；状态补 `PAUSED`。
@@ -123,7 +123,7 @@
   - `op.add_column("tasks", sa.Column("project_id", sa.String(36), nullable=True))` + `op.create_index("ix_tasks_project_id", "tasks", ["project_id"])` + `op.create_foreign_key("fk_tasks_project_id", "tasks", "projects", ["project_id"], ["id"], ondelete="SET NULL")`
   - 回填：`UPDATE tasks SET project_id = NULLIF(extra_data::jsonb->>'project_id','') WHERE project_id IS NULL AND extra_data IS NOT NULL`（SQLite 分支用 `json_extract(extra_data,'$.project_id')`）
   - `downgrade` 删 FK/索引/列
-- 模型 `backend/app/models/tasks.py`：删 `project_id` property 与 `project_id_expression()` 的 JSON 表达式实现，改为
+- 模型 `apps/api/app/models/tasks.py`：删 `project_id` property 与 `project_id_expression()` 的 JSON 表达式实现，改为
   ```python
   project_id = Column(String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
   @classmethod
@@ -135,7 +135,7 @@
 - **风险点（reviewer 必看）**：`project_id_expression()` 在 `tasks.py`/`results.py`/`project_quotas.py` 里用于 `==` 比较，返回值从 JSON 表达式变 Column 后 SQL 形态变化，需实测 `EXPLAIN` 或用例覆盖；`Task.project_id` 由 property 变 column 后，`Task(project_id=...)` 构造合法（原来是只读 property，任何地方若曾 `task.project_id = x` 会静默失效——grep 确认无赋值）。
 
 ### 4.2 RBAC 矩阵
-- 新建 `backend/app/services/rbac.py`：
+- 新建 `apps/api/app/services/rbac.py`：
   ```python
   PROJECT_ROLE_RANK = {"viewer": 1, "runner": 2, "editor": 3, "owner": 4}
   PROJECT_ACTIONS = {
@@ -166,7 +166,7 @@
 - 模型同步；`Artifact.source_task_id` 保留（兼容），但新写入同时写 Version 级。
 
 ### 5.2 引入 `ArtifactWriter`
-- 新建 `backend/app/services/artifact_writer.py`：
+- 新建 `apps/api/app/services/artifact_writer.py`：
   ```python
   @dataclass(frozen=True)
   class ArtifactSource:

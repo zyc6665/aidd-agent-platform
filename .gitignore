@@ -14,37 +14,37 @@ env/
 
 # Node / frontend
 node_modules/
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-frontend/coverage/
-frontend/test-results/
-frontend/playwright-report/
-frontend/.cache/
+apps/web/node_modules/
+apps/web/dist/
+apps/web/.vite/
+apps/web/coverage/
+apps/web/test-results/
+apps/web/playwright-report/
+apps/web/.cache/
 
 # Local runtime data
 *.db
 *.db-*
 *.sqlite
 *.sqlite3
-backend/app.db
-backend/*.db
-backend/*.db-*
-backend/storage/*.db
-backend/storage/*.db-*
-backend/storage/*.db.*
-backend/storage/*.backup*.db
-backend/storage/*.db.backup.*
-backend/storage/uploads/
-backend/storage/direct-task-runs/
-backend/storage/recovery-downloads/
+apps/api/app.db
+apps/api/*.db
+apps/api/*.db-*
+apps/api/storage/*.db
+apps/api/storage/*.db-*
+apps/api/storage/*.db.*
+apps/api/storage/*.backup*.db
+apps/api/storage/*.db.backup.*
+apps/api/storage/uploads/
+apps/api/storage/direct-task-runs/
+apps/api/storage/recovery-downloads/
 /storage/
 /logs/
-backend/logs/
+apps/api/logs/
 
 # Local environment
 .env
-backend/.env
+apps/api/.env
 *.local
 /deploy/compose/.env.k100-test
 
@@ -83,30 +83,30 @@ model/**/*.7z
 .worktrees/
 
 # 本地开发中间件（kind）生成的密码与端口转发临时文件，不入库
-backend/.tmp_mw.env
-backend/.tmp_portforward/
-backend/.ssh/
+apps/api/.tmp_mw.env
+apps/api/.tmp_portforward/
+apps/api/.ssh/
 
 # E2E 临时输入/日志、4090 k3s 的本地 kubeconfig
 .tmp_e2e/
 # E2E 跑完留下的数据库快照
-backend/.tmp_aidd_e2e_*.dump
-backend/.kube/
+apps/api/.tmp_aidd_e2e_*.dump
+apps/api/.kube/
 
 # Celery 本地运行产物
-backend/celerybeat-schedule*
+apps/api/celerybeat-schedule*
 
 # 本地构建临时目录（Windows 下 esbuild 需要可写的 TMPDIR）
-frontend/.tmp-build/
+apps/web/.tmp-build/
 
 # local screenshot scratch (may contain dev tokens)
-frontend/_shots/
+apps/web/_shots/
 # 截图/调试脚本（常含临时签发的 token）与 .env 备份一律不入库
 _shots*
 *.bak-*
 
 # local build temp
-frontend/.tmp_build_tmp/
+apps/web/.tmp_build_tmp/
 
 # 甲方文档抽取产物与一次性文档生成/校验脚本（含甲方原文摘录，不入库）
 _extract/

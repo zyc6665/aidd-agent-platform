@@ -19,8 +19,8 @@ set -euo pipefail
 
 QUICK_MODE=false
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKEND_DIR="${ROOT_DIR}/backend"
-FRONTEND_DIR="${ROOT_DIR}/frontend"
+BACKEND_DIR="${ROOT_DIR}/apps/api"
+FRONTEND_DIR="${ROOT_DIR}/apps/web"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-8585}"
 BACKEND_PID=""
@@ -117,7 +117,7 @@ ensure_frontend_dependencies() {
         return
     fi
 
-    print_warning "未检测到 frontend/node_modules"
+    print_warning "未检测到 apps/web/node_modules"
     print_info "请先在 frontend 目录执行 npm install"
     exit 1
 }
@@ -210,8 +210,8 @@ show_info() {
     echo "   - API Redoc:     http://localhost:${BACKEND_PORT}/redoc"
     echo ""
     echo "热重载:"
-    echo "   - 修改 backend/app/ 下的代码会自动重载后端"
-    echo "   - 修改 frontend/src/ 下的代码会自动热更新前端"
+    echo "   - 修改 apps/api/app/ 下的代码会自动重载后端"
+    echo "   - 修改 apps/web/src/ 下的代码会自动热更新前端"
     echo ""
     echo "测试 API:"
     echo "   curl http://localhost:${BACKEND_PORT}/api/v1/system/health"

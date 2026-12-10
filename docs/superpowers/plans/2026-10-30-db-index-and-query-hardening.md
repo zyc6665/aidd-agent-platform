@@ -13,8 +13,8 @@
 
 分三层，互不耦合：
 
-- **索引层**（`backend/app/models/*.py` 的 `Index(...)` + 一个新迁移）：只加/删索引与约束，不改任何 SQL 语义。生产走 `CONCURRENTLY`，SQLite 走普通建索引（方言分支）。
-- **查询层**（`backend/app/services/*.py`、`backend/app/api/v1/*.py`）：把「索引用不上」的写法改成「索引用得上」，结果集与返回结构不变。
+- **索引层**（`apps/api/app/models/*.py` 的 `Index(...)` + 一个新迁移）：只加/删索引与约束，不改任何 SQL 语义。生产走 `CONCURRENTLY`，SQLite 走普通建索引（方言分支）。
+- **查询层**（`apps/api/app/services/*.py`、`apps/api/app/api/v1/*.py`）：把「索引用不上」的写法改成「索引用得上」，结果集与返回结构不变。
 - **规范层**（`docs/08-开发与工程/20-数据库索引与查询规范.md`）：把判断依据写成团队可执行的条目，避免下一个人再引入同类写法。
 
 ## Tech Stack
@@ -70,13 +70,13 @@ SQLAlchemy 2.0 async / Alembic / PostgreSQL 16（生产）/ SQLite（开发与�
 
 ### 二、查询层（本 PR 实施的三处等价改写）
 
-1. `backend/app/api/v1/results.py:209`：`ORDER BY finished_at DESC NULLS LAST` 与索引方向冲突
+1. `apps/api/app/api/v1/results.py:209`：`ORDER BY finished_at DESC NULLS LAST` 与索引方向冲突
    （ASC 索引反扫得到 `NULLS FIRST`）。改为 `finished_at IS NOT NULL` 条件下按 `finished_at DESC` 排序，
    语义等价（终态任务必有 finished_at；历史脏数据单独兜底到末尾）。
-2. `backend/app/services/task_views.py:262-269`：8 列 `ilike('%kw%')` + 两表 outer join。
+2. `apps/api/app/services/task_views.py:262-269`：8 列 `ilike('%kw%')` + 两表 outer join。
    改为「`name` 走前缀/子串 LIKE + `id` 精确匹配」优先，`error_message`/`progress_message`
    这类长文本移出关键字搜索（它们由日志检索承担）；保留 join 但不再参与 OR 展开。
-3. `backend/app/execution/records.py:278-281`：`outerjoin(Task, Task.id == request_snapshot["task_id"].as_string())`
+3. `apps/api/app/execution/records.py:278-281`：`outerjoin(Task, Task.id == request_snapshot["task_id"].as_string())`
    JSON 提取进 JOIN 条件。加真列 `execution_records.task_id`（回填自 `request_snapshot`），
    改按真列 join，并加索引。
 

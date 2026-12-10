@@ -7,7 +7,7 @@ import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT_PATH = PROJECT_ROOT / "backend/scripts/collect_at003_platform_evidence.py"
+SCRIPT_PATH = PROJECT_ROOT / "apps/api/scripts/collect_at003_platform_evidence.py"
 
 
 def _load_script_module():

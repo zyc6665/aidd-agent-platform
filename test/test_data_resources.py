@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool, StaticPool
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_ROOT = PROJECT_ROOT / "backend"
+BACKEND_ROOT = PROJECT_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -940,7 +940,7 @@ async def test_dm8_async_session_adapter_resource_round_trip(tmp_path: Path) -> 
 
 def _run_alembic(args: list[str], *, env: dict[str, str]):
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", "../alembic.ini", *args],
+        [sys.executable, "-m", "alembic", "-c", "../../alembic.ini", *args],
         cwd=BACKEND_ROOT,
         env=env,
         capture_output=True,

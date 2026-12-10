@@ -32,9 +32,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # 扫描范围
 # ---------------------------------------------------------------------------
 SCAN_DIRS = [
-    "backend/app",
-    "backend/alembic",
-    "frontend/src",
+    "apps/api/app",
+    "apps/api/alembic",
+    "apps/web/src",
     "deploy",
     "scripts",
     "example",
