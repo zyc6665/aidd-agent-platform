@@ -22,6 +22,8 @@
 
 | 目录 | 内容 | 归属 |
 |---|---|---|
+| `packages/contracts/` | OpenAPI 快照、前端枚举 codegen | **契约层**（P1/P4），改生成器前先跑守护测试 |
+| `packages/tool-catalog/` | 平台工具目录 `catalog.yaml`（slug/展示名/时限） | **契约区**（P1），改完必须同步 `apps/api/app/data/tool_catalog.yaml` |
 | `apps/api/app/api/v1/` | 路由模块，API 入口 | 按域分（D1–D8，主责 P2） |
 | `apps/api/app/services/` | 业务服务模块，**绝大多数业务逻辑在这里** | 按域分（主责 P2；`platform_tool_seeding.py` 等契约区归 P1） |
 | `apps/api/app/tasks/`、`execution/`、`worker/`、`gpu/` | 任务状态机、执行器、Celery、卡位调度 | **L1 执行调度**（P1，红区） |

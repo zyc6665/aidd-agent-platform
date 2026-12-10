@@ -1,6 +1,6 @@
 // AUTO-GENERATED FILE — DO NOT EDIT BY HAND.
 // Source: apps/api/app/common/enums.py
-// Regenerate: python scripts/gen_frontend_enums.py
+// Regenerate: python packages/contracts/scripts/generate_enums.py
 /* eslint-disable */
 
 export const PROJECT_STATUS = ["draft", "active", "completed", "archived", "frozen", "paused"] as const

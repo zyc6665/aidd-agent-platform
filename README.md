@@ -10,7 +10,7 @@
 
 ## 1. 当前状态
 
-P1 种子仓已就绪：平台基线取交付仓最新 `main`，智能体工作台已移植，迁移单头 `20261210_01`。P2 已完成目录重排：`apps/api`（服务端）、`apps/web`（前端），`test/` 保留在仓库根目录承担跨端契约测试。
+P1 种子仓已就绪：平台基线取交付仓最新 `main`，智能体工作台已移植，迁移单头 `20261210_01`。P2 已完成目录重排：`apps/api`（服务端）、`apps/web`（前端），`test/` 保留在仓库根目录承担跨端契约测试；契约与工具目录已抽到 `packages/`。
 
 ## 2. 目录
 
@@ -32,6 +32,9 @@ apps/
     src/views/agent/ 智能体工作台页面
     src/views/      其余业务页面
 test/               平台测试（后端 pytest + 跨端契约测试）
+packages/
+  contracts/        接口契约：OpenAPI 快照 + 前端枚举 codegen
+  tool-catalog/     平台工具目录（catalog.yaml 单一真源 + 镜像副本同步）
 deploy/             compose、K8s 与模型镜像资产（模型镜像后续可外置）
 docs/               方案、差异清单与平台文档
 example/            Tool Package v2 样例

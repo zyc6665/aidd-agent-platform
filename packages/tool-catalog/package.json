@@ -1,0 +1,15 @@
+{
+  "name": "@aidd/tool-catalog",
+  "private": true,
+  "version": "0.0.0",
+  "description": "先声智能体平台的工具目录（YAML 单一真源 + 后端镜像副本同步）",
+  "type": "module",
+  "files": [
+    "catalog.yaml",
+    "scripts"
+  ],
+  "scripts": {
+    "sync": "python scripts/sync_catalog.py",
+    "check": "python scripts/sync_catalog.py --check"
+  }
+}

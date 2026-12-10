@@ -59,6 +59,7 @@ import sqlalchemy as sa
 
 from app.common.time import utcnow
 from app.config import settings
+from app.services.tool_catalog import catalog_entries
 
 logger = logging.getLogger(__name__)
 
@@ -66,43 +67,25 @@ logger = logging.getLogger(__name__)
 # 迁移文件目录：apps/api/app/services/ -> parents[2] == backend
 _VERSIONS_DIR = Path(__file__).resolve().parents[2] / "alembic" / "versions"
 
-# 需幂等补齐的平台必备工具 slug（按顺序落库）。刻意不含 perf_tool：那是
-# scripts/perf_seed.py 造的压测专用工具，不属于平台必备集合。
-REQUIRED_TOOL_SLUGS = (
-    "lvpocket-pocket-prediction",
-    "molp-pc-property-prediction",
-    "msign-affinity-prediction",
-    "pocket2mol-pocket-ligand-generation",
-    "autodock-vina-docking",
-    "boltz2-structure-prediction",
-    "boltz2-affinity-prediction",
-    "therapainter-peptide-prediction",
-    "gromacs-md",
-    "gmx-mmpbsa",
-)
+# 平台必备工具清单与时限的唯一真源是 ``packages/tool-catalog/catalog.yaml``
+# （P2 抽仓后从本模块移出）；这里只做只读投影，模块级常量保持原名字与形状，
+# 以免迁移脚本与既有测试改 import。
+#
+# 刻意不含 perf_tool：那是 scripts/perf_seed.py 造的压测专用工具，不属于平台必备集合。
+_CATALOG = catalog_entries()
 
-# 每个平台工具的单次执行时限（分钟）。**这是唯一真源**：seeding 与迁移
-# ``20261112_01_tool_timeouts`` 都从这里取值，改时限只改这一处。
+#: 需幂等补齐的平台必备工具 slug（按目录顺序落库）。
+REQUIRED_TOOL_SLUGS = tuple(entry.slug for entry in _CATALOG)
+
+#: 每个平台工具的单次执行时限（分钟）。seeding 与迁移 ``20261112_01_tool_timeouts``
+#: 都从这里取值，改时限只改 ``catalog.yaml`` 的一行。
 #
 # 为什么不再统一 60 分钟：GPU 生成/模拟类任务的耗时与「生成多少分子」「跑多少纳秒」
 # 直接成正比，60 分钟只够跑 20 来个分子（实测 Pocket2Mol 每分子约 30-40 秒），
 # 提交 100 个必然在 1 小时处被 K8s 的 activeDeadlineSeconds 杀掉——任务本身没出错，
 # 却报「Kubernetes Job 执行超时」。时限过短和算错一样有害：它把「慢」变成「失败」。
 TOOL_TIMEOUT_MINUTES: dict[str, int] = {
-    # 分子生成：Pocket2Mol 逐分子串行采样，100 分子实测需要 40 分钟以上。
-    "pocket2mol-pocket-ligand-generation": 720,
-    # MD：轨迹长度由用户决定，长轨迹跑几小时到几天都正常。
-    "gromacs-md": 4320,
-    "gmx-mmpbsa": 1440,
-    # 结构/亲和力预测：单体 Boltz-2 实测 4-12 分钟，留足大体系的余量。
-    "boltz2-structure-prediction": 360,
-    "boltz2-affinity-prediction": 360,
-    "lvpocket-pocket-prediction": 240,
-    "msign-affinity-prediction": 240,
-    "molp-pc-property-prediction": 240,
-    "therapainter-peptide-prediction": 240,
-    # 虚拟筛选：对接是 CPU 任务，分子数上千时要几十分钟。
-    "autodock-vina-docking": 240,
+    entry.slug: entry.timeout_minutes for entry in _CATALOG
 }
 
 DEFAULT_TOOL_TIMEOUT_MINUTES = 60

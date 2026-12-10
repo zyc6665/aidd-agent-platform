@@ -1,0 +1,15 @@
+{
+  "name": "@aidd/contracts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "先声智能体平台的后端契约层：OpenAPI 快照与前端枚举 codegen",
+  "type": "module",
+  "files": [
+    "openapi.json",
+    "scripts"
+  ],
+  "scripts": {
+    "enums": "python scripts/generate_enums.py",
+    "openapi": "python scripts/export_openapi.py"
+  }
+}

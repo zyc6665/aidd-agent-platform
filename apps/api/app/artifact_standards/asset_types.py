@@ -8,7 +8,7 @@
 - 模型层 CHECK 约束（``app.models.artifacts``）从这里取 SQL 片段；
 - Pydantic 入口校验（``app.schemas.artifacts``）从这里取集合；
 - Alembic 迁移 ``20261030_07`` 从这里取列表与历史归一名；
-- 前端枚举生成器 ``scripts/gen_frontend_enums.py`` 从这里生成 TS 常量。
+- 前端枚举生成器 ``packages/contracts/scripts/generate_enums.py`` 从这里生成 TS 常量。
 
 为什么不放进 ``app/common/enums.py``：``app/common/enums.py`` 里曾有一个供前端
 ArtifactRenderer 选渲染组件的「渲染分类」枚举（含 ``pocket_result``/``file`` 等历史

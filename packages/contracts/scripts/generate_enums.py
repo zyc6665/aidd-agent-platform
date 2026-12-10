@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# scripts/gen_frontend_enums.py
+# packages/contracts/scripts/generate_enums.py
 """从后端单一枚举源生成前端 TypeScript 枚举常量（计划 §3.2）。
 
 数据来源是 ``apps/api/app/common/enums.py`` 里的枚举类 —— 这里用 ``import`` 读取
@@ -13,9 +13,9 @@
 
 用法::
 
-    python scripts/gen_frontend_enums.py                 # 写入默认位置
-    python scripts/gen_frontend_enums.py --output /tmp/x # 写到别处（守护测试用）
-    python scripts/gen_frontend_enums.py --check         # 只校验，不写盘
+    python packages/contracts/scripts/generate_enums.py                 # 写入默认位置
+    python packages/contracts/scripts/generate_enums.py --output /tmp/x # 写到别处（守护测试用）
+    python packages/contracts/scripts/generate_enums.py --check         # 只校验，不写盘
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import json
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_ROOT = REPO_ROOT / "apps" / "api"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
@@ -52,7 +52,7 @@ DEFAULT_OUTPUT = REPO_ROOT / "apps" / "web" / "src" / "types" / "enums.generated
 _HEADER = """\
 // AUTO-GENERATED FILE — DO NOT EDIT BY HAND.
 // Source: apps/api/app/common/enums.py
-// Regenerate: python scripts/gen_frontend_enums.py
+// Regenerate: python packages/contracts/scripts/generate_enums.py
 /* eslint-disable */
 """
 

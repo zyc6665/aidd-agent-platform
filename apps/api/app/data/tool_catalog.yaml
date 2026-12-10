@@ -1,0 +1,62 @@
+# 平台工具目录（单一真源）
+#
+# 这是平台必备工具清单的唯一手写真源：顺序即 seeding 落库顺序，
+# timeout_minutes 即工具单次执行时限（分钟），name 供前端/文档展示。
+# 工具 manifest（镜像、参数 schema、版本）仍由 alembic 迁移定义，
+# 本文件不复制 manifest，避免两处漂移。
+#
+# 改完必须同步生成后端镜像内的副本：
+#   python packages/tool-catalog/scripts/sync_catalog.py
+# 守护测试 test/test_tool_catalog_parity.py 会检查副本是否过期。
+version: 1
+tools:
+- slug: lvpocket-pocket-prediction
+  name: LVpocket 口袋预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 240
+- slug: molp-pc-property-prediction
+  name: MolP-PC 分子性质预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 240
+- slug: msign-affinity-prediction
+  name: MSIGN 蛋白-配体亲和力预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 240
+- slug: pocket2mol-pocket-ligand-generation
+  name: Pocket2Mol 口袋分子生成
+  category: model
+  gpu_required: true
+  timeout_minutes: 720
+- slug: autodock-vina-docking
+  name: AutoDock Vina 分子对接
+  category: model
+  gpu_required: false
+  timeout_minutes: 240
+- slug: boltz2-structure-prediction
+  name: Boltz-2 蛋白结构预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 360
+- slug: boltz2-affinity-prediction
+  name: Boltz-2 结合亲和力预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 360
+- slug: therapainter-peptide-prediction
+  name: TheraPainter 多肽活性与毒性预测
+  category: model
+  gpu_required: true
+  timeout_minutes: 240
+- slug: gromacs-md
+  name: GROMACS 分子动力学模拟
+  category: model
+  gpu_required: true
+  timeout_minutes: 4320
+- slug: gmx-mmpbsa
+  name: gmx_MMPBSA 结合自由能评估
+  category: model
+  gpu_required: false
+  timeout_minutes: 1440

@@ -5,7 +5,7 @@
 Pydantic schema、ORM 模型与前端 ``.d.ts`` 三处各写一份。每组提供两样东西：
 
 * 一个 ``enum.Enum`` 子类（**全大写**名字，如 ``PROJECT_STATUS``），带
-  ``values()`` 类方法，供 ``scripts/gen_frontend_enums.py`` 直接 import 迭代；
+  ``values()`` 类方法，供 ``packages/contracts/scripts/generate_enums.py`` 直接 import 迭代；
 * 一个 ``typing.Literal`` 类型别名（CamelCase 名字，如 ``ProjectStatus``），
   供 schema 的 ``status: ProjectStatus`` 注解使用。
 
@@ -85,7 +85,7 @@ class TASK_STATUS(_StringEnum):
 
     历史沿革：本类原先定义在 ``app/models/tasks.py``，只有前端枚举 codegen
     之外的地方用它，导致 ``TaskStatus`` 扩成八态时无人拦截前端硬编码数组。
-    迁到本模块后由 ``scripts/gen_frontend_enums.py`` 生成前端常量，
+    迁到本模块后由 ``packages/contracts/scripts/generate_enums.py`` 生成前端常量，
     ``test/test_frontend_enum_parity.py`` 即可守护。``app.models.tasks`` 仍以
     同名 re-export，老的 ``from app.models.tasks import TaskStatus`` 不变。
     """
@@ -102,7 +102,7 @@ class TASK_STATUS(_StringEnum):
 
 #: 数据资产根类型（Task 5 §7.1）。取值真源是
 #: ``app.artifact_standards.asset_types.ASSET_ARTIFACT_TYPES``——这里用函数式 API
-#: **派生**出 ``_StringEnum`` 供 ``scripts/gen_frontend_enums.py`` 迭代，避免在前端
+#: **派生**出 ``_StringEnum`` 供 ``packages/contracts/scripts/generate_enums.py`` 迭代，避免在前端
 #: 再手抄一份 8 值清单。成员名由取值大写生成（如 ``COMPOUND_SET``）。
 ASSET_ARTIFACT_TYPE = _StringEnum(
     "ASSET_ARTIFACT_TYPE",
