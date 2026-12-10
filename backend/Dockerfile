@@ -37,7 +37,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ========== 生产依赖构建阶段 ==========
 FROM builder-base AS builder-prod
 
-# 只编译生产依赖；pytest/flake8/flower/watchfiles/pypdf 等开发 wheel 不进入此层
+# 只编译生产依赖；pytest/flake8/flower/pypdf 等开发 wheel 不进入此层。
+# watchfiles 不在此列：它是 uvicorn[standard] 的生产传递依赖，会随 requirements.txt 一起编译。
 COPY requirements.txt ./
 RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
 

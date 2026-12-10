@@ -16,8 +16,13 @@ ENV/
 .venv
 
 # 备份文件与一次性调试脚本（防止误打进生产镜像）
-# **/*.bak* 同时覆盖根目录与子目录（如 app/db_secret.bak1）
-**/*.bak*
+# 逐类列举而非用 **/*.bak*：宽通配会把 app/.bakery.py 这类正常模块一起排除。
+# 根目录与子目录都要覆盖（如 app/db_secret.bak1、backend/api.bak.sql）；
+# .env.bak-* 由下方的 .env.* 规则覆盖。
+**/*.bak
+**/*.bak[0-9]*
+**/*.bak-*
+**/*.bak.*
 _*.py
 
 # 本地中间件脚本生成的凭据文件（scripts/dev_middleware_up.sh 写入 backend/.tmp_mw.env）
