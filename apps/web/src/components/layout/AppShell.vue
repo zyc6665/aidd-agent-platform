@@ -6,7 +6,7 @@
     <!-- 移动端顶栏（仅窄屏显示）：品牌 + 抽屉开关 -->
     <header class="mobile-topbar">
       <router-link to="/workspace" class="mobile-brand" :aria-label="t('nav.home')">
-        <img src="@/assets/logo.svg" :alt="PLATFORM_NAME" class="brand-logo" />
+        <img src="@/assets/logo.png" :alt="PLATFORM_NAME" class="brand-logo" />
         <span class="mobile-brand-text">{{ PLATFORM_SHORT_NAME }}</span>
       </router-link>
       <button
@@ -27,7 +27,7 @@
       <!-- Logo 区 -->
       <div class="sidebar-brand">
         <router-link to="/workspace" class="brand-link" :aria-label="t('nav.home')">
-          <img src="@/assets/logo.svg" :alt="PLATFORM_NAME" class="brand-logo" />
+          <img src="@/assets/logo.png" :alt="PLATFORM_NAME" class="brand-logo" />
           <span v-if="!collapsed" class="brand-text">{{ PLATFORM_SHORT_NAME }}</span>
         </router-link>
         <button
@@ -435,8 +435,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 }
 
 .brand-logo {
-  width: 24px;
-  height: 24px;
+  width: 30px;
+  height: 30px;
   flex-shrink: 0;
   border-radius: @border-radius-sm;
 }

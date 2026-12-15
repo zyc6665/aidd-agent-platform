@@ -68,3 +68,7 @@ minio==7.2.3
 
 # GPU monitoring (optional)
 # pynvml==11.5.0
+
+# MCP client（智能体工作台接入外部 MCP server，app/agent/mcp.py）
+# mcp 2.x 重构了 FastMCP API，服务端代码按 1.x 编写，必须钉 <2
+mcp>=1.23,<2

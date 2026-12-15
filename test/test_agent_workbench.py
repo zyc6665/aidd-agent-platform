@@ -4158,11 +4158,11 @@ async def test_send_message_assigns_strictly_increasing_timestamps_and_preserves
 
 @pytest.mark.asyncio
 async def test_prompt_context_254k_budget_and_brand_name():
-    assert plan_mod.PLATFORM_BRAND_NAME == "先声药业 AI 药物研发平台"
+    assert plan_mod.PLATFORM_BRAND_NAME == "AiPhaMedX AI 药物研发平台"
     assert plan_mod.MAX_PROMPT_CONTEXT_CHARS == 254_000
-    assert "先声药业 AI 药物研发平台" in plan_mod.SYSTEM_PROMPT
-    assert "先声药业 AI 药物研发平台" in plan_mod.CHAT_SYSTEM_PROMPT
-    assert "先声药业 AI 药物研发平台" in plan_mod.SUMMARY_SYSTEM_PROMPT
+    assert "AiPhaMedX AI 药物研发平台" in plan_mod.SYSTEM_PROMPT
+    assert "AiPhaMedX AI 药物研发平台" in plan_mod.CHAT_SYSTEM_PROMPT
+    assert "AiPhaMedX AI 药物研发平台" in plan_mod.SUMMARY_SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.CHAT_SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.SUMMARY_SYSTEM_PROMPT
@@ -4198,7 +4198,7 @@ async def test_prompt_context_254k_budget_and_brand_name():
     }
     messages = plan_mod.build_prompt(ctx, "对 RIPK1 跑全流程")
     user_blob = messages[-1]["content"]
-    assert "先声药业 AI 药物研发平台" in messages[0]["content"]
+    assert "AiPhaMedX AI 药物研发平台" in messages[0]["content"]
     assert "RIPK1-kinase" in user_blob
     assert "prot-2" in user_blob
     assert "art-ripk1" in user_blob
@@ -6156,10 +6156,55 @@ async def test_chat_stream_events_sse_error_frame_classification(monkeypatch):
         monkeypatch,
         ['data: {"error":{"message":"upstream gateway timeout"}}'],
     )
+    monkeypatch.setattr(llm_mod, "_backoff_delay", lambda attempt: 0.0)
+    # timeout 属瞬时故障：重试耗尽后仍以 RuntimeError 家族收口，且不误判为 tools 不支持。
+    with pytest.raises(RuntimeError) as excinfo:
+        async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}]):
+            pass
+    assert "LLM 流式返回瞬时错误" in str(excinfo.value)
+
+    _patch_llm_lines(
+        monkeypatch,
+        ['data: {"error":{"message":"invalid api key"}}'],
+    )
     with pytest.raises(RuntimeError) as excinfo:
         async for _event in llm_mod.chat_stream_events([{"role": "user", "content": "hi"}]):
             pass
     assert "LLM 流式返回错误" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_events_retry_emits_stream_reset_and_recovers(monkeypatch):
+    monkeypatch.setenv("AGENT_LLM_RETRIES", "1")
+    monkeypatch.setattr(llm_mod, "_backoff_delay", lambda attempt: 0.0)
+    attempts = iter([
+        [
+            'data: {"choices":[{"delta":{"content":"半截"}}]}',
+            'data: {"error":{"message":"upstream overloaded, please try again"}}',
+        ],
+        [
+            'data: {"choices":[{"delta":{"content":"完整回复"}}]}',
+            "data: [DONE]",
+        ],
+    ])
+
+    class _Client(_FakeAsyncClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._lines = next(attempts)
+
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _Client)
+    events = [
+        event
+        async for event in llm_mod.chat_stream_events(
+            [{"role": "user", "content": "你好"}], model="group/workbuddy"
+        )
+    ]
+    assert events == [
+        {"type": "content", "text": "半截"},
+        {"type": "stream_reset"},
+        {"type": "content", "text": "完整回复"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -7004,3 +7049,45 @@ async def test_advance_once_marks_step_failed_when_submit_step_raises(
     assert saved_plan["status"] == "failed"
     assert saved_step["status"] == "failed"
     assert "unexpected fallback crash" in saved_step["error"]
+
+
+def test_mcp_config_parsing(monkeypatch):
+    from app.agent import mcp as mcp_mod
+
+    monkeypatch.setenv("AGENT_MCP_SERVERS", '[{"name":"rdkit","url":"http://x/mcp","enabled":true},{"name":"off","url":"http://y/mcp","enabled":false}]')
+    assert mcp_mod.mcp_server_configs() == [{"name": "rdkit", "url": "http://x/mcp"}]
+
+    monkeypatch.setenv("AGENT_MCP_SERVERS", "not-json")
+    assert mcp_mod.mcp_server_configs() == []
+
+    monkeypatch.setenv("AGENT_MCP_SERVERS", "")
+    assert mcp_mod.mcp_server_configs() == []
+
+
+def test_mcp_tool_name_split():
+    from app.agent import mcp as mcp_mod
+
+    assert mcp_mod.is_mcp_tool("mcp_rdkit__MolWt")
+    assert not mcp_mod.is_mcp_tool("get_task_detail")
+    assert mcp_mod.split_tool_name("mcp_rdkit__MolWt") == ("rdkit", "MolWt")
+    assert mcp_mod.split_tool_name("mcp_broken") is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_degrades_on_dead_server(monkeypatch):
+    from app.agent import mcp as mcp_mod
+
+    monkeypatch.setenv("AGENT_MCP_SERVERS", '[{"name":"rdkit","url":"http://127.0.0.1:1/mcp"}]')
+    mcp_mod._cache.update({"schemas": None, "fetched_at": 0.0})
+    schemas = await mcp_mod.list_tool_schemas()
+    assert schemas == []  # server 掉线不抛异常，静默降级
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_unknown_server_returns_error(monkeypatch):
+    from app.agent import mcp as mcp_mod
+
+    monkeypatch.setenv("AGENT_MCP_SERVERS", "")
+    mcp_mod._cache.update({"schemas": [], "fetched_at": float("inf"), "urls": {}})
+    result = await mcp_mod.call_tool("mcp_rdkit__MolWt", '{"smiles":"CCO"}')
+    assert "error" in result

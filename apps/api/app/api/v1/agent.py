@@ -1324,6 +1324,13 @@ async def _process_message_turn(
                 ):
                     if cancel_event.is_set():
                         break
+                    if event.get("type") == "stream_reset":
+                        # llm 层流中断后整轮重发：回退本轮正文/思考与解析器状态。
+                        content = ""
+                        reasoning_text = ""
+                        parser = plan_mod.StreamModeParser()
+                        await _flush()
+                        continue
                     if event.get("type") == "reasoning":
                         reasoning_text += event.get("text") or ""
                     else:

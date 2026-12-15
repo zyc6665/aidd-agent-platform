@@ -2032,6 +2032,12 @@ async def generate_plan_summary(
     last_flush = 0.0
     try:
         async for event in llm.chat_stream_events(prompt, model=model_id):
+            if event["type"] == "stream_reset":
+                # llm 层流中断后整轮重发：回退本轮累积，快照式写回不会产生重复正文。
+                content = ""
+                reasoning = ""
+                parser = StreamModeParser()
+                continue
             if event["type"] == "reasoning":
                 reasoning += event["text"]
             else:

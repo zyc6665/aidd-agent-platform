@@ -21,7 +21,7 @@ from typing import Any
 from app.agent.context import classify_stage
 
 MAX_STEPS = 6
-PLATFORM_BRAND_NAME = "先声药业 AI 药物研发平台"
+PLATFORM_BRAND_NAME = "AiPhaMedX AI 药物研发平台"
 MAX_PROMPT_CONTEXT_CHARS = 254_000
 
 # 平台里跑药物发现主流程常用的四个默认工具；只在模型未给出可用计划时兜底。
