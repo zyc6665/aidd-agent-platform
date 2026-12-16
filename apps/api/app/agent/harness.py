@@ -266,6 +266,8 @@ async def run_agent_turn(
                     round_content = ""
                     round_tool_calls = []
                     reasoning_buf = reasoning_buf[:_reasoning_mark]
+                    # 立即把回退后的快照推给消费方，避免重试退避期间前端残留旧的半截正文。
+                    await _emit(round_content)
                     continue
                 if ev_type == "reasoning":
                     reasoning_buf += str(event.get("text") or "")

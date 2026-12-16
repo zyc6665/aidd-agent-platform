@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 MCP_TOOL_PREFIX = "mcp_"
 _LIST_CACHE_TTL_SECONDS = float(os.getenv("AGENT_MCP_LIST_TTL_SECONDS", "60"))
+_LIST_TIMEOUT_SECONDS = float(os.getenv("AGENT_MCP_LIST_TIMEOUT_SECONDS", "10"))
 _CALL_TIMEOUT_SECONDS = float(os.getenv("AGENT_MCP_CALL_TIMEOUT_SECONDS", "30"))
 _MAX_OUTPUT_CHARS = 16000  # 与 tools.py 的工具输出截断预算一致
 
@@ -83,18 +85,31 @@ async def _fetch_servers(servers: list[dict[str, str]]) -> tuple[list[dict[str, 
 
     schemas: list[dict[str, Any]] = []
     url_by_server: dict[str, str] = {}
+
+    async def _list_one(target: dict[str, str]) -> list[Any]:
+        async with streamablehttp_client(target["url"]) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return (await session.list_tools()).tools
+
     for cfg in servers:
         try:
-            async with streamablehttp_client(cfg["url"]) as (read, write, _):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    tools = (await session.list_tools()).tools
-                    for tool in tools:
-                        schemas.append(_schema_from_mcp_tool(cfg["name"], tool))
-                    url_by_server[cfg["name"]] = cfg["url"]
-                    logger.info("MCP server %s: %d 个工具接入", cfg["name"], len(tools))
+            # 整体超时：server 接受连接但不回 list_tools 时直接跳过，避免阻塞整轮对话。
+            tools = await asyncio.wait_for(_list_one(cfg), timeout=_LIST_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "MCP server %s 工具列表拉取超时（%.0fs，降级跳过）",
+                cfg["name"],
+                _LIST_TIMEOUT_SECONDS,
+            )
+            continue
         except Exception as exc:  # noqa: BLE001 - server 掉线只影响本 server 的工具
             logger.warning("MCP server %s 连接失败（降级跳过）: %s", cfg["name"], str(exc)[:160])
+            continue
+        for tool in tools:
+            schemas.append(_schema_from_mcp_tool(cfg["name"], tool))
+        url_by_server[cfg["name"]] = cfg["url"]
+        logger.info("MCP server %s: %d 个工具接入", cfg["name"], len(tools))
     return schemas, url_by_server
 
 
