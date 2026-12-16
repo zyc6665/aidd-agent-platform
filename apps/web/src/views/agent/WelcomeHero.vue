@@ -10,7 +10,7 @@
     </div>
 
     <h1 class="welcome-hero__title">
-      先声药业 <span class="welcome-hero__title-accent">AIDD 科研智能体</span>
+      AIPhaMedX <span class="welcome-hero__title-accent">AIDD 科研智能体</span>
     </h1>
     <p class="welcome-hero__desc">
       从靶点与蛋白结构出发，规划并执行分子生成、虚拟筛选与性质预测。
