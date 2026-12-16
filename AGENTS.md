@@ -269,10 +269,10 @@ echo "最新main: $(git log -1 --format='%h %s' origin/main)"
 ## 10. 文档治理
 
 - 索引在 [docs/README.md](docs/README.md)（§0.1 编号规则、§0.2 交付文档八类汇总与交付打包建议、§10 治理规则）。
-- 交付文档按八类分子目录：`docs/01-需求/` `02-架构/` `03-接口/` `04-测试/` `05-部署/` `06-运维/` `07-验收/` `08-开发与工程/`；`docs/` 根只留 `README.md`。内部记录放 `docs/internal/`，一次性记录放 `docs/archive/`（**只读，不要改**）。
+- 交付文档按八类分子目录：`docs/01-需求/` `02-架构/` `03-接口/` `04-测试/` `05-部署/` `06-运维/` `07-验收/` `08-开发与工程/`；`docs/` 根只留 `README.md`。内部记录放 `docs/internal/`；一次性记录（审计快照、环境清点等）已随本轮品牌独立化清理移除，不再单列 `docs/archive/`。
 - 新增文档取全局最大号 +1（当前 `31`），命名 `NN-中文标题.md`。
 - 改完必须过 `python scripts/check_doc_links.py`，并同步 `docs/README.md` 与 `docs/02-架构/00-项目总览与研发流程总纲.md` 里的份数。
-- `docs/superpowers/specs/2026-10-30-enterprise-ldap-auth-design.md` 被后端代码注释直接引用，**不可移动或改名**。
+- 原 `docs/superpowers/`（实施计划/设计稿）已随本轮清理移除；如需引用历史设计，请从 git 历史检索。
 
 ---
 

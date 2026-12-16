@@ -120,7 +120,7 @@ def main() -> int:
     for rel, lineno, target in broken:
         print(f"  {rel}:{lineno}  ->  {target}")
     print()
-    print("修法: 改链接或补文件。若目标文件已归档到 docs/archive-upstream/，请更新路径。")
+    print("修法: 改链接或补文件；若目标文件已随清理移除，请修正或删除该引用。")
     print("结果: FAILED")
     return 1
 
