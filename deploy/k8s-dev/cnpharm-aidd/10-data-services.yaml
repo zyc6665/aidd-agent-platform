@@ -1,4 +1,4 @@
-# 中国医药 AIDD 平台 —— 本地开发环境数据服务（PostgreSQL / Redis / MinIO）
+# AIPhaMedX AIDD 平台 —— 本地开发环境数据服务（PostgreSQL / Redis / MinIO）
 #
 # 依赖：先执行 00-namespace.yaml；再创建凭据 Secret（不入库，见 README）
 #   kubectl -n cnpharm-aidd create secret generic cnpharm-aidd-credentials \

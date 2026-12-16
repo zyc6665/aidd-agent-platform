@@ -33,4 +33,4 @@ metadata:
   name: aidd-agent-low
 value: 1000
 globalDefault: false
-description: 先声智能体平台后台任务，低于中国医药交付线
+description: AIPhaMedX 智能体平台后台任务，低于中国医药交付线

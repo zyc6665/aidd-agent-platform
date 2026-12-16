@@ -1,4 +1,4 @@
-# CODEOWNERS — 中国医药 AIDD 平台交付仓库
+# CODEOWNERS — AIPhaMedX AIDD 平台交付仓库
 # 语法同 .gitignore：后匹配的规则覆盖先匹配的，越具体的规则要写在越后面。
 # 生效前提：仓库 Settings → Branches → main 保护中勾选 "Require review from Code Owners"。
 #
