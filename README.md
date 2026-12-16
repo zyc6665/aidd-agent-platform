@@ -1,6 +1,6 @@
-# 先声智能体平台（AIDD Agent Platform）
+# AIPhaMedX 智能体平台（AIDD Agent Platform）
 
-面向先声药业的 AIDD 智能体平台独立仓：在通用 AIDD 平台能力之上，提供「结构 → 口袋 → 分子生成 → ADMET」的 LLM 智能体工作台，并保留工具任务、工作流、项目/数据资产等平台底座。
+面向药物研发团队的 AIDD 智能体平台独立仓：在通用 AIDD 平台能力之上，提供「结构 → 口袋 → 分子生成 → ADMET」的 LLM 智能体工作台，并保留工具任务、工作流、项目/数据资产等平台底座。
 
 本仓从中国医药交付仓 [`zyc6665/cnpharm-aidd`](https://github.com/zyc6665/cnpharm-aidd) 的 `main@560e965a` 抽出，再把智能体工作台的 20 个提交移植回来。拆分方案与差异盘点见：
 
