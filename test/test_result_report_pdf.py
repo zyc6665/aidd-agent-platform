@@ -350,7 +350,7 @@ def test_renderer_emits_valid_pdf_with_chinese_text():
     text = "\n".join(page.extract_text() for page in pypdf.PdfReader(_bytes(pdf)).pages)
     # 中文可提取：STSong-Light 是 CID 字体，pypdf 通过 CMap 还原 Unicode。
     assert CN_TASK_NAME in text
-    assert "中国医药 AIDD 平台" in text
+    assert "AIPhaMedX AIDD 平台" in text
     assert REPORT_TEMPLATE_VERSION in text
     assert "best_affinity" in text
     # 追溯包指纹写在页脚。

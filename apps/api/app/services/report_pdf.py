@@ -324,7 +324,7 @@ def _header(canvas_obj: pdf_canvas.Canvas, doc: Any) -> None:
     canvas_obj.saveState()
     canvas_obj.setFont(CJK_FONT_NAME, 7)
     canvas_obj.setFillColor(colors.HexColor("#6b7280"))
-    canvas_obj.drawString(_PAGE_MARGIN, A4[1] - _PAGE_MARGIN + 4, "中国医药 AIDD 平台 · 结果分析报告")
+    canvas_obj.drawString(_PAGE_MARGIN, A4[1] - _PAGE_MARGIN + 4, "AIPhaMedX AIDD 平台 · 结果分析报告")
     canvas_obj.restoreState()
 
 
@@ -464,7 +464,7 @@ def build_result_report_pdf(
     story: list[Any] = []
     story.append(
         Paragraph(
-            escape("中国医药 AIDD 平台"),
+            escape("AIPhaMedX AIDD 平台"),
             _style("platform", fontSize=9, leading=12, textColor=colors.HexColor("#2f6fdb")),
         )
     )
@@ -676,7 +676,7 @@ def build_result_report_pdf(
         topMargin=_PAGE_MARGIN + 8,
         bottomMargin=_PAGE_MARGIN + 14,
         title=f"结果分析报告 {_text(package.get('taskName'), '')}".strip(),
-        author="中国医药 AIDD 平台",
+        author="AIPhaMedX AIDD 平台",
         subject=f"taskId={_text(package.get('taskId'))} template={REPORT_TEMPLATE_VERSION}",
         creator="AIDD platform report renderer",
     )
