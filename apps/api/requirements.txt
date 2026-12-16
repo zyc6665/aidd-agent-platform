@@ -5,7 +5,7 @@ starlette==1.10.0
 # opentelemetry-api 1.46.0 起把该函数改成仅 name 位置、其余 keyword-only，会让每个带 HTTP 的用例
 # 抛 TypeError: get_logger() takes 1 positional argument but 3 ... were given。钉住最后一个兼容版本。
 opentelemetry-api==1.45.3
-uvicorn[standard]==0.27.0
+uvicorn[standard]==0.31.1
 python-multipart==0.0.32
 
 # Database
@@ -28,7 +28,7 @@ email-validator==2.1.0
 jsonschema==4.25.1
 
 # HTTP Client
-httpx==0.26.0
+httpx==0.28.1
 
 # 加密（app/common/secret_crypto.py 的 Fernet 依赖）
 cryptography==50.0.2
@@ -68,3 +68,7 @@ minio==7.2.3
 
 # GPU monitoring (optional)
 # pynvml==11.5.0
+
+# MCP client（智能体工作台接入外部 MCP server，app/agent/mcp.py）
+# mcp 2.x 重构了 FastMCP API，服务端代码按 1.x 编写，必须钉 <2
+mcp>=1.23,<2

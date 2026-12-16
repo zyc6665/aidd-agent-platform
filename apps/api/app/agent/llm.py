@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 from typing import Any, AsyncIterator
 
@@ -29,6 +30,40 @@ DEFAULT_MODEL = "group/workbuddy"
 DEFAULT_MAX_TOKENS = 4096
 # 单次流读取的硬上限：网关完全不发数据时也不能无限挂住会话。
 STREAM_READ_TIMEOUT_SECONDS = 120.0
+# 瞬时故障重试：AGENT_LLM_RETRIES 为额外尝试次数（0 关闭）。只针对
+# 连接错误 / 超时 / 429 / 5xx / 上游「overloaded」这类可恢复故障；
+# 参数错误、鉴权失败、finish_reason 截断等确定性失败不重试。
+_TRANSIENT_STATUS = {408, 409, 425, 429}
+_TRANSIENT_MARKERS = (
+    "overloaded", "rate limit", "too many requests", "temporarily",
+    "unavailable", "try again", "timeout", "timed out", "connection",
+    "reset by peer", "closed", "eof",
+)
+
+
+def _max_retries() -> int:
+    try:
+        return max(0, min(5, int(os.getenv("AGENT_LLM_RETRIES", "2"))))
+    except ValueError:
+        return 2
+
+
+def _backoff_delay(attempt: int) -> float:
+    """指数退避 + 抖动：1s、2s、4s…，封顶 8s。"""
+    return min(1.0 * (2 ** attempt), 8.0) * random.uniform(0.8, 1.2)
+
+
+def _is_retryable_status(code: int) -> bool:
+    return code in _TRANSIENT_STATUS or code >= 500
+
+
+def _is_transient_text(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in _TRANSIENT_MARKERS)
+
+
+class _TransientStreamError(RuntimeError):
+    """上游在流里回报的可恢复错误（overloaded / rate limit 等），触发重试。"""
 
 # 工作台可选的模型清单（与 GET /agent/models 的返回逐字一致）。
 CURATED_MODELS: list[dict[str, Any]] = [
@@ -105,13 +140,13 @@ def _normalize_content_parts(value: Any) -> str:
 
 
 async def chat(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     model: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> str:
-    """调用一次对话补全，返回助手文本。网络/上游错误直接抛出，由调用方降级。"""
+    """调用对话补全，返回助手文本。瞬时故障按退避重试，最终失败仍抛异常。"""
     cfg = llm_settings()
     payload = {
         "model": model or cfg["model"],
@@ -124,17 +159,38 @@ async def chat(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
-        resp = await client.post(
-            f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"LLM 返回空 choices: {str(data)[:300]}")
-    message = choices[0].get("message") or {}
-    return _normalize_content_parts(message.get("content"))
+    retries = _max_retries()
+    for attempt in range(retries + 1):
+        try:
+            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+                resp = await client.post(
+                    f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                # 空 choices 可能是网关过载时的畸形返回，视情况重试。
+                err = RuntimeError(f"LLM 返回空 choices: {str(data)[:300]}")
+                if attempt < retries and _is_transient_text(str(data)):
+                    logger.warning("LLM 空 choices（瞬时），重试 %s/%s", attempt + 1, retries)
+                    await asyncio.sleep(_backoff_delay(attempt))
+                    continue
+                raise err
+            message = choices[0].get("message") or {}
+            return _normalize_content_parts(message.get("content"))
+        except (httpx.TransportError, asyncio.TimeoutError) as exc:
+            if attempt >= retries:
+                raise
+            logger.warning("LLM 调用失败（%s），重试 %s/%s", type(exc).__name__, attempt + 1, retries)
+            await asyncio.sleep(_backoff_delay(attempt))
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            if attempt >= retries or not _is_retryable_status(code):
+                raise
+            logger.warning("LLM HTTP %s，重试 %s/%s", code, attempt + 1, retries)
+            await asyncio.sleep(_backoff_delay(attempt))
+    raise RuntimeError("LLM chat 重试循环异常退出")  # pragma: no cover
 
 
 async def chat_stream(
@@ -359,9 +415,12 @@ async def chat_stream_events(
 
     事件形状：``{"type": "reasoning"|"content", "text": "..."}``。
     传入 ``cancel_event``（``asyncio.Event`` 兼容对象）时，一旦被 set 就尽快退出。
+
+    流中断处理：上游无法从断点续传，所以「续跑」= 整轮重发请求。若中断发生
+    在已流出事件之后，先发 ``{"type": "stream_reset"}`` 通知消费方回退本轮
+    已累积的文本，再重跑，避免正文重复。
     """
     cfg = llm_settings()
-    tool_calls_acc: dict[int, dict[str, Any]] = {}
     payload: dict[str, Any] = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -377,111 +436,146 @@ async def chat_stream_events(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    splitter = _ThinkTagSplitter()
 
     def _cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
 
     if _cancelled():
         return
-    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
-        async with client.stream(
-            "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
-        ) as resp:
-            if tools and getattr(resp, "status_code", None) in (400, 422):
-                body = (await resp.aread()).decode("utf-8", errors="replace")
-                if _looks_like_tool_calling_unsupported(body):
-                    raise ToolCallingUnsupportedError(
-                        f"模型或网关不支持 tools 参数（HTTP {resp.status_code}）: {body[:300]}"
-                    )
-                raise RuntimeError(
-                    f"LLM 请求失败（HTTP {resp.status_code}）: {body[:300]}"
-                )
-            resp.raise_for_status()
-            iterator = resp.aiter_lines().__aiter__()
-            while True:
-                line = await _next_stream_line(
-                    iterator,
-                    cancel_event,
-                    STREAM_READ_TIMEOUT_SECONDS,
-                )
-                if line is _STREAM_END:
-                    break
-                if not line or not line.startswith("data:"):
-                    continue
-                chunk = line[5:].strip()
-                if not chunk:
-                    continue
-                if chunk == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(chunk)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(obj, dict) and obj.get("error"):
-                    err = obj.get("error")
-                    if isinstance(err, dict):
-                        err_text = str(err.get("message") or err.get("code") or err)
-                    else:
-                        err_text = str(err)
-                    if tools and _looks_like_tool_calling_unsupported(err_text):
-                        raise ToolCallingUnsupportedError(
-                            f"模型或网关不支持 tools 参数: {err_text[:300]}"
+    retries = _max_retries()
+    attempt = 0
+    while True:
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        splitter = _ThinkTagSplitter()
+        emitted = False
+        try:
+            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+                async with client.stream(
+                    "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
+                ) as resp:
+                    if tools and getattr(resp, "status_code", None) in (400, 422):
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if _looks_like_tool_calling_unsupported(body):
+                            raise ToolCallingUnsupportedError(
+                                f"模型或网关不支持 tools 参数（HTTP {resp.status_code}）: {body[:300]}"
+                            )
+                        raise RuntimeError(
+                            f"LLM 请求失败（HTTP {resp.status_code}）: {body[:300]}"
                         )
-                    raise RuntimeError(f"LLM 流式返回错误: {err_text[:300]}")
-                choices = obj.get("choices") or []
-                if not choices:
-                    continue
-                finish_reason = str(choices[0].get("finish_reason") or "").strip()
-                if finish_reason:
-                    reason_error = _finish_reason_error(finish_reason)
-                    if reason_error:
-                        # 先把已到达的正文吐给上层，再以异常终止本轮：Harness 会
-                        # 保留已流出的文本并给出真实提示，而不是假装正常结束。
-                        yield {"type": "finish", "reason": finish_reason, "error": reason_error}
-                        raise RuntimeError(reason_error)
-                delta = choices[0].get("delta") or {}
-                for tc in delta.get("tool_calls") or []:
-                    if not isinstance(tc, dict):
-                        continue
-                    idx = int(tc.get("index") or 0)
-                    slot = tool_calls_acc.setdefault(
-                        idx,
-                        {
-                            "id": "",
-                            "type": str(tc.get("type") or "function"),
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if tc.get("id"):
-                        slot["id"] = str(tc["id"])
-                    if tc.get("type"):
-                        slot["type"] = str(tc["type"])
-                    fn = tc.get("function") or {}
-                    if isinstance(fn, dict):
-                        if fn.get("name"):
-                            slot["function"]["name"] += str(fn["name"])
-                        if fn.get("arguments") is not None:
-                            slot["function"]["arguments"] += str(fn["arguments"])
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                reasoning_text = _normalize_content_parts(reasoning)
-                if reasoning_text:
-                    yield {"type": "reasoning", "text": reasoning_text}
-                content = _normalize_content_parts(delta.get("content"))
-                if content:
-                    for kind, text in splitter.feed(content):
-                        if text:
-                            yield {"type": kind, "text": text}
-    if not _cancelled():
-        for kind, text in splitter.finish():
-            if text:
-                yield {"type": kind, "text": text}
-        if tool_calls_acc:
-            ordered = [tool_calls_acc[idx] for idx in sorted(tool_calls_acc)]
-            for pos, item in enumerate(ordered):
-                if not item.get("id"):
-                    item["id"] = f"call_{pos}"
-            yield {"type": "tool_calls", "tool_calls": ordered}
+                    resp.raise_for_status()
+                    iterator = resp.aiter_lines().__aiter__()
+                    while True:
+                        line = await _next_stream_line(
+                            iterator,
+                            cancel_event,
+                            STREAM_READ_TIMEOUT_SECONDS,
+                        )
+                        if line is _STREAM_END:
+                            break
+                        if not line or not line.startswith("data:"):
+                            continue
+                        chunk = line[5:].strip()
+                        if not chunk:
+                            continue
+                        if chunk == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(chunk)
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(obj, dict) and obj.get("error"):
+                            err = obj.get("error")
+                            if isinstance(err, dict):
+                                err_text = str(err.get("message") or err.get("code") or err)
+                            else:
+                                err_text = str(err)
+                            if tools and _looks_like_tool_calling_unsupported(err_text):
+                                raise ToolCallingUnsupportedError(
+                                    f"模型或网关不支持 tools 参数: {err_text[:300]}"
+                                )
+                            if _is_transient_text(err_text):
+                                raise _TransientStreamError(f"LLM 流式返回瞬时错误: {err_text[:300]}")
+                            raise RuntimeError(f"LLM 流式返回错误: {err_text[:300]}")
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        finish_reason = str(choices[0].get("finish_reason") or "").strip()
+                        if finish_reason:
+                            reason_error = _finish_reason_error(finish_reason)
+                            if reason_error:
+                                # 先把已到达的正文吐给上层，再以异常终止本轮：Harness 会
+                                # 保留已流出的文本并给出真实提示，而不是假装正常结束。
+                                emitted = True
+                                yield {"type": "finish", "reason": finish_reason, "error": reason_error}
+                                raise RuntimeError(reason_error)
+                        delta = choices[0].get("delta") or {}
+                        for tc in delta.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx = int(tc.get("index") or 0)
+                            slot = tool_calls_acc.setdefault(
+                                idx,
+                                {
+                                    "id": "",
+                                    "type": str(tc.get("type") or "function"),
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc.get("id"):
+                                slot["id"] = str(tc["id"])
+                            if tc.get("type"):
+                                slot["type"] = str(tc["type"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    slot["function"]["name"] += str(fn["name"])
+                                if fn.get("arguments") is not None:
+                                    slot["function"]["arguments"] += str(fn["arguments"])
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        reasoning_text = _normalize_content_parts(reasoning)
+                        if reasoning_text:
+                            emitted = True
+                            yield {"type": "reasoning", "text": reasoning_text}
+                        content = _normalize_content_parts(delta.get("content"))
+                        if content:
+                            for kind, text in splitter.feed(content):
+                                if text:
+                                    emitted = True
+                                    yield {"type": kind, "text": text}
+            if not _cancelled():
+                for kind, text in splitter.finish():
+                    if text:
+                        emitted = True
+                        yield {"type": kind, "text": text}
+                if tool_calls_acc:
+                    ordered = [tool_calls_acc[idx] for idx in sorted(tool_calls_acc)]
+                    for pos, item in enumerate(ordered):
+                        if not item.get("id"):
+                            item["id"] = f"call_{pos}"
+                    yield {"type": "tool_calls", "tool_calls": ordered}
+        except (httpx.TransportError, asyncio.TimeoutError, _TransientStreamError) as exc:
+            if attempt >= retries or _cancelled():
+                raise
+            attempt += 1
+            if emitted:
+                yield {"type": "stream_reset"}
+            logger.warning(
+                "LLM 流式调用中断（%s: %s），第 %s/%s 次重试",
+                type(exc).__name__, str(exc)[:120], attempt, retries,
+            )
+            await asyncio.sleep(_backoff_delay(attempt - 1))
+            continue
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            if attempt >= retries or _cancelled() or not _is_retryable_status(code):
+                raise
+            attempt += 1
+            if emitted:
+                yield {"type": "stream_reset"}
+            logger.warning("LLM 流式 HTTP %s，第 %s/%s 次重试", code, attempt, retries)
+            await asyncio.sleep(_backoff_delay(attempt - 1))
+            continue
+        break
 
 
 _FENCE_RE = re.compile(r"```[a-zA-Z_0-9-]*\s*(.*?)```", re.S)

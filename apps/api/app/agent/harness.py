@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any
 
-from app.agent import llm, plan as plan_mod, tools as tools_mod
+from app.agent import llm, mcp as mcp_mod, plan as plan_mod, tools as tools_mod
 
 MAX_ROUNDS = 6
 MAX_TOOL_CALLS = 12
@@ -237,8 +237,15 @@ async def run_agent_turn(
             round_idx < MAX_ROUNDS and len(trace_entries) < MAX_TOOL_CALLS
         )
         round_tools = tools_mod.TOOL_SCHEMAS if allow_tools else None
+        if round_tools is not None:
+            # 外部 MCP 工具与平台工具同池供模型选择；server 掉线时返回空、不影响对话。
+            try:
+                round_tools = round_tools + await mcp_mod.list_tool_schemas()
+            except Exception:  # noqa: BLE001 - MCP 层任何异常都不应打断会话
+                pass
         round_content = ""
         round_tool_calls: list[dict[str, Any]] = []
+        _reasoning_mark = len(reasoning_buf)
         last_push_time = time.monotonic()
         last_push_chars = 0
 
@@ -254,6 +261,14 @@ async def run_agent_turn(
                     stopped = True
                     break
                 ev_type = event.get("type")
+                if ev_type == "stream_reset":
+                    # llm 层流中断后整轮重发：回退本轮累积，避免正文重复。
+                    round_content = ""
+                    round_tool_calls = []
+                    reasoning_buf = reasoning_buf[:_reasoning_mark]
+                    # 立即把回退后的快照推给消费方，避免重试退避期间前端残留旧的半截正文。
+                    await _emit(round_content)
+                    continue
                 if ev_type == "reasoning":
                     reasoning_buf += str(event.get("text") or "")
                 elif ev_type == "content":
@@ -349,21 +364,24 @@ async def run_agent_turn(
             await _emit()
 
             t0 = time.monotonic()
-            try:
-                result = await asyncio.wait_for(
-                    tools_mod.execute_tool(tool_ctx, tool_name, raw_args),
-                    timeout=tools_mod.MAX_TOOL_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                # 工具卡死不能拖住整轮对话：转成结构化错误写进 trace，模型
-                # 下一轮可据此缩小查询范围或改用其他工具。
-                result = {
-                    "error": (
-                        f"工具 {tool_name} 执行超时（超过 "
-                        f"{int(tools_mod.MAX_TOOL_TIMEOUT_SECONDS)} 秒），"
-                        "请缩小查询范围或改用其他工具后重试"
+            if mcp_mod.is_mcp_tool(tool_name):
+                result = await mcp_mod.call_tool(tool_name, raw_args)
+            else:
+                try:
+                    result = await asyncio.wait_for(
+                        tools_mod.execute_tool(tool_ctx, tool_name, raw_args),
+                        timeout=tools_mod.MAX_TOOL_TIMEOUT_SECONDS,
                     )
-                }
+                except asyncio.TimeoutError:
+                    # 工具卡死不能拖住整轮对话：转成结构化错误写进 trace，模型
+                    # 下一轮可据此缩小查询范围或改用其他工具。
+                    result = {
+                        "error": (
+                            f"工具 {tool_name} 执行超时（超过 "
+                            f"{int(tools_mod.MAX_TOOL_TIMEOUT_SECONDS)} 秒），"
+                            "请缩小查询范围或改用其他工具后重试"
+                        )
+                    }
             duration_ms = max(1, int((time.monotonic() - t0) * 1000))
 
             failed = bool(
