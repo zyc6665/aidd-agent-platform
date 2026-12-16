@@ -7,7 +7,7 @@
     -->
     <section class="auth-shell__brand" aria-hidden="true">
       <div class="auth-shell__brand-head">
-        <img src="@/assets/logo.png" alt="" class="auth-shell__logo" />
+        <img src="@/assets/logo.svg" alt="" class="auth-shell__logo" />
         <div>
           <p class="auth-shell__eyebrow">{{ PLATFORM_EYEBROW }}</p>
           <h2 class="auth-shell__brand-mark">{{ PLATFORM_NAME }}</h2>
@@ -25,7 +25,7 @@
       </ul>
 
       <p class="auth-shell__notice">
-        本平台部署于AiPhaMedX 私有化环境，全部计算在本地算力节点执行，不产生任何外部网络调用。
+        本平台部署于先声药业内网，全部计算在本地算力节点执行，不产生任何外部网络调用。
       </p>
     </section>
 
@@ -85,7 +85,7 @@
   }
 
   .auth-shell__brand {
-    width: min(680px, 100%);
+    width: min(560px, 100%);
     color: @text-color-primary;
   }
 
@@ -105,12 +105,10 @@
   .auth-shell__brand-mark {
     margin: 0;
     color: @text-primary;
-    /* 校名比原客户名更长，固定 38px 会在 560px 栏宽里折出孤字，改用流式字号。 */
-    font-size: clamp(24px, 2.4vw, 34px);
+    font-size: @font-size-title;
     font-weight: @font-weight-bold;
     line-height: @line-height-tight;
     letter-spacing: 0.01em;
-    text-wrap: balance;
   }
 
   .auth-shell__highlights {
@@ -187,10 +185,6 @@
     font-weight: @font-weight-semibold;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-  }
-
-  .auth-shell__card .auth-shell__eyebrow {
-    text-transform: none;
   }
 
   .auth-shell__title {

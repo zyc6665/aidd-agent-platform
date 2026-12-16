@@ -4,13 +4,13 @@
 
     <div class="welcome-hero__brand">
       <span class="welcome-hero__logo">
-        <img src="@/assets/logo.png" alt="" />
+        <span class="welcome-hero__logo-core"></span>
       </span>
-      <span class="welcome-hero__eyebrow">CHINA PHARMACEUTICAL UNIVERSITY · AIDD INTELLIGENCE</span>
+      <span class="welcome-hero__eyebrow">SIMCERE · AIDD INTELLIGENCE</span>
     </div>
 
     <h1 class="welcome-hero__title">
-      AiPhaMedX <span class="welcome-hero__title-accent">AIDD 科研智能体</span>
+      先声药业 <span class="welcome-hero__title-accent">AIDD 科研智能体</span>
     </h1>
     <p class="welcome-hero__desc">
       从靶点与蛋白结构出发，规划并执行分子生成、虚拟筛选与性质预测。
@@ -187,17 +187,19 @@ const cards = [
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  overflow: hidden;
+  width: 22px;
+  height: 22px;
+  border: 1px solid @accent-color-border;
+  border-radius: 7px;
+  background: linear-gradient(145deg, @accent-color-light, color-mix(in srgb, @chart-5 16%, transparent));
 }
 
-.welcome-hero__logo img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
+.welcome-hero__logo-core {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, @accent-color, @chart-5);
+  box-shadow: 0 0 8px color-mix(in srgb, @accent-color 55%, transparent);
 }
 
 .welcome-hero__eyebrow {

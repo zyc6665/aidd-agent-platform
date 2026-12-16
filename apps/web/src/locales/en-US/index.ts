@@ -4386,7 +4386,7 @@ export default {
 
   // Footer
   footer: {
-    copyright: '© AiPhaMedX',
+    copyright: '© Simcere Pharmaceutical Group',
     about: 'About Us',
     contact: 'Contact',
     docs: 'Documentation',
