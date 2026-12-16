@@ -6,7 +6,7 @@
       <span class="welcome-hero__logo">
         <span class="welcome-hero__logo-core"></span>
       </span>
-      <span class="welcome-hero__eyebrow">SIMCERE · AIDD INTELLIGENCE</span>
+      <span class="welcome-hero__eyebrow">AIPhaMedX · AIDD INTELLIGENCE</span>
     </div>
 
     <h1 class="welcome-hero__title">
