@@ -4158,11 +4158,11 @@ async def test_send_message_assigns_strictly_increasing_timestamps_and_preserves
 
 @pytest.mark.asyncio
 async def test_prompt_context_254k_budget_and_brand_name():
-    assert plan_mod.PLATFORM_BRAND_NAME == "先声药业 AI 药物研发平台"
+    assert plan_mod.PLATFORM_BRAND_NAME == "AIPhaMedX AI 药物研发平台"
     assert plan_mod.MAX_PROMPT_CONTEXT_CHARS == 254_000
-    assert "先声药业 AI 药物研发平台" in plan_mod.SYSTEM_PROMPT
-    assert "先声药业 AI 药物研发平台" in plan_mod.CHAT_SYSTEM_PROMPT
-    assert "先声药业 AI 药物研发平台" in plan_mod.SUMMARY_SYSTEM_PROMPT
+    assert "AIPhaMedX AI 药物研发平台" in plan_mod.SYSTEM_PROMPT
+    assert "AIPhaMedX AI 药物研发平台" in plan_mod.CHAT_SYSTEM_PROMPT
+    assert "AIPhaMedX AI 药物研发平台" in plan_mod.SUMMARY_SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.CHAT_SYSTEM_PROMPT
     assert "中国医药" not in plan_mod.SUMMARY_SYSTEM_PROMPT
@@ -4198,7 +4198,7 @@ async def test_prompt_context_254k_budget_and_brand_name():
     }
     messages = plan_mod.build_prompt(ctx, "对 RIPK1 跑全流程")
     user_blob = messages[-1]["content"]
-    assert "先声药业 AI 药物研发平台" in messages[0]["content"]
+    assert "AIPhaMedX AI 药物研发平台" in messages[0]["content"]
     assert "RIPK1-kinase" in user_blob
     assert "prot-2" in user_blob
     assert "art-ripk1" in user_blob
