@@ -153,11 +153,8 @@ def test_model_package_template_prompt_tells_agents_not_to_change_platform():
         encoding="utf-8"
     )
     guide = (TEMPLATE_ROOT / "MODEL_PACKAGE_GUIDE.md").read_text(encoding="utf-8")
-    runtime_doc = (PROJECT_ROOT / "docs/archive-upstream/guides/model-runtime-packaging.md").read_text(
-        encoding="utf-8"
-    )
 
-    combined = f"{prompt}\n{guide}\n{runtime_doc}"
+    combined = f"{prompt}\n{guide}"
     assert "平台契约固定" in combined
     assert "不要修改平台后端或前端" in combined
     assert "MODEL_PACKAGE.yaml" in combined

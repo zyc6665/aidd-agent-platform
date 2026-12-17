@@ -23,7 +23,7 @@ def test_readme_declares_platform_scope() -> None:
     """平台仓的定位必须写清楚，避免被当成交付仓或产品线副本。"""
     text = _readme_text()
 
-    assert "先声智能体平台" in text
+    assert "AIPhaMedX" in text
     assert "独立仓" in text
 
 
