@@ -2,7 +2,7 @@
 
 背景
 ----
-设计见 ``docs/superpowers/specs/2026-10-30-enterprise-ldap-auth-design.md`` §6.1：
+设计见内部 LDAP 设计记录（原 superpowers 设计稿，已随清理移除）§6.1：
 登录标识从 email 改为 username，认证源由 ``auth_source`` 决定，email 降级为可选
 联系方式，LDAP 用户不保存本地口令（``password_hash`` 可空），
 登录成功回填 ``ldap_dn`` 与 ``last_login_at``。

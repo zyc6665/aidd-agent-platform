@@ -1,7 +1,7 @@
 # apps/api/app/auth/ldap_provider.py
 """企业内网 LDAP 认证适配器。
 
-设计见 ``docs/superpowers/specs/2026-10-30-enterprise-ldap-auth-design.md`` §6.2/6.3：
+设计见内部 LDAP 设计记录（原 superpowers 设计稿，已随清理移除）§6.2/6.3：
 
 * 登录标识是 username，认证源由 ``User.auth_source`` 决定；
 * LDAP 用户不保存本地口令（``password_hash`` 为 None），每次登录都回目录校验；
