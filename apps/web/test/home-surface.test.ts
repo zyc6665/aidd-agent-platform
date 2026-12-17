@@ -15,7 +15,7 @@ test('首页不出现任何公网品牌外链', () => {
   const zhLocaleSource = readSource('src/locales/zh-CN/index.ts')
   const enLocaleSource = readSource('src/locales/en-US/index.ts')
 
-  // 中国医药交付线要求私有化离线部署，首页不得出现公网域名跳转
+  // AIPhaMedX 要求私有化离线部署，首页不得出现公网域名跳转
   assert.equal(homeSource.includes('cpupdb.com'), false)
   assert.equal(homeSource.includes('paiwsit.com'), false)
   assert.equal(zhLocaleSource.includes('CPUPDB'), false)

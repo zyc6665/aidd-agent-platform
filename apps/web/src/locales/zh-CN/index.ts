@@ -4350,7 +4350,7 @@ export default {
     }
   },
   footer: {
-    copyright: '© 先声药业集团',
+    copyright: '© AIPhaMedX',
     about: '关于我们',
     contact: '联系我们',
     docs: '文档',
