@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any
 
-from app.agent import llm, mcp as mcp_mod, plan as plan_mod, tools as tools_mod
+from app.agent import llm, mcp as mcp_mod, plan as plan_mod, skills as skills_mod, tools as tools_mod
 
 MAX_ROUNDS = 6
 MAX_TOOL_CALLS = 12
@@ -184,6 +184,10 @@ def build_harness_messages(
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": HARNESS_SYSTEM_PROMPT}
     ]
+    # 技能索引注入（技能库为空时为空串，不改变任何现有行为）。
+    skill_index = skills_mod.render_index_block()
+    if skill_index:
+        messages[0]["content"] += "\n\n" + skill_index
     for item in (history or [])[-10:]:
         role = item.get("role")
         if role in {"user", "assistant"} and item.get("content"):
@@ -236,7 +240,7 @@ async def run_agent_turn(
         allow_tools = (
             round_idx < MAX_ROUNDS and len(trace_entries) < MAX_TOOL_CALLS
         )
-        round_tools = tools_mod.TOOL_SCHEMAS if allow_tools else None
+        round_tools = tools_mod.effective_tool_schemas() if allow_tools else None
         if round_tools is not None:
             # 外部 MCP 工具与平台工具同池供模型选择；server 掉线时返回空、不影响对话。
             try:

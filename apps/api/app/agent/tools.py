@@ -27,6 +27,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import plan as plan_mod
+from app.agent import skills as skills_mod
 from app.agent.context import load_parameter_schemas
 from app.agent.engine import _read_table, produced_versions
 from app.common.time import utcnow
@@ -116,6 +117,7 @@ TOOL_LABELS: dict[str, str] = {
     "get_tool_schema": "查询工具完整参数规范",
     "propose_plan": "生成可执行工作流方案",
     "propose_step_retry": "提议失败步骤重跑方案",
+    "get_skill_doc": "读取技能方法论文档",
 }
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -384,7 +386,39 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_skill_doc",
+            "description": "读取技能库中某个方法论文档的完整内容（输入前提、完成标准、交付物形态与执行步骤）。当用户请求命中系统提示中的技能索引条目时，先调用本工具取回全文，再据此回答或编排方案；技能库为空时本工具不可用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "技能 name（取自系统提示的技能索引）。",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
 ]
+
+
+def effective_tool_schemas() -> list[dict[str, Any]]:
+    """当前轮次实际暴露给模型的工具 schema。
+
+    技能库（按 ``AGENT_SKILLS_OWNER`` 解析）为空时隐藏 ``get_skill_doc``，
+    避免模型调用一个永远返回「未配置」的工具。
+    """
+    if skills_mod.load_skills():
+        return TOOL_SCHEMAS
+    return [
+        schema
+        for schema in TOOL_SCHEMAS
+        if schema.get("function", {}).get("name") != "get_skill_doc"
+    ]
 
 
 @dataclass
@@ -1553,6 +1587,30 @@ async def _tool_propose_step_retry(ctx: ToolContext, args: dict[str, Any]) -> di
         return await _validate_and_stage_plan(ctx, raw_plan, db)
 
 
+async def _tool_get_skill_doc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """按 name 返回技能方法论全文与结构化契约（只读，无项目数据访问）。"""
+    wanted = str(args.get("name") or "").strip()
+    spec = skills_mod.get_skill(wanted)
+    if spec is None:
+        return {
+            "error": f"技能不存在或技能库未配置: {wanted or '(空)'}",
+            "available": [item.name for item in skills_mod.load_skills()],
+        }
+    return {
+        "name": spec.name,
+        "title": spec.title or spec.name,
+        "owner": spec.owner,
+        "stage": spec.stage,
+        "inputs": spec.inputs,
+        "done_criteria": spec.done_criteria,
+        "deliverables": spec.deliverables,
+        "tool_deps": [dep.to_dict() for dep in spec.tool_deps],
+        "install": spec.install.to_dict() if spec.install else {"method": "local"},
+        "synced": spec.synced,
+        "content": spec.body,
+    }
+
+
 _TOOL_HANDLERS = {
     "get_session_steps": _tool_get_session_steps,
     "get_task_detail": _tool_get_task_detail,
@@ -1564,6 +1622,7 @@ _TOOL_HANDLERS = {
     "get_tool_schema": _tool_get_tool_schema,
     "propose_plan": _tool_propose_plan,
     "propose_step_retry": _tool_propose_step_retry,
+    "get_skill_doc": _tool_get_skill_doc,
 }
 
 
