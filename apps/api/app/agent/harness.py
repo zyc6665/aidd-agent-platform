@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any
 
-from app.agent import llm, mcp as mcp_mod, plan as plan_mod, skills as skills_mod, tools as tools_mod
+from app.agent import audit as audit_mod, llm, mcp as mcp_mod, plan as plan_mod, skills as skills_mod, tools as tools_mod
 
 MAX_ROUNDS = 6
 MAX_TOOL_CALLS = 12
@@ -33,6 +33,9 @@ HARNESS_SYSTEM_PROMPT = f"""你是「{plan_mod.PLATFORM_BRAND_NAME}」的药物�
    当用户询问任务为什么失败、查看日志、检查生成分子/ADMET 产物表列名或数值、查询当前步骤进度或集群状态时，
    必须先调用对应工具（如 get_session_steps / get_task_detail / get_task_logs / list_project_artifacts / inspect_artifact_table / query_molecule_table / get_compute_overview）拿回真实证据，再作回答。
    对于百/千级分子表筛选、排序（Top-K）或理化/ADMET 数值统计（均值/极值/分布），优先调用 query_molecule_table，避免仅靠前几行样本下结论。
+   跨环节（生成→对接→合成→报告）引用同一分子时，一律以 query_molecule_table 返回的 canonical_smiles 为准，
+   并留意返回中的 coordinate_check（非法 SMILES 与 canonical 折叠重复）——同分子多身份时先指出再下结论。
+   需要复盘执行依据或核对审批记录时调用 get_run_manifest（含审计哈希链完整性校验）。
 2. 方案生成与重跑：
    - 当用户希望新建计算流程（结构预测 → 口袋预测 → 分子生成 → 亲和力/对接 → ADMET 等）时，如不确定工具参数默认值、枚举值或数值范围，可先调用 get_tool_schema 核对参数规范，再调用 propose_plan。
    - 若用户要求修复失败步骤或基于已有方案改参重跑，先查清失败原因，再调用 propose_step_retry。
@@ -403,6 +406,28 @@ async def run_agent_turn(
                 if target is not None:
                     trace_item["target"] = target
             await _emit()
+
+            # 审计旁路：每个工具调用（含 MCP）落一条哈希链事件，失败不影响对话。
+            if tool_ctx.session_id and tool_ctx.session_factory is not None:
+                await audit_mod.record_event_safe(
+                    tool_ctx.session_factory,
+                    session_id=str(tool_ctx.session_id),
+                    project_id=str(tool_ctx.project_id),
+                    kind=audit_mod.KIND_TOOL_CALL,
+                    actor_user_id=tool_ctx.actor_user_id,
+                    plan_id=str((tool_ctx.session_state or {}).get("active_plan_id") or "")
+                    or None,
+                    payload={
+                        "tool": tool_name,
+                        "is_mcp": mcp_mod.is_mcp_tool(tool_name),
+                        "status": trace_item["status"],
+                        "duration_ms": duration_ms,
+                        "arguments": trace_item["arguments"],
+                        "result_preview": str(trace_item["result_preview"])[
+                            : tools_mod.MAX_TRACE_PREVIEW_CHARS
+                        ],
+                    },
+                )
 
             convo.append(
                 {

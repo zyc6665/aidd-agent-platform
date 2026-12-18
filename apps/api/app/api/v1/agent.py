@@ -32,7 +32,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agent import engine, harness, llm, plan as plan_mod, tools as tools_mod
+from app.agent import audit as audit_mod, engine, harness, llm, plan as plan_mod, tools as tools_mod
 from app.agent.context import (
     build_project_context,
     build_tool_catalog,
@@ -1825,6 +1825,15 @@ async def approve_plan(
         if str(plan.get("id")) != str(state.get("active_plan_id") or ""):
             # 驳回的是非活跃的旧待确认版本：只把该版本标记为已拒绝，
             # 不改 active_plan_id、不覆盖镜像字段、不动会话状态。
+            await audit_mod.append_event(
+                db,
+                session_id=str(row.id),
+                project_id=str(row.project_id),
+                kind=audit_mod.KIND_PLAN_REJECTED,
+                plan_id=str(plan.get("id") or ""),
+                actor_user_id=str(current_user.id),
+                payload={"scope": "inactive_version", "reason": str(body.get("reason") or "")[:200]},
+            )
             _bump_revision(state)
             row.state = state
             flag_modified(row, "state")
@@ -1853,6 +1862,19 @@ async def approve_plan(
         _bump_revision(state)
         row.state = state
         flag_modified(row, "state")
+        await audit_mod.append_event(
+            db,
+            session_id=str(row.id),
+            project_id=str(row.project_id),
+            kind=audit_mod.KIND_PLAN_REJECTED,
+            plan_id=str(plan.get("id") or ""),
+            actor_user_id=str(current_user.id),
+            payload={
+                "scope": "active_version",
+                "steps": len(plan.get("steps") or []),
+                "reason": str(body.get("reason") or "")[:200],
+            },
+        )
         db.add(
             AgentMessage(
                 session_id=str(row.id),
@@ -1887,6 +1909,23 @@ async def approve_plan(
     row.state = state
     row.status = "running"
     flag_modified(row, "state")
+    await audit_mod.append_event(
+        db,
+        session_id=str(row.id),
+        project_id=str(row.project_id),
+        kind=audit_mod.KIND_PLAN_APPROVED,
+        plan_id=str(plan.get("id") or ""),
+        actor_user_id=str(current_user.id),
+        payload={
+            "run_generation": plan.get("run_generation"),
+            "steps_edited": bool("protein_id" in body or "steps" in body),
+            "tool_slugs": [
+                str(step.get("tool_slug"))
+                for step in (plan.get("steps") or [])
+                if isinstance(step, dict) and step.get("enabled") is not False
+            ][:30],
+        },
+    )
     db.add(
         AgentMessage(
             session_id=str(row.id),
