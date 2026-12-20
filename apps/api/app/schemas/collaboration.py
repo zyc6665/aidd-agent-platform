@@ -6,9 +6,22 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from datetime import datetime
+from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
+
+T = TypeVar("T")
+
+
+class ApiEnvelope(BaseModel, Generic[T]):
+    """统一响应信封（code / message / data / requestId / timestamp）。"""
+
+    code: int = Field(..., ge=0)
+    message: str = Field(..., min_length=1)
+    data: T
+    requestId: str = Field(..., min_length=1)
+    timestamp: str = Field(..., min_length=1)
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +87,7 @@ class CapacitySnapshotRequest(BaseModel):
     expected_revision: int = Field(..., ge=1)
     source_ref: str = Field(..., min_length=1)
     slots: int = Field(..., ge=0)
-    expires_at: str = Field(..., min_length=1)
+    expires_at: datetime = Field(..., json_schema_extra={"minLength": 1})
 
 
 class CapacitySnapshotResponse(BaseModel):

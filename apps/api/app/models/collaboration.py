@@ -45,8 +45,8 @@ class BranchDependency(Base, UUIDMixin, TimestampMixin):
         String(36), ForeignKey("research_branches.id", ondelete="CASCADE"), nullable=False
     )
     required_ref = Column(String(255), nullable=False)
-    condition = Column(PortableJSON(), nullable=False, default=dict)
-    satisfied_by = Column(PortableJSON(), nullable=False, default=dict)
+    condition = Column(PortableJSON(), nullable=False, default=dict, server_default="{}")
+    satisfied_by = Column(PortableJSON(), nullable=False, default=dict, server_default="{}")
 
     __table_args__ = (
         UniqueConstraint(
@@ -74,16 +74,22 @@ class AgentDelegation(Base, UUIDMixin, TimestampMixin):
     )
     delegation_key = Column(String(128), nullable=False)
     attempt = Column(Integer, nullable=False, default=1, server_default="1")
+    question_digest = Column(String(128), nullable=False)
+    input_digest = Column(String(128), nullable=False)
+    revision = Column(Integer, nullable=False)
+    cycle = Column(Integer, nullable=False, default=1, server_default="1")
+    branch_id = Column(String(64), nullable=False)
+    control_epoch = Column(Integer, nullable=False, default=0, server_default="0")
     source_turn = Column(String(64), nullable=False)
-    target_thread = Column(String(64), nullable=False)
+    target_thread = Column(String(64), nullable=True)
     role = Column(String(64), nullable=False)
     role_version = Column(String(64), nullable=False)
     scope_ref = Column(String(255), nullable=False)
     deliverable = Column(String(255), nullable=False)
     deadline = Column(DateTime, nullable=True)
     question = Column(Text, nullable=False)
-    input_refs = Column(PortableJSON(), nullable=False, default=list)
-    allowed_actions = Column(PortableJSON(), nullable=False, default=list)
+    input_refs = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    allowed_actions = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
     grant_ref = Column(String(36), nullable=True)
     state = Column(String(32), nullable=False, default="pending", server_default="pending")
 
@@ -140,6 +146,7 @@ class AgentWaitpoint(Base, UUIDMixin, TimestampMixin):
     turn = Column(String(64), nullable=False)
     generation = Column(Integer, nullable=False, default=0, server_default="0")
     policy = Column(String(64), nullable=False)
+    quorum = Column(Integer, nullable=True)
     state = Column(String(32), nullable=False, default="waiting", server_default="waiting")
     deadline = Column(DateTime, nullable=True)
 
@@ -190,10 +197,14 @@ class ReviewIssue(Base, UUIDMixin, TimestampMixin):
         String(36), ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False
     )
     recommendation_id = Column(String(64), nullable=False)
+    recommendation_version = Column(Integer, nullable=False)
+    evidence_snapshot_id = Column(String(128), nullable=False)
     candidate_ref = Column(String(128), nullable=False)
     kind = Column(String(64), nullable=False)
     blocking_scope = Column(String(64), nullable=False)
-    refs = Column(PortableJSON(), nullable=False, default=list)
+    reason = Column(Text, nullable=True)
+    filed_by = Column(String(64), nullable=True)
+    refs = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
     resolution_ref = Column(String(255), nullable=True)
     status = Column(String(32), nullable=False, default="open", server_default="open")
 
@@ -216,12 +227,17 @@ class PlanDelta(Base, UUIDMixin, TimestampMixin):
     )
     base_revision = Column(Integer, nullable=False)
     cycle = Column(Integer, nullable=False, default=1, server_default="1")
-    affected = Column(PortableJSON(), nullable=False, default=list)
-    reuse_refs = Column(PortableJSON(), nullable=False, default=list)
-    invalidated_refs = Column(PortableJSON(), nullable=False, default=list)
+    affected = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    reuse_refs = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    invalidated_refs = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
     cost_bound = Column(Integer, nullable=False, default=0, server_default="0")
     decision = Column(String(64), nullable=False, default="proposed", server_default="proposed")
     plan_digest = Column(String(128), nullable=False, default="", server_default="")
+    gaps = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    decision_impact = Column(Text, nullable=True)
+    stop_conditions = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    alternative_method_refs = Column(PortableJSON(), nullable=False, default=list, server_default="[]")
+    authorization_ref = Column(String(255), nullable=True)
 
     __table_args__ = (
         Index(
@@ -232,10 +248,31 @@ class PlanDelta(Base, UUIDMixin, TimestampMixin):
     )
 
 
+class ArchV2TableOwnership(Base, UUIDMixin, TimestampMixin):
+    """架构迁移对象归属账本：记录对象由迁移创建还是升级前已存在。"""
+
+    __tablename__ = "arch_v2_table_ownership"
+
+    revision = Column(String(32), nullable=False)
+    object_type = Column(String(16), nullable=False)
+    object_name = Column(String(255), nullable=False)
+    ownership = Column(String(16), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "revision",
+            "object_type",
+            "object_name",
+            name="uq_arch_v2_table_ownership_revision_object",
+        ),
+    )
+
+
 __all__ = [
     "AgentDelegation",
     "AgentDelivery",
     "AgentWaitpoint",
+    "ArchV2TableOwnership",
     "BranchDependency",
     "PlanDelta",
     "ReviewIssue",

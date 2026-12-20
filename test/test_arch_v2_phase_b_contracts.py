@@ -11,14 +11,18 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import importlib.util
 import io
 import json
 import sys
 import types
 import typing
+from datetime import datetime
 from pathlib import Path
 
+import pytest
+from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
@@ -31,6 +35,9 @@ PHASE_B_MIGRATION = (
     / "alembic"
     / "versions"
     / "20261220_02_phase_b_collaboration.py"
+)
+PLAN_DELTA_CARD = (
+    ROOT / "apps" / "web" / "src" / "views" / "agent" / "research" / "PlanDeltaCard.vue"
 )
 
 
@@ -116,6 +123,9 @@ def _assert_annotation_matches(annotation: typing.Any, schema: dict, context: st
         )
     elif base is str:
         expected_type = "string"
+    elif base is datetime:
+        expected_type = "string"
+        assert schema.get("format") == "date-time", f"{context} 缺少 format date-time"
     elif base is int:
         expected_type = "integer"
     elif base is float:
@@ -155,6 +165,7 @@ def _assert_model_matches_schema(model: type[BaseModel], schema: dict) -> None:
         context = f"{model.__name__}.{name}"
         _assert_annotation_matches(field.annotation, prop, context)
         constraints = _pydantic_constraints(field)
+        base_annotation, _ = _split_nullable(field.annotation)
         for key in (
             "minLength",
             "maxLength",
@@ -163,6 +174,8 @@ def _assert_model_matches_schema(model: type[BaseModel], schema: dict) -> None:
             "exclusiveMinimum",
             "exclusiveMaximum",
         ):
+            if base_annotation is datetime and key == "minLength":
+                continue
             assert constraints.get(key) == prop.get(key), (
                 f"{context} 约束 {key} 不一致："
                 f"模型 {constraints.get(key)!r}，契约 {prop.get(key)!r}"
@@ -313,3 +326,298 @@ def test_research_branch_has_phase_b_extension_columns():
     assert set(module.BRANCH_EXTENSION_COLUMNS) == expected_extensions
     assert expected_extensions <= columns
     assert "control_epoch" in columns
+
+
+def _generated_phase_b_openapi() -> dict:
+    from app.api.v1.collaboration import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    return app.openapi()
+
+
+def _resolve_ref(spec: dict, schema: dict) -> dict:
+    resolved = schema
+    seen: set[str] = set()
+    while isinstance(resolved, dict) and "$ref" in resolved:
+        ref = resolved["$ref"]
+        assert ref.startswith("#/"), ref
+        assert ref not in seen, f"循环 $ref：{ref}"
+        seen.add(ref)
+        node: typing.Any = spec
+        for part in ref[2:].split("/"):
+            node = node[part]
+        resolved = node
+    if isinstance(resolved, dict) and "allOf" in resolved and len(resolved["allOf"]) == 1:
+        base = _resolve_ref(spec, resolved["allOf"][0])
+        merged = dict(base)
+        merged.update({key: value for key, value in resolved.items() if key != "allOf"})
+        return merged
+    return resolved
+
+
+def _normalize_bound(value: typing.Any) -> typing.Any:
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _canonical_schema(spec: dict, schema: dict) -> dict:
+    resolved = _resolve_ref(spec, schema)
+    canonical: dict[str, typing.Any] = {}
+    for key in ("type", "format", "enum", "minimum", "maximum", "minLength", "maxLength"):
+        if key in resolved:
+            value = resolved[key]
+            if key in {"minimum", "maximum"}:
+                value = _normalize_bound(value)
+            canonical[key] = value
+    if "properties" in resolved:
+        canonical["properties"] = {
+            name: _canonical_schema(spec, prop)
+            for name, prop in resolved["properties"].items()
+        }
+    if "required" in resolved:
+        canonical["required"] = sorted(resolved["required"])
+    if "items" in resolved:
+        item = _canonical_schema(spec, resolved["items"])
+        if item.get("type") == "string":
+            item.pop("minLength", None)
+            item.pop("maxLength", None)
+        canonical["items"] = item
+    return canonical
+
+
+def test_generated_openapi_matches_contract_for_phase_b():
+    """用 FastAPI 实际生成的 OpenAPI 与契约逐项比对 12 个 B 端点。"""
+    contract = _openapi_spec()
+    generated = _generated_phase_b_openapi()
+    for method, path in _phase_b_endpoints():
+        assert path in generated["paths"], f"生成 OpenAPI 缺少路径：{path}"
+        assert method in generated["paths"][path], f"生成 OpenAPI 缺少操作：{method} {path}"
+        g_op = generated["paths"][path][method]
+        c_op = contract["paths"][path][method]
+
+        c_success = sorted(code for code in c_op["responses"] if code.startswith("2"))
+        g_success = sorted(code for code in g_op["responses"] if code.startswith("2"))
+        assert len(c_success) == 1
+        assert g_success == c_success, (method, path, g_success, c_success)
+
+        c_params = c_op.get("parameters", [])
+        g_params = g_op.get("parameters", [])
+        for location in ("path", "header", "query"):
+            c_set = {
+                (param["name"], bool(param.get("required", False)))
+                for param in c_params
+                if param["in"] == location
+            }
+            g_set = {
+                (param["name"], bool(param.get("required", False)))
+                for param in g_params
+                if param["in"] == location
+            }
+            assert g_set == c_set, (method, path, location, g_set, c_set)
+
+        g_header_params = {param["name"]: param for param in g_params if param["in"] == "header"}
+        for param in c_params:
+            if param["in"] != "header":
+                continue
+            generated_schema = g_header_params[param["name"]]["schema"]
+            assert generated_schema.get("type") == "string"
+            assert generated_schema.get("minLength") == 1
+
+        g_query_params = {param["name"]: param for param in g_params if param["in"] == "query"}
+        for param in c_params:
+            if param["in"] != "query":
+                continue
+            schema = g_query_params[param["name"]]["schema"]
+            types_ = [schema.get("type")] + [
+                branch.get("type") for branch in schema.get("anyOf", [])
+            ]
+            assert "string" in types_, schema
+
+        c_body = c_op.get("requestBody")
+        if c_body is not None:
+            assert g_op.get("requestBody", {}).get("required") is True
+            c_schema = c_body["content"]["application/json"]["schema"]
+            g_schema = g_op["requestBody"]["content"]["application/json"]["schema"]
+            assert _canonical_schema(generated, g_schema) == _canonical_schema(
+                contract, c_schema
+            ), (method, path)
+
+        c_response = c_op["responses"][c_success[0]]["content"]["application/json"]["schema"]
+        g_response = g_op["responses"][g_success[0]]["content"]["application/json"]["schema"]
+        assert _canonical_schema(generated, g_response) == _canonical_schema(
+            contract, c_response
+        ), (method, path)
+
+
+def test_phase_b_required_headers_are_enforced():
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.collaboration import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    client = TestClient(app)
+    drafts_url = "/api/v1/projects/P1/agent-definitions/drafts"
+    draft_body = {"instructions": "整理证据", "base_role": "lead"}
+    assert client.post(drafts_url, json=draft_body).status_code == 422
+    assert (
+        client.post(
+            drafts_url,
+            json=draft_body,
+            headers={"X-Idempotency-Key": "idem-1"},
+        ).status_code
+        == 501
+    )
+
+    versions_url = "/api/v1/projects/P1/agent-definitions/D1/versions"
+    version_body = {"draft_ref": "D1", "scope": "temporary"}
+    assert (
+        client.post(
+            versions_url,
+            json=version_body,
+            headers={"X-Idempotency-Key": "idem-2"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            versions_url,
+            json=version_body,
+            headers={"X-Idempotency-Key": "idem-2", "If-Match": '"etag-1"'},
+        ).status_code
+        == 501
+    )
+
+    binding_url = "/api/v1/projects/P1/model-bindings"
+    binding_body = {
+        "subject_ref": "role:lead",
+        "preference": "deployment-1",
+        "fallback": ["deployment-2"],
+        "policy_version": 1,
+    }
+    assert (
+        client.post(
+            binding_url,
+            json=binding_body,
+            headers={"X-Idempotency-Key": "idem-3"},
+        ).status_code
+        == 422
+    )
+
+
+def test_capacity_snapshot_expires_at_rfc3339_validation():
+    from pydantic import ValidationError
+
+    from app.schemas.collaboration import CapacitySnapshotRequest
+
+    payload = {"expected_revision": 1, "source_ref": "S1", "slots": 2}
+    model = CapacitySnapshotRequest(**payload, expires_at="2027-01-20T08:00:00Z")
+    assert isinstance(model.expires_at, datetime)
+    with pytest.raises(ValidationError):
+        CapacitySnapshotRequest(**payload, expires_at="not-a-date")
+    with pytest.raises(ValidationError):
+        CapacitySnapshotRequest(**payload, expires_at="")
+
+
+def test_dto_fields_cover_collaboration_model_columns():
+    from app.models.collaboration import (
+        AgentDelegation,
+        AgentWaitpoint,
+        PlanDelta,
+        ReviewIssue,
+        WaitMember,
+    )
+    from app.services.campaigns.delegations import DelegationInput
+    from app.services.campaigns.iteration import PlanDeltaDraft
+    from app.services.campaigns.waitpoints import WaitRegistration
+    from app.services.evidence.reviews import ReviewIssueDraft, ReviewIssueRecord
+
+    def _columns(model: type) -> set[str]:
+        return {column.name for column in model.__table__.columns}
+
+    delegation_map = {
+        "campaign_id": "campaign_id",
+        "parent_turn": "source_turn",
+        "role": "role",
+        "role_version": "role_version",
+        "question": "question",
+        "question_digest": "question_digest",
+        "input_digest": "input_digest",
+        "input_refs": "input_refs",
+        "allowed_actions": "allowed_actions",
+        "scope_ref": "scope_ref",
+        "deliverable": "deliverable",
+        "revision": "revision",
+        "cycle": "cycle",
+        "branch_id": "branch_id",
+        "control_epoch": "control_epoch",
+        "target_thread": "target_thread",
+        "deadline": "deadline",
+        "grant_ref": "grant_ref",
+        "attempt": "attempt",
+    }
+    dto_fields = {field.name for field in dataclasses.fields(DelegationInput)}
+    assert set(delegation_map) == dto_fields
+    assert set(delegation_map.values()) <= _columns(AgentDelegation)
+    assert AgentDelegation.__table__.columns["target_thread"].nullable is True
+
+    waitpoint_map = {
+        "thread_id": ("agent_waitpoints", "thread_id"),
+        "turn": ("agent_waitpoints", "turn"),
+        "generation": ("agent_waitpoints", "generation"),
+        "policy": ("agent_waitpoints", "policy"),
+        "quorum": ("agent_waitpoints", "quorum"),
+        "deadline": ("agent_waitpoints", "deadline"),
+        "members": ("wait_members", "task"),
+    }
+    wait_dto_fields = {field.name for field in dataclasses.fields(WaitRegistration)}
+    assert set(waitpoint_map) == wait_dto_fields
+    assert {column for table_name, column in waitpoint_map.values() if table_name == "agent_waitpoints"} <= _columns(AgentWaitpoint)
+    assert waitpoint_map["members"][1] in _columns(WaitMember)
+
+    delta_map = {field.name: field.name for field in dataclasses.fields(PlanDeltaDraft)}
+    assert set(delta_map.values()) <= _columns(PlanDelta)
+
+    issue_draft_map = {field.name: field.name for field in dataclasses.fields(ReviewIssueDraft)}
+    assert set(issue_draft_map.values()) <= _columns(ReviewIssue)
+
+    record_map = {
+        "issue_id": "id",
+        "campaign_id": "campaign_id",
+        "recommendation_version": "recommendation_version",
+        "evidence_snapshot_id": "evidence_snapshot_id",
+        "candidate_ref": "candidate_ref",
+        "kind": "kind",
+        "blocking_scope": "blocking_scope",
+        "refs": "refs",
+        "resolution": "resolution_ref",
+        "resolution_ref": "resolution_ref",
+        "status": "status",
+    }
+    record_fields = {field.name for field in dataclasses.fields(ReviewIssueRecord)}
+    assert set(record_map) == record_fields
+    assert set(record_map.values()) <= _columns(ReviewIssue)
+
+
+def test_phase_b_ownership_model_matches_migration_columns():
+    from app.models.collaboration import ArchV2TableOwnership
+
+    module = _load_phase_b_migration()
+    assert module.OWNERSHIP_TABLE == ArchV2TableOwnership.__tablename__
+    assert {column.name for column in ArchV2TableOwnership.__table__.columns} == set(
+        module.OWNERSHIP_EXPECTED_COLUMNS
+    )
+
+
+def test_plan_delta_card_distinguishes_unavailable_from_empty():
+    source = PLAN_DELTA_CARD.read_text(encoding="utf-8")
+    assert "gaps: () => []" not in source
+    assert "invalidatedRefs: () => []" not in source
+    assert "暂无缺口" not in source
+    assert "未提供" in source
+    assert "gaps === undefined || gaps === null" in source
+    assert "invalidatedRefs === undefined || invalidatedRefs === null" in source
+    assert "gaps.length === 0" in source
+    assert "invalidatedRefs.length === 0" in source

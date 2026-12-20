@@ -20,8 +20,14 @@
 
         <dt>缺口</dt>
         <dd data-testid="plan-delta-card-gaps">
-          <span v-if="gaps.length">{{ gaps.join('、') }}</span>
-          <span v-else>暂无缺口</span>
+          <span
+            v-if="gaps === undefined || gaps === null"
+            data-state="unavailable"
+          >
+            未提供（当前读取接口未返回）
+          </span>
+          <span v-else-if="gaps.length === 0" data-state="empty">无</span>
+          <span v-else data-state="present">{{ gaps.join('、') }}</span>
         </dd>
 
         <dt>成本上界</dt>
@@ -35,8 +41,14 @@
 
         <dt>失效项</dt>
         <dd data-testid="plan-delta-card-invalidated">
-          <span v-if="invalidatedRefs.length">{{ invalidatedRefs.join('、') }}</span>
-          <span v-else>无</span>
+          <span
+            v-if="invalidatedRefs === undefined || invalidatedRefs === null"
+            data-state="unavailable"
+          >
+            未提供（当前读取接口未返回）
+          </span>
+          <span v-else-if="invalidatedRefs.length === 0" data-state="empty">无</span>
+          <span v-else data-state="present">{{ invalidatedRefs.join('、') }}</span>
         </dd>
 
         <dt>授权命中</dt>
@@ -52,8 +64,10 @@
 
     <!--
       职责（设计 §6.3）：展示受影响分支、缺口、成本上界、可复用/失效项与授权命中。
-      契约 GET /campaigns/{c}/plan-deltas/{id} 当前返回 cost_bound / affected /
-      reuse_refs / requires_authorization；缺口与失效项为可选视图属性，待契约扩展后接入。
+      契约 GET /campaigns/{c}/plan-deltas/{id} 当前只返回 cost_bound / affected /
+      reuse_refs / requires_authorization；缺口（gaps）与失效项（invalidatedRefs）
+      是可选视图属性：undefined/null 显示「未提供」，空数组才显示「无」，避免把
+      「接口未返回」误读为「已确认没有缺口/失效项」。
       新增授权仍走原 preview 与 authorize，不在本组件内直接授权。
     -->
   </section>
@@ -66,15 +80,13 @@ import type { PlanDeltaResult } from '@/api/collaboration'
 const props = withDefaults(
   defineProps<{
     delta?: PlanDeltaResult | null
-    /** 缺口列表（视图侧可选属性，当前契约未返回）。 */
-    gaps?: string[]
-    /** 失效引用列表（视图侧可选属性，当前契约未返回）。 */
-    invalidatedRefs?: string[]
+    /** 缺口列表（视图侧可选属性，当前契约未返回；undefined/null 表示未提供）。 */
+    gaps?: string[] | null
+    /** 失效引用列表（视图侧可选属性，当前契约未返回；undefined/null 表示未提供）。 */
+    invalidatedRefs?: string[] | null
   }>(),
   {
-    delta: null,
-    gaps: () => [],
-    invalidatedRefs: () => []
+    delta: null
   }
 )
 

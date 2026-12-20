@@ -42,6 +42,7 @@ from app.models.collaboration import (
     AgentDelegation,
     AgentDelivery,
     AgentWaitpoint,
+    ArchV2TableOwnership,
     BranchDependency,
     PlanDelta,
     ReviewIssue,
@@ -90,5 +91,5 @@ __all__ = [
     "ActivityRecord", "ImportBatch", "ImportError",
     "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
     "BranchDependency", "AgentDelegation", "AgentDelivery", "AgentWaitpoint",
-    "WaitMember", "ReviewIssue", "PlanDelta",
+    "WaitMember", "ReviewIssue", "PlanDelta", "ArchV2TableOwnership",
 ]
