@@ -96,12 +96,23 @@ def scope_digest(scope: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def _is_blank(value: Any) -> bool:
+    """判断必填字段值是否为空：``None``、空串/纯空白串、空列表、空字典。"""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (list, dict)):
+        return len(value) == 0
+    return False
+
+
 def _missing_required_fields(scope: Mapping[str, Any]) -> list[str]:
     """返回缺失或为空的必需字段名列表（空列表表示满足完整性要求）。"""
     return [
         key
         for key in REQUIRED_SCOPE_FIELDS
-        if key not in scope or scope.get(key) in (None, "", [], {})
+        if key not in scope or _is_blank(scope.get(key))
     ]
 
 

@@ -161,6 +161,43 @@ def test_scope_covers_rejects_empty_required_field(side: str, field: str, empty_
     assert exc_info.value.fields == (field,)
 
 
+@pytest.mark.parametrize("blank", ["   ", "\t\n"])
+def test_scope_covers_rejects_whitespace_project_id_on_both_sides(blank: str):
+    grant = {**_base_scope(), "project_id": blank}
+    requested = {**_base_scope(), "project_id": blank}
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert exc_info.value.fields == ("project_id",)
+
+
+@pytest.mark.parametrize("side", ["grant", "requested"])
+@pytest.mark.parametrize("blank", ["   ", "\t\n", " \t \n"])
+def test_scope_covers_rejects_whitespace_project_id_on_one_side(side: str, blank: str):
+    grant = _base_scope()
+    requested = _base_scope()
+    if side == "grant":
+        grant["project_id"] = blank
+    else:
+        requested["project_id"] = blank
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert "project_id" in exc_info.value.fields
+
+
+@pytest.mark.parametrize("project_id", ["P1", "P 1", " P1 "])
+def test_scope_covers_accepts_non_blank_project_id(project_id: str):
+    grant = {**_base_scope(), "project_id": project_id}
+    requested = {**_base_scope(), "project_id": project_id}
+    assert scope_covers(grant, requested)
+
+
+def test_validate_scope_reports_whitespace_required_field():
+    scope = {**_base_scope(), "project_id": "   "}
+    assert validate_scope(scope) == ["project_id"]
+
+
 def test_scope_covers_reports_union_of_missing_required_fields():
     grant = {**_base_scope(), "input_refs": []}
     requested = {key: value for key, value in _base_scope().items() if key != "tool_versions"}
