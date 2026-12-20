@@ -96,6 +96,29 @@ def scope_digest(scope: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def _missing_required_fields(scope: Mapping[str, Any]) -> list[str]:
+    """返回缺失或为空的必需字段名列表（空列表表示满足完整性要求）。"""
+    return [
+        key
+        for key in REQUIRED_SCOPE_FIELDS
+        if key not in scope or scope.get(key) in (None, "", [], {})
+    ]
+
+
+def _ensure_complete_scopes(
+    grant_scope: Mapping[str, Any],
+    requested_scope: Mapping[str, Any],
+) -> None:
+    """要求授权侧与请求侧都必须提供完整的必需字段，否则拒绝比较。"""
+    missing: list[str] = []
+    for scope in (grant_scope, requested_scope):
+        for key in _missing_required_fields(scope):
+            if key not in missing:
+                missing.append(key)
+    if missing:
+        raise PolicyViolationError("INCOMPLETE_SCOPE", missing)
+
+
 def validate_scope(scope: Mapping[str, Any]) -> list[str]:
     """校验授权范围。
 
@@ -104,11 +127,7 @@ def validate_scope(scope: Mapping[str, Any]) -> list[str]:
     字段名列表（空列表表示通过）。非语义字段允许存在但被忽略。
     """
     _ensure_known_scope_fields(scope)
-    return [
-        key
-        for key in REQUIRED_SCOPE_FIELDS
-        if scope.get(key) in (None, "", [], {})
-    ]
+    return _missing_required_fields(scope)
 
 
 def validate_budget_limit(budget_limit: float) -> None:
@@ -121,18 +140,25 @@ def scope_covers(grant_scope: Mapping[str, Any], requested_scope: Mapping[str, A
     """判断已有授权范围是否覆盖新请求范围（逐字段比较）。
 
     **缺失即不放行（不能证明覆盖）**：无法证明被已有授权覆盖的字段一律视为未覆盖。
-    规则如下：
+    校验与比较顺序如下：
 
-    - 任一入参含未知字段（不在 ``SCOPE_DIGEST_FIELDS`` 且不在
-      ``NON_SEMANTIC_SCOPE_FIELDS``）时抛出 :class:`PolicyViolationError`；
-    - 非语义元数据字段在两侧都忽略；
-    - 对所有语义字段逐项判断：两侧都未提供则跳过；requested 省略但 grant 带有该
-      限制时返回 False（不能默默放宽准入）；requested 提供而 grant 未授予时返回
-      False；
-    - 两侧都为列表/元组/集合时按子集判断（``requested ⊆ grant``），其余按相等判断。
+    1. 任一入参含未知字段（不在 ``SCOPE_DIGEST_FIELDS`` 且不在
+       ``NON_SEMANTIC_SCOPE_FIELDS``）时抛出 :class:`PolicyViolationError`
+       （``UNKNOWN_SCOPE_FIELDS``）；
+    2. grant_scope 与 requested_scope 双方都必须提供完整的
+       ``REQUIRED_SCOPE_FIELDS``（``project_id`` / ``input_refs`` /
+       ``tool_versions``）且非空（``None``、``""``、``[]``、``{}`` 视为缺失），
+       任一缺失即抛出 :class:`PolicyViolationError`（``INCOMPLETE_SCOPE``），
+       不允许放行不完整或空范围；
+    3. 非语义元数据字段在两侧都忽略；
+    4. 对所有语义字段逐项判断：两侧都未提供则跳过；requested 省略但 grant 带有该
+       限制时返回 False（不能默默放宽准入）；requested 提供而 grant 未授予时返回
+       False；两侧都为列表/元组/集合时按子集判断（``requested ⊆ grant``），
+       其余按相等判断。
     """
     _ensure_known_scope_fields(grant_scope)
     _ensure_known_scope_fields(requested_scope)
+    _ensure_complete_scopes(grant_scope, requested_scope)
 
     semantic_keys: list[str] = list(SCOPE_DIGEST_FIELDS)
     for scope in (grant_scope, requested_scope):

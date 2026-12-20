@@ -22,6 +22,7 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS_DIR = ROOT / "packages" / "contracts" / "arch-v2"
 CHECKER = ROOT / "scripts" / "check_arch_design_consistency.py"
+OFFLINE_CHECKER = ROOT / "scripts" / "check_offline_compliance.py"
 FRONTEND_API = ROOT / "apps" / "web" / "src" / "api" / "campaigns.ts"
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
@@ -59,6 +60,40 @@ def _load_checker():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_offline_checker():
+    spec = importlib.util.spec_from_file_location("check_offline_compliance", OFFLINE_CHECKER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # dataclass 在解析类型时需要能从 sys.modules 找到所属模块。
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_minimal_contract(
+    root: Path,
+    stem: str,
+    schema: dict,
+    example: dict | None = None,
+) -> None:
+    """构造最小契约目录（openapi/API.csv 操作一致 + 一份 schema 与可选示例）。"""
+    root.mkdir(parents=True, exist_ok=True)
+    openapi = {
+        "openapi": "3.1.0",
+        "info": {"title": "minimal", "version": "1"},
+        "paths": {"/x": {"get": {"responses": {"200": {"description": "ok"}}}}},
+    }
+    (root / "openapi.json").write_text(json.dumps(openapi, ensure_ascii=False), encoding="utf-8")
+    (root / "API.csv").write_text("方法,路径\nGET,/x\n", encoding="utf-8")
+    (root / f"{stem}.schema.json").write_text(
+        json.dumps(schema, ensure_ascii=False), encoding="utf-8"
+    )
+    if example is not None:
+        (root / f"{stem}.example.json").write_text(
+            json.dumps(example, ensure_ascii=False), encoding="utf-8"
+        )
 
 
 def _openapi_spec() -> dict:
@@ -259,6 +294,70 @@ def test_checker_explicit_missing_package_fails(tmp_path: Path, monkeypatch) -> 
         ["check_arch_design_consistency.py", "--package", str(missing)],
     )
     assert checker.main() != 0
+
+
+def test_checker_rejects_invalid_schema_definition(tmp_path: Path):
+    """非法 schema（如 minLength: -1）必须被 check_schema 元校验拦截。"""
+    checker = _load_checker()
+    _write_minimal_contract(
+        tmp_path,
+        "bad",
+        {"type": "object", "properties": {"x": {"type": "string", "minLength": -1}}},
+        {"x": "ok"},
+    )
+    ok, notes, errors = checker.check_dir_as_pkg(tmp_path)
+    assert not ok
+    assert any("schema" in error and "bad.schema.json" in error for error in errors), errors
+
+
+def test_checker_rejects_invalid_unreferenced_schema(tmp_path: Path):
+    """未被任何示例引用的 schema 同样必须做元校验。"""
+    checker = _load_checker()
+    _write_minimal_contract(
+        tmp_path,
+        "orphan",
+        {"type": "object", "properties": {"x": {"type": "string", "minLength": -1}}},
+    )
+    ok, notes, errors = checker.check_dir_as_pkg(tmp_path)
+    assert not ok
+    assert any("orphan.schema.json" in error for error in errors), errors
+
+
+def test_checker_accepts_valid_schema_definition(tmp_path: Path):
+    """合法 schema 仍应通过一致性校验。"""
+    checker = _load_checker()
+    _write_minimal_contract(
+        tmp_path,
+        "good",
+        {
+            "type": "object",
+            "properties": {"x": {"type": "string", "minLength": 1}},
+            "required": ["x"],
+        },
+        {"x": "ok"},
+    )
+    ok, notes, errors = checker.check_dir_as_pkg(tmp_path)
+    assert ok, errors
+
+
+def test_offline_classifier_blocks_public_schema_declarations():
+    """含 $schema 的公网标识必须判为 BLOCKER，其它文档上下文仍为 NOTICE。"""
+    checker = _load_offline_checker()
+    line = '"$schema": "https://json-schema.org/draft/2020-12/schema"'
+    assert checker._classify(Path("parameters.schema.json"), line, "json-schema.org") == "BLOCKER"
+    assert (
+        checker._classify(
+            Path("x.yaml"), "project_url: https://github.com/org/repo", "github.com"
+        )
+        == "NOTICE"
+    )
+
+
+def test_offline_scan_has_no_blockers():
+    """当前仓库离线扫描不得出现阻断级命中。"""
+    checker = _load_offline_checker()
+    blockers = [finding for finding in checker.scan() if finding.level == "BLOCKER"]
+    assert not blockers, [f"{item.path}:{item.lineno} [{item.host}]" for item in blockers]
 
 
 def test_campaign_request_models_match_openapi_schema():

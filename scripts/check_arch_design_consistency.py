@@ -13,7 +13,9 @@
      与 Capacity.csv、03_contracts/openapi.json 与 API.csv。
      完整包还需 01_design 的 00~06 全部设计与 06_stage_packages 三个阶段包。
   2. openapi.json 合法，其「方法+路径」操作集合与 API.csv 完全一致。
-  3. 03_contracts 下每个 *.example.json 能通过对应 schema 校验
+  3. 03_contracts 下每个 *.schema.json 先通过
+     ``jsonschema.Draft202012Validator.check_schema`` 元校验（含未被示例引用的
+     schema），再校验每个 *.example.json 能通过对应 schema 校验
      （无同名 schema 时，feedback-* 三例统一用 feedback.schema.json）。
   4. 试点包（含 08_pilot）额外校验其内部 openapi.json 与 API.csv 一致。
 
@@ -94,6 +96,24 @@ def _validate_examples(zf: zipfile.ZipFile, contract_dir: str, errors: list[str]
         return 0
 
     names = zf.namelist()
+    # 先对契约目录下全部 schema 文件做元校验（包含未被示例引用的 schema）。
+    schema_names = sorted(
+        n for n in names if n.startswith(contract_dir) and n.endswith(".schema.json")
+    )
+    parsed_schemas: dict[str, dict] = {}
+    for schema_name in schema_names:
+        try:
+            schema = json.loads(zf.read(schema_name).decode("utf-8-sig"))
+        except Exception as exc:
+            errors.append(f"schema 解析失败：{schema_name} ({exc})")
+            continue
+        try:
+            jsonschema.Draft202012Validator.check_schema(schema)
+        except jsonschema.SchemaError as exc:  # type: ignore[attr-defined]
+            errors.append(f"schema 不合法：{schema_name}: {exc.message}")
+            continue
+        parsed_schemas[schema_name] = schema
+
     examples = [n for n in names if n.startswith(contract_dir) and n.endswith(".example.json")]
     validated = 0
     for ex in examples:
@@ -110,9 +130,12 @@ def _validate_examples(zf: zipfile.ZipFile, contract_dir: str, errors: list[str]
         if not schema_name:
             errors.append(f"示例缺少 schema：{ex}")
             continue
+        schema = parsed_schemas.get(schema_name)
+        if schema is None:
+            # schema 不合法或解析失败，错误已在前一步记录，不重复报错。
+            continue
         try:
             instance = json.loads(zf.read(ex).decode("utf-8-sig"))
-            schema = json.loads(zf.read(schema_name).decode("utf-8-sig"))
             jsonschema.Draft202012Validator(schema).validate(instance)
             validated += 1
         except jsonschema.ValidationError as exc:  # type: ignore[attr-defined]
@@ -216,24 +239,43 @@ def check_dir_as_pkg(path: Path) -> tuple[bool, list[str], list[str]]:
     except Exception as exc:  # pragma: no cover
         errors.append(f"无法导入 jsonschema：{exc}")
     else:
-        schemas = {p.name: p for p in cdir.glob("*.schema.json")}
+        schema_files = {p.name: p for p in cdir.glob("*.schema.json")}
+        # 先对全部 schema 文件做元校验（包含未被示例引用的 schema）。
+        parsed_schemas: dict[str, dict] = {}
+        for schema_name, sp in sorted(schema_files.items()):
+            try:
+                schema = json.loads(sp.read_bytes().decode("utf-8-sig"))
+            except Exception as exc:
+                errors.append(f"schema 解析失败：{schema_name} ({exc})")
+                continue
+            try:
+                jsonschema.Draft202012Validator.check_schema(schema)
+            except jsonschema.SchemaError as exc:  # type: ignore[attr-defined]
+                errors.append(f"schema 不合法：{schema_name}: {exc.message}")
+                continue
+            parsed_schemas[schema_name] = schema
+
         validated = 0
         for ex in sorted(cdir.glob("*.example.json")):
             stem = ex.name[: -len(".example.json")]
-            sp = schemas.get(stem + ".schema.json")
-            if sp is None and stem.startswith("feedback"):
-                sp = schemas.get("feedback.schema.json")
-            if sp is None:
+            schema_name = stem + ".schema.json"
+            if schema_name not in schema_files and stem.startswith("feedback"):
+                schema_name = "feedback.schema.json"
+            if schema_name not in schema_files:
                 errors.append(f"示例缺少 schema：{ex.name}")
                 continue
+            schema = parsed_schemas.get(schema_name)
+            if schema is None:
+                # schema 不合法或解析失败，错误已在前一步记录，不重复报错。
+                continue
             try:
-                jsonschema.Draft202012Validator(
-                    json.loads(sp.read_bytes().decode("utf-8-sig"))
-                ).validate(json.loads(ex.read_bytes().decode("utf-8-sig")))
+                jsonschema.Draft202012Validator(schema).validate(
+                    json.loads(ex.read_bytes().decode("utf-8-sig"))
+                )
                 validated += 1
             except Exception as exc:
                 msg = getattr(exc, "message", str(exc))
-                errors.append(f"示例不符合 schema：{ex.name} -> {sp.name}: {msg}")
+                errors.append(f"示例不符合 schema：{ex.name} -> {schema_name}: {msg}")
         notes.append(f"示例通过 schema 校验：{validated} 个")
 
     # manifest 与 openapi 计数一致

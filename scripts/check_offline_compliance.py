@@ -184,6 +184,9 @@ def _iter_files() -> "list[Path]":
 
 def _classify(path: Path, line: str, host: str) -> str:
     lowered = line.lower()
+    # 公网 schema 标识（$schema）任何情况下都必须阻断，不能被文档类降级为 NOTICE。
+    if "$schema" in lowered:
+        return "BLOCKER"
     if any(key.lower() in lowered for key in DOC_CONTEXT_KEYS):
         return "NOTICE"
     if any(risk in host.lower() for risk in HIGH_RISK_HOSTS):

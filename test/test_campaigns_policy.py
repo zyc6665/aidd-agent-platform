@@ -6,12 +6,17 @@ import pytest
 
 from app.services.campaigns.policy import (
     NON_SEMANTIC_SCOPE_FIELDS,
+    REQUIRED_SCOPE_FIELDS,
     SCOPE_DIGEST_FIELDS,
     PolicyViolationError,
     scope_covers,
     scope_digest,
     validate_budget_limit,
     validate_scope,
+)
+
+OPTIONAL_SEMANTIC_FIELDS = tuple(
+    field for field in SCOPE_DIGEST_FIELDS if field not in REQUIRED_SCOPE_FIELDS
 )
 
 
@@ -107,7 +112,7 @@ def test_scope_covers_accepts_subset_and_list_subset():
     assert scope_covers(grant, requested)
 
 
-@pytest.mark.parametrize("field", SCOPE_DIGEST_FIELDS)
+@pytest.mark.parametrize("field", OPTIONAL_SEMANTIC_FIELDS)
 def test_scope_covers_rejects_when_requested_omits_grant_field(field: str):
     """requested 省略但 grant 带有该限制 → 未覆盖，不能默默放宽。"""
     grant = _base_scope()
@@ -122,6 +127,47 @@ def test_scope_covers_skips_fields_absent_on_both_sides():
         grant.pop(key)
         requested.pop(key)
     assert scope_covers(grant, requested)
+
+
+def test_scope_covers_rejects_both_empty_scopes():
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers({}, {})
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert set(exc_info.value.fields) == set(REQUIRED_SCOPE_FIELDS)
+
+
+def test_scope_covers_rejects_when_both_sides_miss_project_id():
+    grant = {key: value for key, value in _base_scope().items() if key != "project_id"}
+    requested = {key: value for key, value in _base_scope().items() if key != "project_id"}
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert exc_info.value.fields == ("project_id",)
+
+
+@pytest.mark.parametrize("side", ["grant", "requested"])
+@pytest.mark.parametrize("field", REQUIRED_SCOPE_FIELDS)
+@pytest.mark.parametrize("empty_value", [None, "", [], {}])
+def test_scope_covers_rejects_empty_required_field(side: str, field: str, empty_value):
+    grant = _base_scope()
+    requested = _base_scope()
+    if side == "grant":
+        grant[field] = empty_value
+    else:
+        requested[field] = empty_value
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert exc_info.value.fields == (field,)
+
+
+def test_scope_covers_reports_union_of_missing_required_fields():
+    grant = {**_base_scope(), "input_refs": []}
+    requested = {key: value for key, value in _base_scope().items() if key != "tool_versions"}
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "INCOMPLETE_SCOPE"
+    assert exc_info.value.fields == ("input_refs", "tool_versions")
 
 
 @pytest.mark.parametrize(
