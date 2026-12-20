@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
+
+#: RFC3339 时间字符串且必须带 Z 或 ±HH:MM 时区偏移。
+_RFC3339_WITH_TZ_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
 
 
 class ApiEnvelope(BaseModel, Generic[T]):
@@ -30,6 +36,8 @@ class ApiEnvelope(BaseModel, Generic[T]):
 
 
 class DefinitionDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     instructions: str = Field(..., min_length=1)
     base_role: str = Field(..., min_length=1)
 
@@ -41,6 +49,8 @@ class DefinitionDraftResponse(BaseModel):
 
 
 class DefinitionVersionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     draft_ref: str = Field(..., min_length=1)
     scope: Literal["temporary", "project"]
 
@@ -50,6 +60,8 @@ class DefinitionVersionResponse(BaseModel):
 
 
 class SaveTemplateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     expected_revision: int = Field(..., ge=1)
     expected_roster_version: int = Field(..., ge=0)
     name: str = Field(..., min_length=1)
@@ -61,6 +73,8 @@ class SaveTemplateResponse(BaseModel):
 
 
 class ResolveIssueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     expected_revision: int = Field(..., ge=1)
     evidence_refs: list[str]
     reason: str = Field(..., min_length=1)
@@ -72,6 +86,8 @@ class ResolveIssueResponse(BaseModel):
 
 
 class ModelBindingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     subject_ref: str = Field(..., min_length=1)
     preference: str = Field(..., min_length=1)
     fallback: list[str]
@@ -84,10 +100,27 @@ class ModelBindingResponse(BaseModel):
 
 
 class CapacitySnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     expected_revision: int = Field(..., ge=1)
     source_ref: str = Field(..., min_length=1)
     slots: int = Field(..., ge=0)
     expires_at: datetime = Field(..., json_schema_extra={"minLength": 1})
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def _require_rfc3339_with_timezone(cls, value: Any) -> datetime:
+        if not isinstance(value, str):
+            raise ValueError("expires_at 必须是带时区的 RFC3339 字符串")
+        if _RFC3339_WITH_TZ_RE.fullmatch(value) is None:
+            raise ValueError("expires_at 必须是带时区的 RFC3339 字符串")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("expires_at 不是合法的 RFC3339 时间") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("expires_at 必须包含时区")
+        return parsed
 
 
 class CapacitySnapshotResponse(BaseModel):
@@ -96,6 +129,8 @@ class CapacitySnapshotResponse(BaseModel):
 
 
 class ActionReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     expected_revision: int = Field(..., ge=1)
     options: list[str]
     selected: str = Field(..., min_length=1)

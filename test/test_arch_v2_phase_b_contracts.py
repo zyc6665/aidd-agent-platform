@@ -443,6 +443,10 @@ def test_generated_openapi_matches_contract_for_phase_b():
             assert _canonical_schema(generated, g_schema) == _canonical_schema(
                 contract, c_schema
             ), (method, path)
+            assert _resolve_ref(generated, g_schema).get("additionalProperties") is False, (
+                method,
+                path,
+            )
 
         c_response = c_op["responses"][c_success[0]]["content"]["application/json"]["schema"]
         g_response = g_op["responses"][g_success[0]]["content"]["application/json"]["schema"]
@@ -513,12 +517,136 @@ def test_capacity_snapshot_expires_at_rfc3339_validation():
     from app.schemas.collaboration import CapacitySnapshotRequest
 
     payload = {"expected_revision": 1, "source_ref": "S1", "slots": 2}
-    model = CapacitySnapshotRequest(**payload, expires_at="2027-01-20T08:00:00Z")
-    assert isinstance(model.expires_at, datetime)
-    with pytest.raises(ValidationError):
-        CapacitySnapshotRequest(**payload, expires_at="not-a-date")
-    with pytest.raises(ValidationError):
-        CapacitySnapshotRequest(**payload, expires_at="")
+    for valid in (
+        "2026-12-31T00:00:00Z",
+        "2026-12-31T08:00:00+08:00",
+        "2026-12-31T08:00:00.123Z",
+    ):
+        model = CapacitySnapshotRequest(**payload, expires_at=valid)
+        assert isinstance(model.expires_at, datetime)
+        assert model.expires_at.tzinfo is not None
+    for invalid in (
+        "not-a-date",
+        "",
+        "2026-12-31T00:00:00",
+        1767225600,
+        1767225600.0,
+        "2026-13-40T00:00:00Z",
+    ):
+        with pytest.raises(ValidationError):
+            CapacitySnapshotRequest(**payload, expires_at=invalid)
+
+
+def test_phase_b_request_models_forbid_unknown_fields():
+    from pydantic import ValidationError
+
+    from app.schemas.collaboration import (
+        ActionReviewRequest,
+        CapacitySnapshotRequest,
+        DefinitionDraftRequest,
+        DefinitionVersionRequest,
+        ModelBindingRequest,
+        ResolveIssueRequest,
+        SaveTemplateRequest,
+    )
+
+    cases = (
+        (DefinitionDraftRequest, {"instructions": "x", "base_role": "lead"}),
+        (DefinitionVersionRequest, {"draft_ref": "D1", "scope": "temporary"}),
+        (
+            SaveTemplateRequest,
+            {"expected_revision": 1, "expected_roster_version": 0, "name": "tpl"},
+        ),
+        (
+            ResolveIssueRequest,
+            {"expected_revision": 1, "evidence_refs": ["e1"], "reason": "理由"},
+        ),
+        (
+            ModelBindingRequest,
+            {
+                "subject_ref": "role:lead",
+                "preference": "d1",
+                "fallback": ["d2"],
+                "policy_version": 1,
+            },
+        ),
+        (
+            CapacitySnapshotRequest,
+            {
+                "expected_revision": 1,
+                "source_ref": "S1",
+                "slots": 2,
+                "expires_at": "2026-12-31T00:00:00Z",
+            },
+        ),
+        (
+            ActionReviewRequest,
+            {
+                "expected_revision": 1,
+                "options": ["a"],
+                "selected": "a",
+                "cost_bound_ref": "c1",
+                "impact_refs": ["e1"],
+                "reason": "理由",
+            },
+        ),
+    )
+    assert len(cases) == 7
+    for model, payload in cases:
+        assert model.model_config.get("extra") == "forbid"
+        assert model(**payload) is not None
+        with pytest.raises(ValidationError):
+            model(**payload, unexpected_field="x")
+
+
+def test_phase_b_request_validation_rejects_bad_body_before_route():
+    from fastapi.testclient import TestClient
+
+    from app.api.v1.collaboration import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    client = TestClient(app)
+    drafts_url = "/api/v1/projects/P1/agent-definitions/drafts"
+    draft_body = {"instructions": "整理证据", "base_role": "lead"}
+    response = client.post(
+        drafts_url,
+        json={**draft_body, "extra_field": True},
+        headers={"X-Idempotency-Key": "k-extra"},
+    )
+    assert response.status_code == 422
+    response = client.post(
+        drafts_url,
+        json=draft_body,
+        headers={"X-Idempotency-Key": "k-valid"},
+    )
+    assert response.status_code == 501
+
+    capacity_url = "/api/v1/campaigns/C1/capacity-snapshots"
+    for bad_expires in (1767225600, 1767225600.0, "2026-12-31T00:00:00", "bad-time"):
+        response = client.post(
+            capacity_url,
+            json={
+                "expected_revision": 1,
+                "source_ref": "S1",
+                "slots": 2,
+                "expires_at": bad_expires,
+            },
+            headers={"X-Idempotency-Key": "k-bad-time"},
+        )
+        assert response.status_code == 422, (bad_expires, response.text)
+    for good_expires in ("2026-12-31T00:00:00Z", "2026-12-31T08:00:00+08:00"):
+        response = client.post(
+            capacity_url,
+            json={
+                "expected_revision": 1,
+                "source_ref": "S1",
+                "slots": 2,
+                "expires_at": good_expires,
+            },
+            headers={"X-Idempotency-Key": "k-good-time"},
+        )
+        assert response.status_code == 501, response.text
 
 
 def test_dto_fields_cover_collaboration_model_columns():

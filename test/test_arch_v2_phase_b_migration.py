@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -25,6 +28,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND_ROOT = ROOT / "apps" / "api"
 ALEMBIC_INI = BACKEND_ROOT / "alembic.ini"
+MIGRATION_FILE = (
+    BACKEND_ROOT / "alembic" / "versions" / "20261220_02_phase_b_collaboration.py"
+)
 REVISION = "20261220_02"
 PREVIOUS_REVISION = "20261220_01"
 OWNERSHIP_TABLE = "arch_v2_table_ownership"
@@ -51,6 +57,7 @@ NEGATIVE_SCENARIOS = (
     "wrong_nullable",
     "wrong_default",
     "wrong_index",
+    "partial_index",
 )
 
 
@@ -239,7 +246,7 @@ def _mutated_ddl(scenario: str, table_ddl: str) -> str:
         )
         assert count == 1, table_ddl
         return new_ddl
-    if scenario == "wrong_index":
+    if scenario in {"wrong_index", "partial_index"}:
         return table_ddl
     raise AssertionError(f"未知负例场景：{scenario}")
 
@@ -251,6 +258,7 @@ SCENARIO_TABLES = {
     "wrong_nullable": "review_issues",
     "wrong_default": "review_issues",
     "wrong_index": "agent_deliveries",
+    "partial_index": "agent_deliveries",
 }
 
 
@@ -271,7 +279,12 @@ def _apply_malformed_for_upgrade(
         ddl = _mutated_ddl(scenario, _table_ddl(template_head, table_name))
         conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
         conn.execute(ddl)
-        if scenario != "wrong_index":
+        if scenario == "partial_index":
+            conn.execute(
+                "CREATE INDEX ix_agent_deliveries_digest "
+                "ON agent_deliveries (digest) WHERE 0"
+            )
+        elif scenario != "wrong_index":
             for index_sql in _index_sqls(template_head, table_name):
                 conn.execute(index_sql)
         conn.commit()
@@ -290,6 +303,14 @@ def _apply_malformed_for_downgrade(
         conn.execute("PRAGMA foreign_keys=OFF")
         if scenario == "wrong_index":
             conn.execute('DROP INDEX IF EXISTS "ix_agent_deliveries_digest"')
+            conn.commit()
+            return
+        if scenario == "partial_index":
+            conn.execute('DROP INDEX IF EXISTS "ix_agent_deliveries_digest"')
+            conn.execute(
+                "CREATE INDEX ix_agent_deliveries_digest "
+                "ON agent_deliveries (digest) WHERE 0"
+            )
             conn.commit()
             return
         table_name = SCENARIO_TABLES[scenario]
@@ -340,7 +361,7 @@ def phase_a_template(head_template: Path, tmp_path_factory) -> Path:
     return db_path
 
 
-def test_baseline_create_all_path_records_preexisting_and_preserves_on_downgrade(
+def test_baseline_create_all_path_records_baseline_and_deletes_tables_on_downgrade(
     head_template: Path,
     tmp_path: Path,
 ) -> None:
@@ -349,12 +370,12 @@ def test_baseline_create_all_path_records_preexisting_and_preserves_on_downgrade
     assert ledger is not None
     assert len(ledger) == len(ALL_TARGET_OBJECTS)
     assert {(row[1], row[2]) for row in ledger} == ALL_TARGET_OBJECTS
-    assert {row[3] for row in ledger} == {"preexisting"}
+    assert {row[3] for row in ledger} == {"baseline"}
 
     downgrade_01 = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
     assert downgrade_01.returncode == 0, downgrade_01.stderr or downgrade_01.stdout
     tables = _table_names(db_path)
-    assert set(NEW_TABLES) <= tables
+    assert not set(NEW_TABLES) & tables
     assert OWNERSHIP_TABLE in tables
     assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
     assert _ledger_rows(db_path) == []
@@ -463,3 +484,496 @@ def test_downgrade_rejects_objects_without_ledger_records(
     assert "归属账本" in output or "归属" in output, output
     assert _snapshot(db_path) == before
     assert _alembic_version(db_path) == REVISION
+
+
+def _load_migration_module():
+    spec = importlib.util.spec_from_file_location("phase_b_migration_fixture", MIGRATION_FILE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakePGInspector:
+    """仅实现迁移读取接口的 PG 反射替身；get_columns 不提供 primary_key 键。"""
+
+    def __init__(self, signature: dict, *, pk_columns: list[str] | None = None) -> None:
+        self.signature = signature
+        self.pk_columns = (
+            pk_columns if pk_columns is not None else list(signature["primary_key"])
+        )
+        self.bind = None
+
+    @staticmethod
+    def _pg_type(type_name: str) -> str:
+        return {
+            "DATETIME": "TIMESTAMP WITHOUT TIME ZONE",
+        }.get(type_name, type_name)
+
+    def get_columns(self, table_name: str) -> list[dict]:
+        columns = []
+        for name, column in self.signature["columns"].items():
+            raw_default = column["server_default"]
+            if raw_default is not None:
+                if column["type"] == "JSONB" or column["type"] == "JSON":
+                    raw_default = f"'{raw_default}'::jsonb"
+                elif column["type"] == "INTEGER":
+                    raw_default = f"'{raw_default}'::integer"
+                elif column["type"].startswith("VARCHAR"):
+                    raw_default = f"'{raw_default}'::character varying"
+            columns.append(
+                {
+                    "name": name,
+                    "type": self._pg_type(column["type"]),
+                    "nullable": column["nullable"],
+                    "default": raw_default,
+                }
+            )
+        return columns
+
+    def get_pk_constraint(self, table_name: str) -> dict:
+        return {"constrained_columns": list(self.pk_columns), "name": None}
+
+    def get_unique_constraints(self, table_name: str) -> list[dict]:
+        return [
+            {"name": name, "column_names": list(columns)}
+            for name, columns in self.signature["unique_constraints"]
+        ]
+
+    def get_indexes(self, table_name: str) -> list[dict]:
+        return [
+            {
+                "name": name,
+                "column_names": list(columns),
+                "unique": unique,
+                "dialect_options": {},
+            }
+            for name, columns, unique, details in self.signature["indexes"]
+            if not details
+        ]
+
+    def get_foreign_keys(self, table_name: str) -> list[dict]:
+        return [
+            {
+                "constrained_columns": list(local_columns),
+                "referred_table": referred_table,
+                "referred_columns": list(referred_columns),
+                "options": {"ondelete": ondelete},
+            }
+            for local_columns, referred_table, referred_columns, ondelete in self.signature[
+                "foreign_keys"
+            ]
+        ]
+
+
+def test_pg_dialect_expected_signature_pk_and_json_types() -> None:
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    module = _load_migration_module()
+    pg = postgresql.dialect()
+    lite = sqlite.dialect()
+    pg_expected = module._expected_table_signature(
+        module.MODEL_TABLES["agent_deliveries"], pg
+    )
+    lite_expected = module._expected_table_signature(
+        module.MODEL_TABLES["agent_deliveries"], lite
+    )
+    assert pg_expected["primary_key"] == ("id",)
+    assert pg_expected["columns"]["payload"]["type"] == "JSONB"
+    assert lite_expected["primary_key"] == ("id",)
+    assert lite_expected["columns"]["payload"]["type"] == "JSON"
+
+    pg_actual = module._reflected_table_signature(
+        _FakePGInspector(pg_expected), "agent_deliveries", pg
+    )
+    assert module._diff_table_signatures(pg_expected, pg_actual) == []
+
+    bad_pk_actual = module._reflected_table_signature(
+        _FakePGInspector(pg_expected, pk_columns=["wrong"]),
+        "agent_deliveries",
+        pg,
+    )
+    pk_diffs = module._diff_table_signatures(pg_expected, bad_pk_actual)
+    assert any("主键不一致" in diff for diff in pk_diffs), pk_diffs
+
+    expected_pk_order = {
+        "columns": {},
+        "primary_key": ("a", "b"),
+        "unique_constraints": set(),
+        "indexes": set(),
+        "foreign_keys": set(),
+    }
+    actual_pk_order = {
+        "columns": {},
+        "primary_key": ("b", "a"),
+        "unique_constraints": set(),
+        "indexes": set(),
+        "foreign_keys": set(),
+    }
+    assert any(
+        "主键不一致" in diff
+        for diff in module._diff_table_signatures(expected_pk_order, actual_pk_order)
+    )
+
+    class _PartialIndexInspector(_FakePGInspector):
+        def get_indexes(self, table_name: str) -> list[dict]:
+            indexes = super().get_indexes(table_name)
+            if indexes:
+                indexes[0] = {
+                    **indexes[0],
+                    "dialect_options": {"postgresql_where": "digest IS NOT NULL"},
+                }
+            return indexes
+
+    partial_actual = module._reflected_table_signature(
+        _PartialIndexInspector(pg_expected), "agent_deliveries", pg
+    )
+    partial_diffs = module._diff_table_signatures(pg_expected, partial_actual)
+    assert any("索引" in diff for diff in partial_diffs), partial_diffs
+
+
+def test_reupgrade_preserves_migration_ownership_and_cleans_all(
+    phase_a_template: Path,
+    tmp_path: Path,
+) -> None:
+    db_path = _copy_db(phase_a_template, tmp_path, "reupgrade.db")
+    first = _run_alembic("upgrade", "head", db_path=db_path)
+    assert first.returncode == 0, first.stderr or first.stdout
+    ledger_before = _ledger_rows(db_path)
+    assert ledger_before is not None
+    assert {row[3] for row in ledger_before} == {"migration"}
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE alembic_version SET version_num = ?", (PREVIOUS_REVISION,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    second = _run_alembic("upgrade", "head", db_path=db_path)
+    assert second.returncode == 0, second.stderr or second.stdout
+    assert _ledger_rows(db_path) == ledger_before
+
+    downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
+    assert not (set(NEW_TABLES) | {OWNERSHIP_TABLE}) & _table_names(db_path)
+    assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
+
+
+def _install_matching_delivery_table(db_path: Path, template_head: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(_table_ddl(template_head, "agent_deliveries"))
+        for index_sql in _index_sqls(template_head, "agent_deliveries"):
+            conn.execute(index_sql)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_upgrade_rejects_external_matching_table_in_partial_footprint(
+    phase_a_template: Path,
+    head_template: Path,
+    tmp_path: Path,
+) -> None:
+    db_path = _copy_db(phase_a_template, tmp_path, "external_upgrade.db")
+    _install_matching_delivery_table(db_path, head_template)
+    _insert_sentinel_campaign(db_path)
+    before = _snapshot(db_path)
+
+    result = _run_alembic("upgrade", "head", db_path=db_path)
+    assert result.returncode != 0, result.stdout
+    output = result.stdout + result.stderr
+    assert "外部" in output or "预建" in output or "baseline 全量 footprint" in output, output
+    assert _snapshot(db_path) == before
+    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert OWNERSHIP_TABLE not in _table_names(db_path)
+    assert set(NEW_TABLES) & _table_names(db_path) == {"agent_deliveries"}
+
+
+def test_downgrade_rejects_external_matching_table_in_partial_footprint(
+    phase_a_template: Path,
+    head_template: Path,
+    tmp_path: Path,
+) -> None:
+    db_path = _copy_db(phase_a_template, tmp_path, "external_downgrade.db")
+    _install_matching_delivery_table(db_path, head_template)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE alembic_version SET version_num = ?", (REVISION,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _insert_sentinel_campaign(db_path)
+    before = _snapshot(db_path)
+
+    result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    assert result.returncode != 0, result.stdout
+    output = result.stdout + result.stderr
+    assert "baseline 全量 footprint" in output or "外部预建" in output, output
+    assert _snapshot(db_path) == before
+    assert _alembic_version(db_path) == REVISION
+    assert set(NEW_TABLES) & _table_names(db_path) == {"agent_deliveries"}
+
+
+_FK_ON_RUNNER = r"""
+import json
+import sys
+
+import sqlalchemy.ext.asyncio as sa_async
+from sqlalchemy import event
+
+_orig_async_engine_from_config = sa_async.async_engine_from_config
+ddl_log = []
+
+
+def _patched_async_engine_from_config(*args, **kwargs):
+    engine = _orig_async_engine_from_config(*args, **kwargs)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _record_ddl(
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        upper = statement.lstrip().upper()
+        if upper.startswith(("DROP TABLE", "ALTER TABLE", "CREATE TABLE")):
+            ddl_log.append(" ".join(statement.split()))
+
+    return engine
+
+
+sa_async.async_engine_from_config = _patched_async_engine_from_config
+
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
+
+cfg = Config("alembic.ini")
+for step in sys.argv[1:]:
+    action, target = step.split(":", 1)
+    if action == "upgrade":
+        command.upgrade(cfg, target)
+    elif action == "downgrade":
+        command.downgrade(cfg, target)
+    else:
+        raise SystemExit(f"unknown action: {action}")
+print("DDL_LOG=" + json.dumps(ddl_log, ensure_ascii=False))
+"""
+
+
+def test_sqlite_foreign_keys_on_full_chain_and_downgrade_order(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "fk_on_chain.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _FK_ON_RUNNER,
+            "upgrade:head",
+            "downgrade:base",
+            "upgrade:head",
+        ],
+        cwd=BACKEND_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    log_lines = [
+        line for line in result.stdout.splitlines() if line.startswith("DDL_LOG=")
+    ]
+    assert log_lines, result.stdout
+    ddl_log = json.loads(log_lines[-1][len("DDL_LOG=") :])
+    dropped_tables = []
+    for statement in ddl_log:
+        match = re.match(
+            r'DROP TABLE(?:\s+IF EXISTS)?\s+"?([A-Za-z0-9_]+)"?',
+            statement,
+            re.IGNORECASE,
+        )
+        if match:
+            dropped_tables.append(match.group(1))
+    expected_drop_order = [
+        "plan_deltas",
+        "review_issues",
+        "wait_members",
+        "agent_waitpoints",
+        "agent_deliveries",
+        "agent_delegations",
+        "branch_dependencies",
+    ]
+    positions = [dropped_tables.index(name) for name in expected_drop_order]
+    assert positions == sorted(positions), dropped_tables
+    assert max(positions) < dropped_tables.index("research_branches")
+
+
+def test_phase_b_models_persistence_round_trip(tmp_path: Path) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    import app.models  # noqa: F401  注册全部模型
+    from app.database.base import Base
+    from app.models.collaboration import (
+        AgentDelegation,
+        AgentDelivery,
+        AgentWaitpoint,
+        PlanDelta,
+        ReviewIssue,
+        WaitMember,
+    )
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'roundtrip.db').as_posix()}")
+    Base.metadata.create_all(engine)
+    deadline = datetime(2027, 1, 20, 8, 0, 0)
+
+    with Session(engine) as session:
+        delegation = AgentDelegation(
+            campaign_id="C1",
+            delegation_key="dk-1",
+            attempt=2,
+            question_digest="q-digest",
+            input_digest="i-digest",
+            revision=3,
+            cycle=2,
+            branch_id="branch-1",
+            control_epoch=4,
+            source_turn="T1",
+            target_thread=None,
+            role="reviewer",
+            role_version="r3",
+            scope_ref="scope:review",
+            deliverable="ReviewReport@1",
+            deadline=deadline,
+            question="哪些入选理由无法回到本轮证据？",
+            input_refs=["evidence:E1"],
+            allowed_actions=["read", "report"],
+            grant_ref="G1",
+            state="pending",
+        )
+        delivery = AgentDelivery(
+            campaign_id="C1",
+            task="task-1",
+            digest="delivery-digest",
+            source_epoch=2,
+            snapshot_ref="snapshot-1",
+            usable=False,
+            reason="过期材料",
+            payload={"keys": ["row-1", "row-2"]},
+        )
+        waitpoint = AgentWaitpoint(
+            campaign_id="C1",
+            thread_id="TH1",
+            turn="T1",
+            generation=1,
+            policy="quorum",
+            quorum=2,
+            state="waiting",
+        )
+        session.add_all([delegation, delivery, waitpoint])
+        session.flush()
+        member = WaitMember(
+            waitpoint_id=waitpoint.id,
+            task="task-1",
+            required=True,
+            state="pending",
+        )
+        issue = ReviewIssue(
+            campaign_id="C1",
+            recommendation_id="R1",
+            recommendation_version=2,
+            evidence_snapshot_id="ES1",
+            candidate_ref="candidate-1",
+            kind="value_conflict",
+            blocking_scope="route.optimize",
+            reason="原始值冲突需重算",
+            filed_by="reviewer-1",
+            refs=["evidence:E1"],
+            status="open",
+        )
+        delta = PlanDelta(
+            campaign_id="C1",
+            base_revision=1,
+            cycle=2,
+            affected=["branch-a"],
+            reuse_refs=["evidence:E1"],
+            invalidated_refs=["evidence:E2"],
+            cost_bound=3,
+            decision="proposed",
+            plan_digest="plan-digest-1",
+            gaps=["缺失关键证据"],
+            decision_impact="若结果不同将改选候选",
+            stop_conditions=["预算不足停止"],
+            alternative_method_refs=["method-2"],
+            authorization_ref="G1",
+        )
+        session.add_all([member, issue, delta])
+        session.commit()
+        delegation_id = delegation.id
+        delivery_id = delivery.id
+        waitpoint_id = waitpoint.id
+        issue_id = issue.id
+        delta_id = delta.id
+
+    with Session(engine) as session:
+        read_delegation = session.get(AgentDelegation, delegation_id)
+        assert read_delegation is not None
+        assert read_delegation.question_digest == "q-digest"
+        assert read_delegation.input_digest == "i-digest"
+        assert read_delegation.revision == 3
+        assert read_delegation.cycle == 2
+        assert read_delegation.branch_id == "branch-1"
+        assert read_delegation.control_epoch == 4
+        assert read_delegation.target_thread is None
+        assert read_delegation.deadline == deadline
+        assert read_delegation.input_refs == ["evidence:E1"]
+        assert read_delegation.allowed_actions == ["read", "report"]
+
+        read_delivery = session.get(AgentDelivery, delivery_id)
+        assert read_delivery is not None
+        assert read_delivery.payload == {"keys": ["row-1", "row-2"]}
+        assert read_delivery.usable is False
+        assert read_delivery.reason == "过期材料"
+
+        read_waitpoint = session.get(AgentWaitpoint, waitpoint_id)
+        assert read_waitpoint is not None
+        assert read_waitpoint.quorum == 2
+        read_members = (
+            session.query(WaitMember)
+            .filter(WaitMember.waitpoint_id == waitpoint_id)
+            .all()
+        )
+        assert len(read_members) == 1
+        assert read_members[0].task == "task-1"
+        assert read_members[0].required is True
+
+        read_issue = session.get(ReviewIssue, issue_id)
+        assert read_issue is not None
+        assert read_issue.recommendation_version == 2
+        assert read_issue.evidence_snapshot_id == "ES1"
+        assert read_issue.reason == "原始值冲突需重算"
+        assert read_issue.filed_by == "reviewer-1"
+        assert read_issue.refs == ["evidence:E1"]
+
+        read_delta = session.get(PlanDelta, delta_id)
+        assert read_delta is not None
+        assert read_delta.gaps == ["缺失关键证据"]
+        assert read_delta.decision_impact == "若结果不同将改选候选"
+        assert read_delta.stop_conditions == ["预算不足停止"]
+        assert read_delta.alternative_method_refs == ["method-2"]
+        assert read_delta.authorization_ref == "G1"
+        assert read_delta.invalidated_refs == ["evidence:E2"]

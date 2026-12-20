@@ -5,24 +5,35 @@ agent_waitpoints / wait_members / review_issues / plan_deltas；为
 research_branches 追加扩展列 controller / paused / required / input_digest /
 route_state；并维护 ``arch_v2_table_ownership`` 归属账本。
 
-结构签名与归属：
+结构签名与归属（任何 DDL 前预检）：
 
-* 基线迁移 ``20260624_01`` 通过 ``Base.metadata.create_all(checkfirst=True)`` 建表，
-  ``app.models`` 已注册全部模型，因此基线可能提前建出本迁移的表/扩展列。
-* **任何 DDL 前**先对全部已存在的目标表做完整结构签名校验：列（name / type /
-  nullable / server_default / primary_key）、唯一约束（名称+列组合）、索引（名称+
-  列+unique）、外键（本地列→目标表列+ondelete）；JSON 与 JSONB 归一为同一类型。
-  任一不匹配抛 ``RuntimeError`` 且不执行任何 DDL。扩展列逐列校验 type/nullable/
-  server_default，缺失才追加。
-* ``upgrade``：预检 → 记录每个表/扩展列/账本表的归属（已存在且签名匹配记
-  ``preexisting``，本迁移创建/加列记 ``migration``）→ 仅创建/补齐缺失项 → upsert
-  本 revision 的账本行。
-* ``downgrade``：预检 → 每个仍存在的对象必须有本 revision 账本记录，否则
-  ``RuntimeError``（无法证明归属，拒绝删除）→ 仅删除归属为 ``migration`` 的对象
-  （先扩展列，再逆序删表；``preexisting`` 保留交给 baseline 清理）→ 删除本 revision
-  账本行（若账本表本身归属 ``migration`` 且已清空则一并 drop）。
+* 列（name / type / nullable / server_default），类型按当前 bind 方言取模型
+  ``dialect_impl`` 后编译归一：PostgreSQL 期望 JSONB、SQLite 期望 JSON，JSON 与
+  JSONB 不再跨方言混同；
+* 主键通过 ``inspector.get_pk_constraint(table)["constrained_columns"]`` 有序比较
+  （不依赖各列字典里的 ``primary_key`` 标记，兼容 PostgreSQL 反射）；
+* 唯一约束（名称+列组合）、索引（名称+有序列+unique+无额外谓词/表达式/选项）、
+  外键（本地列→目标表列+ondelete）；
+* research_branches 5 个扩展列逐列校验 type/nullable/server_default。
 
-JSONB：规则/清单类列使用 ``sa.JSON().with_variant(JSONB, "postgresql")``。
+状态分类与归属：
+
+* baseline 全量 footprint（Base.metadata 所有表均存在且 7 表+5 扩展列签名匹配）
+  → 记账归属 ``baseline``，不建表/不加列；
+* 干净迁移路径（7 表全不存在、扩展列全不存在）→ 创建/加列，记账归属
+  ``migration``；
+* 重升级路径（7 表全不存在、扩展列均存在且签名匹配）→ 仅建 7 表并记
+  ``migration``，扩展列记 ``baseline``；
+* 其它混合/部分存在/签名不符 → 视为外部预建，直接 RuntimeError 不做任何 DDL。
+
+账本优先：upgrade 重跑时，本 revision 已有账本行校验后原样沿用，只对无记录对象
+补记，绝不把已记账的 ``migration`` 改判为 ``baseline``。
+
+downgrade：先预检签名与 baseline footprint，再要求每个仍存在对象都有合法账本记录；
+先按子表逆序删除全部 7 张目标表（``baseline``/``migration`` 均删，确保随后 A 迁移
+可删父表），扩展列仅在归属 ``migration`` 时删除（``baseline`` 扩展列保留，A 迁移
+已允许 base+扩展列签名），最后删本 revision 账本行并在账本表归属 ``migration`` 且
+清空时 drop 账本表。
 
 Revision ID: 20261220_02
 Revises: 20261220_01
@@ -39,6 +50,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.common.time import utcnow
+from app.database.base import Base
 from app.models.campaigns import ResearchBranch
 from app.models.collaboration import (
     AgentDelegation,
@@ -77,8 +89,14 @@ BRANCH_EXTENSION_COLUMNS: tuple[str, ...] = (
 OWNERSHIP_TABLE = "arch_v2_table_ownership"
 OWNERSHIP_OBJECT_TABLE = "table"
 OWNERSHIP_OBJECT_COLUMN = "column"
+OWNERSHIP_BASELINE = "baseline"
 OWNERSHIP_MIGRATION = "migration"
-OWNERSHIP_PREEXISTING = "preexisting"
+OWNERSHIP_LEGACY_PREEXISTING = "preexisting"
+#: 兼容旧名称：新账本统一使用 baseline。
+OWNERSHIP_PREEXISTING = OWNERSHIP_BASELINE
+OWNERSHIP_VALUES: frozenset[str] = frozenset(
+    {OWNERSHIP_BASELINE, OWNERSHIP_MIGRATION}
+)
 
 #: 7 张新表的期望列签名（与 app/models/collaboration.py 及本迁移 create_table 一致）。
 EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
@@ -235,8 +253,37 @@ def _json_type() -> sa.types.TypeEngine:
     return sa.JSON().with_variant(JSONB, "postgresql")
 
 
+def _normalize_ownership(value: str) -> str:
+    """把历史 ``preexisting`` 别名归一为 ``baseline``，其余原样返回。"""
+    if value == OWNERSHIP_LEGACY_PREEXISTING:
+        return OWNERSHIP_BASELINE
+    return value
+
+
+def _validate_ledger_values(ledger: dict[tuple[str, str], str]) -> None:
+    invalid = [
+        f"{object_type}:{object_name}={value}"
+        for (object_type, object_name), value in ledger.items()
+        if _normalize_ownership(value) not in OWNERSHIP_VALUES
+    ]
+    if invalid:
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝执行：归属账本含非法归属值：" + "；".join(invalid)
+        )
+
+
+def _expected_column_type(column: sa.Column, dialect: sa.engine.Dialect) -> str:
+    """按当前 bind 方言取模型列的 ``dialect_impl`` 再归一类型文本。"""
+    column_type = column.type
+    try:
+        impl_type = column_type.dialect_impl(dialect)
+    except Exception:
+        impl_type = column_type
+    return _normalize_type(impl_type, dialect)
+
+
 def _normalize_type(type_value: Any, dialect: sa.engine.Dialect) -> str:
-    """按当前方言归一并比较类型：JSON / JSONB 视为同一族，时间/布尔/整数归一。"""
+    """编译并归一类型文本；JSON 与 JSONB 在各方言内分别比较，不跨方言混同。"""
     if type_value is None:
         return ""
     if isinstance(type_value, str):
@@ -250,8 +297,6 @@ def _normalize_type(type_value: Any, dialect: sa.engine.Dialect) -> str:
     raw = re.sub(r"\s*\(\s*", "(", raw)
     raw = re.sub(r"\s*\)", ")", raw)
     raw = re.sub(r"\s*,\s*", ",", raw)
-    if raw.startswith("JSON"):
-        return "JSON"
     if raw.startswith("CHARACTER VARYING"):
         raw = "VARCHAR" + raw[len("CHARACTER VARYING") :]
     if raw in {"TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP", "DATETIME"}:
@@ -296,7 +341,7 @@ def _normalize_server_default(value: Any, type_name: str) -> str | None:
 
 
 def _expected_column_signature(column: sa.Column, dialect: sa.engine.Dialect) -> dict[str, Any]:
-    type_name = _normalize_type(column.type, dialect)
+    type_name = _expected_column_type(column, dialect)
     server_default = None
     if column.server_default is not None:
         server_default = _normalize_server_default(column.server_default.arg, type_name)
@@ -305,7 +350,6 @@ def _expected_column_signature(column: sa.Column, dialect: sa.engine.Dialect) ->
         "type": type_name,
         "nullable": bool(column.nullable),
         "server_default": server_default,
-        "primary_key": bool(column.primary_key),
     }
 
 
@@ -319,8 +363,81 @@ def _reflected_column_signature(
         "type": type_name,
         "nullable": bool(column.get("nullable", True)),
         "server_default": _normalize_server_default(column.get("default"), type_name),
-        "primary_key": bool(column.get("primary_key")),
     }
+
+
+def _has_index_predicate(
+    inspector: Any,
+    table_name: str,
+    index_name: str,
+    dialect: sa.engine.Dialect,
+) -> bool:
+    """检查 SQLite sqlite_master.sql 或 PG pg_indexes.indexdef 是否含 WHERE。"""
+    if not index_name:
+        return False
+    dialect_name = (getattr(dialect, "name", "") or "").lower()
+    bind = getattr(inspector, "bind", None)
+    if bind is None:
+        return False
+    try:
+        if dialect_name == "sqlite":
+            row = bind.execute(
+                sa.text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type='index' AND tbl_name=:table_name AND name=:index_name"
+                ),
+                {"table_name": table_name, "index_name": index_name},
+            ).fetchone()
+            sql = row[0] if row else None
+        elif dialect_name == "postgresql":
+            row = bind.execute(
+                sa.text(
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE schemaname = current_schema() AND indexname=:index_name"
+                ),
+                {"index_name": index_name},
+            ).fetchone()
+            sql = row[0] if row else None
+        else:
+            return False
+    except Exception:
+        return False
+    return bool(sql and re.search(r"\bWHERE\b", str(sql), re.IGNORECASE))
+
+
+def _index_extra_details(
+    inspector: Any,
+    table_name: str,
+    index: dict[str, Any],
+    dialect: sa.engine.Dialect,
+) -> tuple[str, ...]:
+    """收集索引的额外谓词/表达式/选项；非空即视为与模型普通索引不匹配。"""
+    details: list[str] = []
+    index_name = index.get("name") or ""
+    if index.get("expressions"):
+        details.append("expression")
+    columns = tuple(index.get("column_names") or ())
+    if not columns or any(column is None for column in columns):
+        details.append("expression")
+    dialect_options = index.get("dialect_options") or {}
+    for key, value in dialect_options.items():
+        if value not in (None, {}, [], ()):
+            details.append(f"dialect_options:{key}")
+    standard_keys = {
+        "name",
+        "column_names",
+        "unique",
+        "dialect_options",
+        "duplicates_constraint",
+    }
+    for key, value in index.items():
+        if key in standard_keys:
+            continue
+        if value not in (None, False, {}, [], ()):
+            details.append(f"option:{key}")
+    if _has_index_predicate(inspector, table_name, index_name, dialect):
+        details.append("partial")
+    return tuple(sorted(set(details)))
 
 
 def _expected_table_signature(table: sa.Table, dialect: sa.engine.Dialect) -> dict[str, Any]:
@@ -328,6 +445,7 @@ def _expected_table_signature(table: sa.Table, dialect: sa.engine.Dialect) -> di
         column.name: _expected_column_signature(column, dialect)
         for column in table.columns
     }
+    primary_key = tuple(column.name for column in table.primary_key.columns)
     unique_constraints: set[tuple[str, tuple[str, ...]]] = set()
     for constraint in table.constraints:
         if isinstance(constraint, sa.UniqueConstraint):
@@ -337,13 +455,14 @@ def _expected_table_signature(table: sa.Table, dialect: sa.engine.Dialect) -> di
                     tuple(column.name for column in constraint.columns),
                 )
             )
-    indexes: set[tuple[str, tuple[str, ...], bool]] = set()
+    indexes: set[tuple[str, tuple[str, ...], bool, tuple[str, ...]]] = set()
     for index in table.indexes:
         indexes.add(
             (
                 index.name or "",
                 tuple(column.name for column in index.columns),
                 bool(index.unique),
+                (),
             )
         )
     foreign_keys: set[tuple[tuple[str, ...], str, tuple[str, ...], str]] = set()
@@ -364,6 +483,7 @@ def _expected_table_signature(table: sa.Table, dialect: sa.engine.Dialect) -> di
         )
     return {
         "columns": columns,
+        "primary_key": primary_key,
         "unique_constraints": unique_constraints,
         "indexes": indexes,
         "foreign_keys": foreign_keys,
@@ -371,7 +491,7 @@ def _expected_table_signature(table: sa.Table, dialect: sa.engine.Dialect) -> di
 
 
 def _reflected_table_signature(
-    inspector: sa.engine.reflection.Inspector,
+    inspector: Any,
     table_name: str,
     dialect: sa.engine.Dialect,
 ) -> dict[str, Any]:
@@ -379,6 +499,9 @@ def _reflected_table_signature(
         column["name"]: _reflected_column_signature(column, dialect)
         for column in inspector.get_columns(table_name)
     }
+    pk_getter = getattr(inspector, "get_pk_constraint", None)
+    pk_info = pk_getter(table_name) if pk_getter is not None else {}
+    primary_key = tuple((pk_info or {}).get("constrained_columns") or ())
     unique_constraints: set[tuple[str, tuple[str, ...]]] = set()
     unique_names: set[str] = set()
     for constraint in inspector.get_unique_constraints(table_name):
@@ -386,20 +509,16 @@ def _reflected_table_signature(
         unique_constraints.add((name, tuple(constraint.get("column_names") or ())))
         if name:
             unique_names.add(name)
-    indexes: set[tuple[str, tuple[str, ...], bool]] = set()
+    indexes: set[tuple[str, tuple[str, ...], bool, tuple[str, ...]]] = set()
     for index in inspector.get_indexes(table_name):
         name = index.get("name") or ""
         if not name or name.startswith("sqlite_autoindex_"):
             continue
         if index.get("duplicates_constraint") or name in unique_names:
             continue
-        indexes.add(
-            (
-                name,
-                tuple(index.get("column_names") or ()),
-                bool(index.get("unique")),
-            )
-        )
+        columns_tuple = tuple(index.get("column_names") or ())
+        details = _index_extra_details(inspector, table_name, index, dialect)
+        indexes.add((name, columns_tuple, bool(index.get("unique")), details))
     foreign_keys: set[tuple[tuple[str, ...], str, tuple[str, ...], str]] = set()
     for fk in inspector.get_foreign_keys(table_name):
         foreign_keys.add(
@@ -412,6 +531,7 @@ def _reflected_table_signature(
         )
     return {
         "columns": columns,
+        "primary_key": primary_key,
         "unique_constraints": unique_constraints,
         "indexes": indexes,
         "foreign_keys": foreign_keys,
@@ -440,10 +560,6 @@ def _diff_column_signatures(
             "server_default 不一致"
             f"（期望之一 {sorted(map(str, allowed_defaults))}，实际 {actual['server_default']!r}）"
         )
-    if expected["primary_key"] != actual["primary_key"]:
-        diffs.append(
-            f"主键标记不一致（期望 {expected['primary_key']}，实际 {actual['primary_key']}）"
-        )
     return diffs
 
 
@@ -465,6 +581,10 @@ def _diff_table_signatures(
         )
         for detail in column_diffs:
             diffs.append(f"列 {name} {detail}")
+    if expected["primary_key"] != actual["primary_key"]:
+        diffs.append(
+            f"主键不一致（期望 {expected['primary_key']}，实际 {actual['primary_key']}）"
+        )
     for key, label in (
         ("unique_constraints", "唯一约束"),
         ("indexes", "索引"),
@@ -480,7 +600,7 @@ def _diff_table_signatures(
 
 
 def _validate_existing_structure(
-    inspector: sa.engine.reflection.Inspector,
+    inspector: Any,
     existing_tables: set[str],
     dialect: sa.engine.Dialect,
     *,
@@ -519,8 +639,6 @@ def _validate_existing_structure(
                 actual_columns[column_name],
                 dialect,
             )
-            # route_state 在 baseline create_all 路径无 DDL 默认（ORM 侧 default=dict），
-            # 在迁移补列路径为已有行写入 server_default "{}"，两种形态均视为合规。
             allowed_defaults = (
                 {None, "{}"} if column_name == "route_state" else None
             )
@@ -539,6 +657,71 @@ def _validate_existing_structure(
             f"迁移 20261220_02 拒绝{action}：已存在对象结构签名与迁移期望不一致："
             + " || ".join(problems)
             + "。未执行任何建表/加列/删表/删列。"
+        )
+
+
+def _baseline_footprint_tables() -> set[str]:
+    """当前 Base.metadata 注册的全部业务表（baseline create_all 的完整 footprint）。"""
+    return set(Base.metadata.tables.keys())
+
+
+def _classify_upgrade_state(
+    existing_tables: set[str],
+    branch_columns: set[str],
+    ledger: dict[tuple[str, str], str],
+) -> str:
+    """分类 upgrade 状态；外部/部分存在在任何 DDL 前拒绝。"""
+    baseline_missing = _baseline_footprint_tables() - existing_tables
+    target_present = [name for name in TABLE_NAMES if name in existing_tables]
+    ext_present = [
+        name for name in BRANCH_EXTENSION_COLUMNS if name in branch_columns
+    ]
+    if not baseline_missing and len(target_present) == len(TABLE_NAMES) and len(ext_present) == len(
+        BRANCH_EXTENSION_COLUMNS
+    ):
+        return "baseline"
+    if len(target_present) == len(TABLE_NAMES) and len(ext_present) == len(
+        BRANCH_EXTENSION_COLUMNS
+    ):
+        present_keys = [
+            (OWNERSHIP_OBJECT_TABLE, name) for name in target_present
+        ] + [
+            (OWNERSHIP_OBJECT_COLUMN, f"research_branches.{name}")
+            for name in ext_present
+        ]
+        unrecorded = [key for key in present_keys if key not in ledger]
+        if unrecorded:
+            raise RuntimeError(
+                "迁移 20261220_02 拒绝执行：数据库非 baseline 全量 footprint 且存在"
+                f"未记账的同名目标对象（视为外部预建）：{unrecorded}。未执行任何 DDL。"
+            )
+        return "existing_recorded"
+    if len(target_present) == 0:
+        if len(ext_present) == 0:
+            return "clean_migration"
+        if len(ext_present) == len(BRANCH_EXTENSION_COLUMNS):
+            return "reupgrade"
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝执行：research_branches 扩展列仅部分存在，"
+            "视为外部/混合状态。未执行任何 DDL。"
+        )
+    if 0 < len(target_present) < len(TABLE_NAMES):
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝执行：目标表仅部分存在（视为外部/混合预建）："
+            f"{target_present}。未执行任何 DDL。"
+        )
+    raise RuntimeError(
+        "迁移 20261220_02 拒绝执行：目标表与扩展列状态混合或与 baseline footprint"
+        "不一致（视为外部预建）。未执行任何 DDL。"
+    )
+
+
+def _ensure_downgrade_footprint(existing_tables: set[str]) -> None:
+    missing = sorted(_baseline_footprint_tables() - existing_tables)
+    if missing:
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝回滚：数据库不是 baseline 全量 footprint，"
+            f"缺少表 {missing}（存在外部预建/混合对象）。未删除任何表或列。"
         )
 
 
@@ -840,38 +1023,41 @@ def _extension_column_definitions() -> dict[str, sa.Column]:
     }
 
 
-def _replace_ownership_rows(
+def _insert_missing_ownership_rows(
     bind: sa.engine.Connection,
     records: list[tuple[str, str, str]],
 ) -> None:
-    """先删除本 revision 旧账本行，再写入本轮归属记录。"""
-    bind.execute(
-        sa.text(f"DELETE FROM {OWNERSHIP_TABLE} WHERE revision = :revision"),
-        {"revision": revision},
-    )
+    """仅向账本补记无记录对象；已有记录校验并原样沿用。"""
+    existing = _read_ownership_rows(bind)
+    _validate_ledger_values(existing)
     now = utcnow()
-    rows = [
-        {
-            "id": str(uuid.uuid4()),
-            "revision": revision,
-            "object_type": object_type,
-            "object_name": object_name,
-            "ownership": ownership,
-            "created_at": now,
-            "updated_at": now,
-        }
-        for object_type, object_name, ownership in records
-    ]
-    if rows:
-        bind.execute(
-            sa.text(
-                f"INSERT INTO {OWNERSHIP_TABLE} "
-                "(id, revision, object_type, object_name, ownership, created_at, updated_at) "
-                "VALUES (:id, :revision, :object_type, :object_name, :ownership, "
-                ":created_at, :updated_at)"
-            ),
-            rows,
+    rows = []
+    for object_type, object_name, ownership in records:
+        key = (object_type, object_name)
+        if key in existing:
+            continue
+        rows.append(
+            {
+                "id": str(uuid.uuid4()),
+                "revision": revision,
+                "object_type": object_type,
+                "object_name": object_name,
+                "ownership": ownership,
+                "created_at": now,
+                "updated_at": now,
+            }
         )
+    if not rows:
+        return
+    bind.execute(
+        sa.text(
+            f"INSERT INTO {OWNERSHIP_TABLE} "
+            "(id, revision, object_type, object_name, ownership, created_at, updated_at) "
+            "VALUES (:id, :revision, :object_type, :object_name, :ownership, "
+            ":created_at, :updated_at)"
+        ),
+        rows,
+    )
 
 
 def _read_ownership_rows(bind: sa.engine.Connection) -> dict[tuple[str, str], str]:
@@ -885,6 +1071,13 @@ def _read_ownership_rows(bind: sa.engine.Connection) -> dict[tuple[str, str], st
     return {(row[0], row[1]): row[2] for row in result}
 
 
+def _delete_ownership_rows(bind: sa.engine.Connection) -> None:
+    bind.execute(
+        sa.text(f"DELETE FROM {OWNERSHIP_TABLE} WHERE revision = :revision"),
+        {"revision": revision},
+    )
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
@@ -896,60 +1089,77 @@ def upgrade() -> None:
         dialect,
         action="执行",
     )
+    if "research_branches" not in existing_tables:
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝执行：缺少研究分支基础表 research_branches。"
+            "未执行任何 DDL。"
+        )
 
     ownership_table_exists = OWNERSHIP_TABLE in existing_tables
-    branch_columns: set[str] = set()
-    if "research_branches" in existing_tables:
-        branch_columns = {
-            column["name"] for column in inspector.get_columns("research_branches")
-        }
+    branch_columns = {
+        column["name"] for column in inspector.get_columns("research_branches")
+    }
+    existing_ledger = (
+        _read_ownership_rows(bind) if ownership_table_exists else {}
+    )
+    _validate_ledger_values(existing_ledger)
+    state = _classify_upgrade_state(existing_tables, branch_columns, existing_ledger)
 
-    ownership_records: list[tuple[str, str, str]] = []
+    proposed: list[tuple[str, str, str]] = []
     for table_name in TABLE_NAMES:
-        ownership_records.append(
+        existing = table_name in existing_tables
+        if state == "baseline":
+            ownership = OWNERSHIP_BASELINE
+        elif state in {"clean_migration", "reupgrade"}:
+            ownership = OWNERSHIP_BASELINE if existing else OWNERSHIP_MIGRATION
+        else:
+            ownership = OWNERSHIP_BASELINE
+        proposed.append((OWNERSHIP_OBJECT_TABLE, table_name, ownership))
+    for column_name in BRANCH_EXTENSION_COLUMNS:
+        existing = column_name in branch_columns
+        if state == "baseline":
+            ownership = OWNERSHIP_BASELINE
+        elif state == "clean_migration":
+            ownership = OWNERSHIP_BASELINE if existing else OWNERSHIP_MIGRATION
+        elif state == "reupgrade":
+            ownership = OWNERSHIP_BASELINE
+        else:
+            ownership = OWNERSHIP_BASELINE
+        proposed.append(
             (
-                OWNERSHIP_OBJECT_TABLE,
-                table_name,
-                OWNERSHIP_PREEXISTING if table_name in existing_tables else OWNERSHIP_MIGRATION,
+                OWNERSHIP_OBJECT_COLUMN,
+                f"research_branches.{column_name}",
+                ownership,
             )
         )
-    if "research_branches" in existing_tables:
-        for column_name in BRANCH_EXTENSION_COLUMNS:
-            ownership_records.append(
-                (
-                    OWNERSHIP_OBJECT_COLUMN,
-                    f"research_branches.{column_name}",
-                    OWNERSHIP_PREEXISTING
-                    if column_name in branch_columns
-                    else OWNERSHIP_MIGRATION,
-                )
-            )
-    ownership_records.append(
-        (
-            OWNERSHIP_OBJECT_TABLE,
-            OWNERSHIP_TABLE,
-            OWNERSHIP_PREEXISTING if ownership_table_exists else OWNERSHIP_MIGRATION,
+    if state == "clean_migration" and not ownership_table_exists:
+        ownership_table_ownership = OWNERSHIP_MIGRATION
+    elif state == "baseline":
+        ownership_table_ownership = OWNERSHIP_BASELINE
+    else:
+        ownership_table_ownership = (
+            OWNERSHIP_BASELINE if ownership_table_exists else OWNERSHIP_MIGRATION
         )
+    proposed.append(
+        (OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE, ownership_table_ownership)
     )
 
     if not ownership_table_exists:
         _create_ownership_table()
-
     for table_name in TABLE_NAMES:
         if table_name not in existing_tables:
             _CREATE_FUNCTIONS[table_name]()
-
-    if "research_branches" in existing_tables:
+    if state == "clean_migration":
         definitions = _extension_column_definitions()
         for column_name in BRANCH_EXTENSION_COLUMNS:
             if column_name not in branch_columns:
                 op.add_column("research_branches", definitions[column_name])
 
-    _replace_ownership_rows(bind, ownership_records)
+    _insert_missing_ownership_rows(bind, proposed)
 
 
 def downgrade() -> None:
-    """预检签名与账本归属后，仅删除归属 migration 的对象，最后清理账本行。"""
+    """预检签名/账本后先删子表并清理归属对象，最后清理账本行。"""
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     dialect = bind.dialect
@@ -960,16 +1170,18 @@ def downgrade() -> None:
         dialect,
         action="回滚",
     )
+    _ensure_downgrade_footprint(existing_tables)
 
     ownership_table_exists = OWNERSHIP_TABLE in existing_tables
-    ledger = _read_ownership_rows(bind) if ownership_table_exists else {}
+    raw_ledger = _read_ownership_rows(bind) if ownership_table_exists else {}
+    _validate_ledger_values(raw_ledger)
+    ledger = {
+        key: _normalize_ownership(value) for key, value in raw_ledger.items()
+    }
 
-    branch_columns: set[str] = set()
-    if "research_branches" in existing_tables:
-        branch_columns = {
-            column["name"] for column in inspector.get_columns("research_branches")
-        }
-
+    branch_columns = {
+        column["name"] for column in inspector.get_columns("research_branches")
+    }
     existing_objects: list[tuple[str, str]] = [
         (OWNERSHIP_OBJECT_TABLE, table_name)
         for table_name in TABLE_NAMES
@@ -988,17 +1200,10 @@ def downgrade() -> None:
         for object_type, object_name in existing_objects
         if (object_type, object_name) not in ledger
     ]
-    invalid_records = [
-        f"{object_type}:{object_name}={ledger[(object_type, object_name)]}"
-        for object_type, object_name in existing_objects
-        if (object_type, object_name) in ledger
-        and ledger[(object_type, object_name)]
-        not in {OWNERSHIP_MIGRATION, OWNERSHIP_PREEXISTING}
-    ]
-    if missing_records or invalid_records:
+    if missing_records:
         raise RuntimeError(
-            "迁移 20261220_02 拒绝回滚：缺少或无法识别归属账本记录，无法证明对象归属："
-            + "；".join(missing_records + invalid_records)
+            "迁移 20261220_02 拒绝回滚：缺少归属账本记录，无法证明对象归属："
+            + "；".join(missing_records)
             + "。未删除任何表或列。"
         )
 
@@ -1008,6 +1213,12 @@ def downgrade() -> None:
         else None
     )
 
+    # 先按逆序删除子表（baseline 与 migration 归属均删，确保 A 迁移可删父表）
+    for table_name in reversed(TABLE_NAMES):
+        if table_name in existing_tables:
+            op.drop_table(table_name)
+
+    # 扩展列仅在归属 migration 时删除；baseline 扩展列保留给 A 迁移签名兼容。
     extension_to_drop = [
         column_name
         for column_name in reversed(BRANCH_EXTENSION_COLUMNS)
@@ -1020,18 +1231,8 @@ def downgrade() -> None:
             for column_name in extension_to_drop:
                 batch_op.drop_column(column_name)
 
-    for table_name in reversed(TABLE_NAMES):
-        if (
-            table_name in existing_tables
-            and ledger.get((OWNERSHIP_OBJECT_TABLE, table_name)) == OWNERSHIP_MIGRATION
-        ):
-            op.drop_table(table_name)
-
     if ownership_table_exists:
-        bind.execute(
-            sa.text(f"DELETE FROM {OWNERSHIP_TABLE} WHERE revision = :revision"),
-            {"revision": revision},
-        )
+        _delete_ownership_rows(bind)
         if ownership_table_ownership == OWNERSHIP_MIGRATION:
             remaining = bind.execute(
                 sa.text(f"SELECT COUNT(*) FROM {OWNERSHIP_TABLE}")
