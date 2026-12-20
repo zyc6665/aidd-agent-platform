@@ -73,7 +73,6 @@ ALLOWED_HOST_SUFFIXES = (
     ".cluster.local",
     "w3.org",
     "purl.org",
-    "json-schema.org",
     "schemas.xmlsoap.org",
     "xmlns.com",
     "127.0.0.1",

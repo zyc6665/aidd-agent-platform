@@ -6,6 +6,7 @@ import pytest
 
 from app.services.campaigns.policy import (
     NON_SEMANTIC_SCOPE_FIELDS,
+    SCOPE_DIGEST_FIELDS,
     PolicyViolationError,
     scope_covers,
     scope_digest,
@@ -32,19 +33,29 @@ def test_scope_digest_is_stable_across_key_order():
     assert scope_digest(base) == scope_digest(reordered)
 
 
-def test_scope_digest_is_sensitive_to_extra_semantic_field():
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"project_id": "P2"},
+        {"campaign_id": "C2"},
+        {"revision": 2},
+        {"input_refs": ["S1"]},
+        {"tool_versions": {"dock": "2.0"}},
+        {"allowed_actions": ["preview"]},
+        {"derivation_limits": {"max_rounds": 3}},
+    ],
+)
+def test_scope_digest_is_sensitive_to_every_semantic_field(patch: dict):
     base = _base_scope()
-    with_extra = {**base, "extra_semantic_scope": "delta"}
-    assert scope_digest(with_extra) != scope_digest(base)
-    assert scope_digest({**base, "extra_semantic_scope": "delta"}) != scope_digest(
-        {**base, "extra_semantic_scope": "other"}
-    )
+    assert scope_digest({**base, **patch}) != scope_digest(base)
 
 
-def test_scope_digest_changes_when_semantic_value_changes():
-    base = _base_scope()
-    assert scope_digest({**base, "allowed_actions": ["preview"]}) != scope_digest(base)
-    assert scope_digest({**base, "revision": 2}) != scope_digest(base)
+def test_scope_digest_rejects_unknown_field():
+    scope = {**_base_scope(), "mystery_flag": True}
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_digest(scope)
+    assert exc_info.value.reason == "UNKNOWN_SCOPE_FIELDS"
+    assert exc_info.value.fields == ("mystery_flag",)
 
 
 @pytest.mark.parametrize("field", NON_SEMANTIC_SCOPE_FIELDS)
@@ -96,6 +107,23 @@ def test_scope_covers_accepts_subset_and_list_subset():
     assert scope_covers(grant, requested)
 
 
+@pytest.mark.parametrize("field", SCOPE_DIGEST_FIELDS)
+def test_scope_covers_rejects_when_requested_omits_grant_field(field: str):
+    """requested 省略但 grant 带有该限制 → 未覆盖，不能默默放宽。"""
+    grant = _base_scope()
+    requested = {key: value for key, value in _base_scope().items() if key != field}
+    assert not scope_covers(grant, requested)
+
+
+def test_scope_covers_skips_fields_absent_on_both_sides():
+    grant = _base_scope()
+    requested = _base_scope()
+    for key in ("allowed_actions", "derivation_limits"):
+        grant.pop(key)
+        requested.pop(key)
+    assert scope_covers(grant, requested)
+
+
 @pytest.mark.parametrize(
     "patch",
     [
@@ -103,13 +131,32 @@ def test_scope_covers_accepts_subset_and_list_subset():
         {"tool_versions": {"dock": "2.0"}},
         {"allowed_actions": ["preview", "handoff"]},
         {"revision": 2},
-        {"extra_semantic_scope": "delta"},
     ],
 )
 def test_scope_covers_rejects_uncovered_semantic_changes(patch: dict):
     grant = _base_scope()
     requested = {**_base_scope(), **patch}
     assert not scope_covers(grant, requested)
+
+
+def test_scope_covers_rejects_semantic_field_missing_from_grant():
+    grant = {key: value for key, value in _base_scope().items() if key != "allowed_actions"}
+    requested = _base_scope()
+    assert not scope_covers(grant, requested)
+
+
+@pytest.mark.parametrize("side", ["grant", "requested"])
+def test_scope_covers_rejects_unknown_field(side: str):
+    grant = _base_scope()
+    requested = _base_scope()
+    if side == "grant":
+        grant["mystery_flag"] = True
+    else:
+        requested["mystery_flag"] = True
+    with pytest.raises(PolicyViolationError) as exc_info:
+        scope_covers(grant, requested)
+    assert exc_info.value.reason == "UNKNOWN_SCOPE_FIELDS"
+    assert exc_info.value.fields == ("mystery_flag",)
 
 
 def test_scope_covers_ignores_non_semantic_fields():
@@ -121,11 +168,6 @@ def test_scope_covers_ignores_non_semantic_fields():
         "request_id": "r-1",
     }
     assert scope_covers(grant, requested)
-
-
-def test_scope_covers_allows_grant_with_extra_semantic_field():
-    grant = {**_base_scope(), "extra_grant_field": "allowed"}
-    assert scope_covers(grant, _base_scope())
 
 
 @pytest.mark.parametrize("value", [0, 0.0, 1, 12.5])

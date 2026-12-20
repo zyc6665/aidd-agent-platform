@@ -15,4 +15,8 @@ python scripts/check_arch_design_consistency.py --package packages/contracts/arc
 python -m pytest test/test_arch_v2_contracts.py -q
 ```
 
+> 为满足内网离线合规，契约文件已移除公网 `$schema` 标识（schema 文件与 openapi
+> 内嵌 schema 均不再携带该键）；示例与 schema 校验统一由校验脚本使用
+> `jsonschema.Draft202012Validator` 显式指定 2020-12 草案，不依赖 `$schema`。
+
 契约不要手工改：变更应回到 v2.0 工程包生成后重新抽取，再跑上面两条校验。

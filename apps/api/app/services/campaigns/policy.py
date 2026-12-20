@@ -77,12 +77,21 @@ def unknown_scope_fields(scope: Mapping[str, Any]) -> list[str]:
     return [key for key in scope if key not in allowed]
 
 
+def _ensure_known_scope_fields(scope: Mapping[str, Any]) -> None:
+    """未知字段直接拒绝：不在语义字段表也不在非语义字段清单中的一律报错。"""
+    unknown = unknown_scope_fields(scope)
+    if unknown:
+        raise PolicyViolationError("UNKNOWN_SCOPE_FIELDS", unknown)
+
+
 def scope_digest(scope: Mapping[str, Any]) -> str:
     """计算授权范围摘要（sha256 十六进制）。
 
     对全部授权语义字段做规范序列化（键排序、无多余空白），不纳入展示文案、
-    请求时间与临时链接等非语义字段；任何新增语义字段都会改变摘要。
+    请求时间与临时链接等非语义字段；任何语义字段变化都会改变摘要。入口先校验
+    未知字段，存在未知字段时抛出 :class:`PolicyViolationError`。
     """
+    _ensure_known_scope_fields(scope)
     payload = _semantic_fields(scope)
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -94,9 +103,7 @@ def validate_scope(scope: Mapping[str, Any]) -> list[str]:
     直接拒绝并抛出 :class:`PolicyViolationError`；其余情况返回缺失或为空的必需
     字段名列表（空列表表示通过）。非语义字段允许存在但被忽略。
     """
-    unknown = unknown_scope_fields(scope)
-    if unknown:
-        raise PolicyViolationError("UNKNOWN_SCOPE_FIELDS", unknown)
+    _ensure_known_scope_fields(scope)
     return [
         key
         for key in REQUIRED_SCOPE_FIELDS
@@ -111,13 +118,41 @@ def validate_budget_limit(budget_limit: float) -> None:
 
 
 def scope_covers(grant_scope: Mapping[str, Any], requested_scope: Mapping[str, Any]) -> bool:
-    """判断已有授权范围是否覆盖新请求范围（逐字段子集判断）。
+    """判断已有授权范围是否覆盖新请求范围（逐字段比较）。
 
-    仅比较授权语义字段：非语义元数据字段在两侧都被忽略，与 :func:`scope_digest`
-    的字段口径保持一致。
+    **缺失即不放行（不能证明覆盖）**：无法证明被已有授权覆盖的字段一律视为未覆盖。
+    规则如下：
+
+    - 任一入参含未知字段（不在 ``SCOPE_DIGEST_FIELDS`` 且不在
+      ``NON_SEMANTIC_SCOPE_FIELDS``）时抛出 :class:`PolicyViolationError`；
+    - 非语义元数据字段在两侧都忽略；
+    - 对所有语义字段逐项判断：两侧都未提供则跳过；requested 省略但 grant 带有该
+      限制时返回 False（不能默默放宽准入）；requested 提供而 grant 未授予时返回
+      False；
+    - 两侧都为列表/元组/集合时按子集判断（``requested ⊆ grant``），其余按相等判断。
     """
-    for key, requested in _semantic_fields(requested_scope).items():
-        granted = grant_scope.get(key)
+    _ensure_known_scope_fields(grant_scope)
+    _ensure_known_scope_fields(requested_scope)
+
+    semantic_keys: list[str] = list(SCOPE_DIGEST_FIELDS)
+    for scope in (grant_scope, requested_scope):
+        for key in scope:
+            if key not in NON_SEMANTIC_SCOPE_FIELDS and key not in semantic_keys:
+                semantic_keys.append(key)
+
+    for key in semantic_keys:
+        granted_present = key in grant_scope
+        requested_present = key in requested_scope
+        if not granted_present and not requested_present:
+            continue
+        if not requested_present:
+            # grant 带有该限制而 requested 省略：缺失即不放行，不能默默放宽。
+            return False
+        if not granted_present:
+            # requested 新增而 grant 未授予。
+            return False
+        granted = grant_scope[key]
+        requested = requested_scope[key]
         if isinstance(granted, (list, tuple, set)) and isinstance(requested, (list, tuple, set)):
             if not set(requested).issubset(set(granted)):
                 return False

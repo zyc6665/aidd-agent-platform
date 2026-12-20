@@ -113,7 +113,7 @@ def _validate_examples(zf: zipfile.ZipFile, contract_dir: str, errors: list[str]
         try:
             instance = json.loads(zf.read(ex).decode("utf-8-sig"))
             schema = json.loads(zf.read(schema_name).decode("utf-8-sig"))
-            jsonschema.validate(instance=instance, schema=schema)
+            jsonschema.Draft202012Validator(schema).validate(instance)
             validated += 1
         except jsonschema.ValidationError as exc:  # type: ignore[attr-defined]
             errors.append(f"示例不符合 schema：{ex} -> {schema_name}: {exc.message}")
@@ -227,10 +227,9 @@ def check_dir_as_pkg(path: Path) -> tuple[bool, list[str], list[str]]:
                 errors.append(f"示例缺少 schema：{ex.name}")
                 continue
             try:
-                jsonschema.validate(
-                    instance=json.loads(ex.read_bytes().decode("utf-8-sig")),
-                    schema=json.loads(sp.read_bytes().decode("utf-8-sig")),
-                )
+                jsonschema.Draft202012Validator(
+                    json.loads(sp.read_bytes().decode("utf-8-sig"))
+                ).validate(json.loads(ex.read_bytes().decode("utf-8-sig")))
                 validated += 1
             except Exception as exc:
                 msg = getattr(exc, "message", str(exc))

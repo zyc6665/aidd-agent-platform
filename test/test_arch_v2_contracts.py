@@ -1,6 +1,6 @@
 """AIDD v2.0 架构设计契约一致性守护（Wave 0）。
 
-把「openapi ↔ API.csv 操作集合」「示例 ↔ schema」「manifest 计数」「响应字段与成功
+把「openapi ↔ API.csv 操作集合」「示例 ↔ schema」「manifest 计数」「响应字段/类型/成功
 状态码 ↔ 后端模型/前端类型」做成自动测试，确保 packages/contracts/arch-v2 与 v2.0
 契约、实现骨架保持一致。对应设计文档 §7 契约层。
 """
@@ -12,9 +12,12 @@ import importlib.util
 import json
 import re
 import sys
+import types
+import typing
 from pathlib import Path
 
 from fastapi.routing import APIRoute
+from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS_DIR = ROOT / "packages" / "contracts" / "arch-v2"
@@ -22,7 +25,7 @@ CHECKER = ROOT / "scripts" / "check_arch_design_consistency.py"
 FRONTEND_API = ROOT / "apps" / "web" / "src" / "api" / "campaigns.ts"
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
-#: A 阶段 11 个主干端点（方法、openapi 完整路径）。
+#: A 阶段 11 个主干端点（方法、openapi 完整路径、router 相对路径）。
 MAIN_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
     ("post", "/api/v1/projects/{p}/campaigns", "/projects/{p}/campaigns"),
     ("get", "/api/v1/campaigns/{c}", "/campaigns/{c}"),
@@ -35,6 +38,18 @@ MAIN_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
     ("get", "/api/v1/campaigns/{c}/events", "/campaigns/{c}/events"),
     ("get", "/api/v1/campaigns/{c}/recommendations/{v}", "/campaigns/{c}/recommendations/{v}"),
     ("post", "/api/v1/campaigns/{c}/handoff-drafts", "/campaigns/{c}/handoff-drafts"),
+)
+
+#: 带请求体的 8 个主干端点 ↔ 后端 Pydantic 请求模型。
+REQUEST_MODEL_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
+    ("CampaignCreateRequest", "/api/v1/projects/{p}/campaigns", "post"),
+    ("PreviewRequest", "/api/v1/campaigns/{c}/preview", "post"),
+    ("AuthorizeRequest", "/api/v1/campaigns/{c}/authorize", "post"),
+    ("ThreadInputRequest", "/api/v1/campaigns/{c}/threads/{t}/inputs", "post"),
+    ("BranchCommandRequest", "/api/v1/campaigns/{c}/branches/{b}/commands", "post"),
+    ("CancelJobRequest", "/api/v1/campaigns/{c}/jobs/{j}/cancel", "post"),
+    ("RevisionRequest", "/api/v1/campaigns/{c}/revisions", "post"),
+    ("HandoffDraftRequest", "/api/v1/campaigns/{c}/handoff-drafts", "post"),
 )
 
 
@@ -60,6 +75,136 @@ def _success_data_schema(spec: dict, path: str, method: str) -> dict:
     return schema["properties"]["data"]
 
 
+def _schema_type(prop: dict) -> tuple[str, bool]:
+    """返回 openapi 基础类型与是否允许 null。"""
+    raw = prop.get("type")
+    if isinstance(raw, list):
+        concrete = [item for item in raw if item != "null"]
+        assert len(concrete) == 1, f"无法解析契约类型：{raw}"
+        return concrete[0], "null" in raw
+    assert isinstance(raw, str), f"契约缺少 type：{prop}"
+    return raw, False
+
+
+def _split_nullable(annotation: typing.Any) -> tuple[typing.Any, bool]:
+    """拆开 Optional/Union[X, None]，返回 (基础注解, 是否允许 None)。"""
+    origin = typing.get_origin(annotation)
+    if origin is typing.Union or origin is types.UnionType:
+        args = typing.get_args(annotation)
+        non_none = [arg for arg in args if arg is not type(None)]
+        if len(non_none) == 1 and len(non_none) < len(args):
+            return non_none[0], True
+    return annotation, False
+
+
+def _annotation_kind(
+    annotation: typing.Any,
+) -> tuple[str, list[str] | None, type[BaseModel] | None]:
+    """把 Pydantic 字段基础注解映射为 (openapi 类型, 枚举值, 嵌套模型)。"""
+    origin = typing.get_origin(annotation)
+    if origin is typing.Literal:
+        values = list(typing.get_args(annotation))
+        assert all(isinstance(value, str) for value in values)
+        return "string", values, None
+    if annotation is str:
+        return "string", None, None
+    if annotation is int:
+        return "integer", None, None
+    if annotation is float:
+        return "number", None, None
+    if annotation is bool:
+        return "boolean", None, None
+    if origin is list or annotation is list:
+        return "array", None, None
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return "object", None, annotation
+    raise AssertionError(f"测试未支持的字段注解：{annotation!r}")
+
+
+def _pydantic_constraints(field) -> dict[str, object]:
+    """提取 Pydantic Field 约束并映射为 openapi 约束键。"""
+    mapping = (
+        ("min_length", "minLength"),
+        ("max_length", "maxLength"),
+        ("ge", "minimum"),
+        ("gt", "exclusiveMinimum"),
+        ("le", "maximum"),
+        ("lt", "exclusiveMaximum"),
+    )
+    constraints: dict[str, object] = {}
+    for meta in field.metadata:
+        for attr, key in mapping:
+            value = getattr(meta, attr, None)
+            if value is not None:
+                constraints[key] = value
+    return constraints
+
+
+def _assert_model_matches_schema(model: type[BaseModel], schema: dict) -> None:
+    """逐字段比对 Pydantic 模型与 openapi object schema 的字段/必填/类型/约束。"""
+    properties = schema.get("properties", {})
+    assert set(model.model_fields) == set(properties), (
+        f"{model.__name__} 字段集合与契约不一致："
+        f"模型 {sorted(model.model_fields)}，契约 {sorted(properties)}"
+    )
+    required = set(schema.get("required", []))
+    for name, field in model.model_fields.items():
+        prop = properties[name]
+        assert field.is_required() == (name in required), (
+            f"{model.__name__}.{name} 必填性不一致："
+            f"模型 {field.is_required()}，契约 {name in required}"
+        )
+        base_annotation, allows_none = _split_nullable(field.annotation)
+        oa_type, oa_nullable = _schema_type(prop)
+        if oa_nullable:
+            assert allows_none, f"{model.__name__}.{name} 契约允许 null，但模型不接受 None"
+        elif field.is_required() and allows_none:
+            raise AssertionError(
+                f"{model.__name__}.{name} 必填字段在契约中不可为 null，但模型接受 None"
+            )
+        expected_type, enum_values, nested_model = _annotation_kind(base_annotation)
+        assert oa_type == expected_type, (
+            f"{model.__name__}.{name} 类型不一致：模型 {expected_type}，契约 {oa_type}"
+        )
+        if enum_values is not None:
+            assert set(prop.get("enum", [])) == set(enum_values), (
+                f"{model.__name__}.{name} 枚举不一致：模型 {enum_values}，契约 {prop.get('enum')}"
+            )
+        else:
+            assert "enum" not in prop, (
+                f"{model.__name__}.{name} 契约有 enum，但模型未使用 Literal/枚举"
+            )
+        constraints = _pydantic_constraints(field)
+        for key in (
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+        ):
+            assert constraints.get(key) == prop.get(key), (
+                f"{model.__name__}.{name} 约束 {key} 不一致："
+                f"模型 {constraints.get(key)!r}，契约 {prop.get(key)!r}"
+            )
+        if nested_model is not None:
+            _assert_model_matches_schema(nested_model, prop)
+
+
+def _interface_body(source: str, name: str) -> str:
+    match = re.search(rf"export interface {name}\b[^{{]*\{{(.*?)\n\}}", source, re.S)
+    assert match is not None, f"未找到前端接口 {name}"
+    return match.group(1)
+
+
+def _contains_key(value: typing.Any, target: str) -> bool:
+    if isinstance(value, dict):
+        return target in value or any(_contains_key(item, target) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_key(item, target) for item in value)
+    return False
+
+
 def test_arch_v2_contracts_dir_is_consistent():
     checker = _load_checker()
     ok, notes, errors = checker.check_dir_as_pkg(CONTRACTS_DIR)
@@ -83,6 +228,20 @@ def test_arch_v2_contracts_excludes_online_pilot():
     assert "provider.schema.json" not in names
 
 
+def test_arch_v2_contracts_removed_public_schema_identifiers():
+    """契约目录不得残留公网 schema 标识或 $schema 键（满足离线合规）。"""
+    offenders: list[str] = []
+    for path in sorted(CONTRACTS_DIR.iterdir()):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "json-schema.org" in text:
+            offenders.append(f"{path.name} (json-schema.org)")
+        if path.suffix == ".json" and _contains_key(json.loads(text), "$schema"):
+            offenders.append(f"{path.name} ($schema)")
+    assert not offenders, f"契约目录仍含公网 schema 标识：{offenders}"
+
+
 def test_default_checker_validates_repo_contracts():
     """默认模式必须校验仓库内契约目录，不依赖外部工程包是否存在。"""
     checker = _load_checker()
@@ -102,8 +261,19 @@ def test_checker_explicit_missing_package_fails(tmp_path: Path, monkeypatch) -> 
     assert checker.main() != 0
 
 
-def test_campaign_response_fields_match_openapi():
-    """后端 Pydantic 响应模型字段集合与 openapi data 字段集合一致。"""
+def test_campaign_request_models_match_openapi_schema():
+    """8 个带请求体的主干端点：字段、必填、类型与约束均与 openapi 一致。"""
+    from app.schemas import campaigns as campaign_schemas
+
+    spec = _openapi_spec()
+    for model_name, path, method in REQUEST_MODEL_ENDPOINTS:
+        model = getattr(campaign_schemas, model_name)
+        schema = spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
+        _assert_model_matches_schema(model, schema)
+
+
+def test_campaign_response_models_match_openapi():
+    """响应模型字段/required/类型/约束与 openapi data schema 一致。"""
     from app.schemas.campaigns import (
         CampaignBudget,
         CampaignCreateResponse,
@@ -114,26 +284,55 @@ def test_campaign_response_fields_match_openapi():
     create_data = _success_data_schema(spec, "/api/v1/projects/{p}/campaigns", "post")
     state_data = _success_data_schema(spec, "/api/v1/campaigns/{c}", "get")
 
-    assert set(CampaignCreateResponse.model_fields) == set(create_data["properties"])
-    assert set(CampaignStateResponse.model_fields) == set(state_data["properties"])
+    _assert_model_matches_schema(CampaignCreateResponse, create_data)
+    _assert_model_matches_schema(CampaignStateResponse, state_data)
+
+    create_props = create_data["properties"]
+    assert create_props["campaign_id"]["type"] == "string"
+    assert create_props["campaign_id"]["minLength"] == 1
+    assert create_props["thread_id"]["type"] == "string"
+    assert create_props["thread_id"]["minLength"] == 1
+    assert create_props["revision"]["type"] == "integer"
+    assert create_props["revision"]["minimum"] == 0
     assert "thread_id" in CampaignCreateResponse.model_fields
     assert "main_thread_id" not in CampaignCreateResponse.model_fields
-    assert "recommendation_version" in CampaignStateResponse.model_fields
+    assert set(create_data["required"]) == set(CampaignCreateResponse.model_fields)
+
     assert "current_recommendation_ref" not in CampaignStateResponse.model_fields
+    assert set(state_data["required"]) == set(CampaignStateResponse.model_fields)
 
-    budget_properties = state_data["properties"]["budget"]["properties"]
-    assert set(CampaignBudget.model_fields) == set(budget_properties)
+    budget_schema = state_data["properties"]["budget"]
+    assert _schema_type(budget_schema) == ("object", True)
+    _assert_model_matches_schema(CampaignBudget, budget_schema)
+    for field_name in ("limit", "reserved", "spent"):
+        prop = budget_schema["properties"][field_name]
+        assert prop["type"] == "integer"
+        assert prop["minimum"] == 0
+    assert set(budget_schema["required"]) == set(CampaignBudget.model_fields)
+
+    recommendation_schema = state_data["properties"]["recommendation_version"]
+    assert _schema_type(recommendation_schema) == ("integer", True)
+    assert recommendation_schema["minimum"] == 0
 
 
-def test_frontend_campaign_state_matches_openapi():
-    """前端 CampaignState 对齐契约：budget 对象 + recommendation_version，无旧引用字段。"""
+def test_frontend_campaign_types_match_openapi():
+    """前端关键类型与契约对齐：CreateCampaignResult / CampaignBudgetSummary / CampaignState。"""
     source = FRONTEND_API.read_text(encoding="utf-8")
-    match = re.search(r"export interface CampaignState\b[^{]*\{(.*?)\n\}", source, re.S)
-    assert match is not None, "未找到前端 CampaignState 接口"
-    body = match.group(1)
-    assert "recommendation_version" in body
-    assert "budget" in body
-    assert "current_recommendation_ref" not in body
+
+    create_body = _interface_body(source, "CreateCampaignResult")
+    assert re.search(r"\bthread_id\s*:\s*string\b", create_body)
+    assert "main_thread_id" not in create_body
+
+    budget_body = _interface_body(source, "CampaignBudgetSummary")
+    for field_name in ("limit", "reserved", "spent"):
+        assert re.search(rf"\b{field_name}\s*:\s*number\b", budget_body), (
+            f"CampaignBudgetSummary 缺少 {field_name}: number"
+        )
+
+    state_body = _interface_body(source, "CampaignState")
+    assert re.search(r"\brecommendation_version\s*:\s*number\s*\|\s*null\b", state_body)
+    assert re.search(r"\bbudget\s*:\s*CampaignBudgetSummary\s*\|\s*null\b", state_body)
+    assert "current_recommendation_ref" not in state_body
     assert "current_recommendation_ref" not in source
 
 
