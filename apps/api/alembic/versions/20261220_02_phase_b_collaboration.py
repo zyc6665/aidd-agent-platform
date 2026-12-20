@@ -532,7 +532,12 @@ def _validate_ledger_values(ledger: dict[tuple[str, str], str]) -> None:
 
 
 def _expected_column_type(column: sa.Column, dialect: sa.engine.Dialect) -> str:
-    """按当前 bind 方言取模型列的 ``dialect_impl`` 再归一类型文本。"""
+    """按当前 bind 方言取模型列的 ``dialect_impl`` 再归一类型文本。
+
+    注意 asyncpg 方言会把 ``Text`` 的 ``dialect_impl`` 编译成无长度 ``VARCHAR``；
+    ``_normalize_type`` 将无长度 VARCHAR/CHARACTER VARYING/TEXT/CLOB 统一归一为
+    ``TEXT``，从而与 PostgreSQL 反射得到的 ``TEXT`` 匹配。
+    """
     column_type = column.type
     try:
         impl_type = column_type.dialect_impl(dialect)
@@ -558,6 +563,9 @@ def _normalize_type(type_value: Any, dialect: sa.engine.Dialect) -> str:
     raw = re.sub(r"\s*,\s*", ",", raw)
     if raw.startswith("CHARACTER VARYING"):
         raw = "VARCHAR" + raw[len("CHARACTER VARYING") :]
+    # 无长度的 VARCHAR / TEXT / CLOB 在 PG 中语义等价；带长度 VARCHAR(n) 保留。
+    if raw in {"VARCHAR", "TEXT", "CLOB"}:
+        return "TEXT"
     if raw in {"TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP", "DATETIME"}:
         return "DATETIME"
     if raw in {"BOOL", "BOOLEAN"}:

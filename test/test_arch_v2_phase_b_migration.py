@@ -1374,3 +1374,54 @@ def test_missing_single_column_credential_rejects_upgrade(
     assert _snapshot(db_path) == before
     assert _alembic_version(db_path) == "20261220_01"
     assert _ledger_rows(db_path) == []
+
+
+def test_asyncpg_text_normalization_and_reflected_signatures() -> None:
+    import sqlalchemy as sa
+    from sqlalchemy.dialects.postgresql import JSONB, asyncpg
+
+    module = _load_migration_module()
+    dialect = asyncpg.dialect()
+
+    assert module._normalize_type(sa.Text(), dialect) == "TEXT"
+    assert module._normalize_type(sa.String(), dialect) == "TEXT"
+    assert module._normalize_type("TEXT", dialect) == "TEXT"
+    assert module._normalize_type("CLOB", dialect) == "TEXT"
+    assert module._normalize_type(sa.String(64), dialect) == "VARCHAR(64)"
+    assert module._normalize_type(sa.String(64), dialect) != "TEXT"
+
+    # JSON 与 JSONB 在 asyncpg 下仍区分
+    assert module._normalize_type(sa.JSON(), dialect) == "JSON"
+    assert module._normalize_type(JSONB(), dialect) == "JSONB"
+    assert module._normalize_type(sa.JSON(), dialect) != module._normalize_type(
+        JSONB(), dialect
+    )
+    assert (
+        module._expected_column_signature(
+            module.MODEL_TABLES["agent_deliveries"].c.payload, dialect
+        )["type"]
+        == "JSONB"
+    )
+
+    # Text 期望签名（asyncpg dialect_impl -> VARCHAR）与 PG 反射 TEXT 一致
+    cases = (
+        ("agent_delegations", "question", False),
+        ("agent_deliveries", "reason", True),
+        ("plan_deltas", "decision_impact", True),
+    )
+    for table_name, column_name, nullable in cases:
+        expected = module._expected_column_signature(
+            module.MODEL_TABLES[table_name].c[column_name], dialect
+        )
+        reflected = module._reflected_column_signature(
+            {
+                "name": column_name,
+                "type": sa.Text(),
+                "nullable": nullable,
+                "default": None,
+            },
+            dialect,
+        )
+        assert expected["type"] == "TEXT"
+        assert reflected["type"] == "TEXT"
+        assert expected == reflected, (table_name, column_name, expected, reflected)
