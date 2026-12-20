@@ -28,7 +28,9 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "20261220_01"
-down_revision = "20261218_01"
+down_revision = "20261210_01"
+BASELINE_REVISION = "20260624_01"
+OWNERSHIP_TABLE = "arch_v2_table_ownership"
 branch_labels = None
 depends_on = None
 
@@ -261,6 +263,52 @@ def upgrade() -> None:
         )
 
 
+def _cleanup_baseline_ownership(bind) -> None:
+    """删除本迁移四张表（及 research_branches 扩展列）的 baseline 归属行。
+
+    账本表不存在时安全跳过；清理表行与所有列行，避免旧凭据在后续重升级中
+    误认领外部新增列。
+    """
+    inspector = sa.inspect(bind)
+    if OWNERSHIP_TABLE not in set(inspector.get_table_names()):
+        return
+    dropped_tables = set(TABLE_NAMES)
+    rows = bind.execute(
+        sa.text(
+            f"SELECT object_type, object_name FROM {OWNERSHIP_TABLE} "
+            "WHERE revision = :revision"
+        ),
+        {"revision": BASELINE_REVISION},
+    ).fetchall()
+    deletions = []
+    for object_type, object_name in rows:
+        if object_type == "table" and object_name in dropped_tables:
+            deletions.append((object_type, object_name))
+        elif object_type == "column":
+            if any(
+                object_name.startswith(f"{table_name}.")
+                for table_name in dropped_tables
+            ):
+                deletions.append((object_type, object_name))
+    if not deletions:
+        return
+    bind.execute(
+        sa.text(
+            f"DELETE FROM {OWNERSHIP_TABLE} "
+            "WHERE revision = :revision AND object_type = :object_type "
+            "AND object_name = :object_name"
+        ),
+        [
+            {
+                "revision": BASELINE_REVISION,
+                "object_type": object_type,
+                "object_name": object_name,
+            }
+            for object_type, object_name in deletions
+        ],
+    )
+
+
 def downgrade() -> None:
     """校验已存在目标表的列签名后按创建逆序删除；签名不匹配时不删除任何表。"""
     existing = _existing_target_columns()
@@ -270,6 +318,7 @@ def downgrade() -> None:
             "迁移 20261220_01 拒绝回滚：已存在同名表但列签名与迁移期望不一致："
             f"{_format_mismatches(mismatches)}。未删除任何表，请人工确认来源。"
         )
+    bind = op.get_bind()
     if "research_branches" in existing:
         op.drop_table("research_branches")
     if "campaign_grants" in existing:
@@ -278,3 +327,4 @@ def downgrade() -> None:
         op.drop_table("campaign_revisions")
     if "campaigns" in existing:
         op.drop_table("campaigns")
+    _cleanup_baseline_ownership(bind)

@@ -19,8 +19,9 @@ route_state；并维护 ``arch_v2_table_ownership`` 归属账本。
 * 目标表已存在：仅当存在 baseline 账本行（revision 20260624_01,
   ownership=baseline，该表）或本 revision 已有合法归属记录时接纳；否则视为
   外部预建，RuntimeError 且不做任何 DDL；
-* 扩展列已存在：仅当 research_branches 有 baseline 账本行或本 revision 已有这些
-  列的合法归属记录时接纳；缺失则 add_column 并记 migration；
+* 扩展列已存在：必须存在该列的 baseline 账本行（object_type=column，
+  object_name=research_branches.<col>）或本 revision 已有该列合法归属记录，
+  不再用 research_branches 表级行替代列凭据；缺失则 add_column 并记 migration；
 * 目标表缺失：create_table 并记 migration；重跑 upgrade 校验并沿用既有本 revision
   归属，只对无记录对象补记；
 * downgrade：目标表/扩展列必须都有本 revision 归属记录否则拒绝；目标表按子→父
@@ -1279,7 +1280,21 @@ def _delete_baseline_table_ownership_rows(
     bind: sa.engine.Connection,
     table_names: list[str],
 ) -> None:
+    """删除已 drop 目标表的 baseline 表行与全部列行（保留 research_branches）。"""
     if not table_names:
+        return
+    dropped_tables = set(table_names)
+    baseline_rows = _read_ownership_rows(bind, BASELINE_REVISION)
+    deletions = []
+    for object_type, object_name in baseline_rows:
+        if object_type == OWNERSHIP_OBJECT_TABLE and object_name in dropped_tables:
+            deletions.append((object_type, object_name))
+        elif object_type == OWNERSHIP_OBJECT_COLUMN and any(
+            object_name.startswith(f"{table_name}.")
+            for table_name in dropped_tables
+        ):
+            deletions.append((object_type, object_name))
+    if not deletions:
         return
     bind.execute(
         sa.text(
@@ -1290,13 +1305,12 @@ def _delete_baseline_table_ownership_rows(
         [
             {
                 "baseline_revision": BASELINE_REVISION,
-                "object_type": OWNERSHIP_OBJECT_TABLE,
-                "object_name": table_name,
+                "object_type": object_type,
+                "object_name": object_name,
             }
-            for table_name in table_names
+            for object_type, object_name in deletions
         ],
     )
-
 
 def _baseline_owned(baseline_rows: dict[tuple[str, str], str], object_type: str, object_name: str) -> bool:
     value = baseline_rows.get((object_type, object_name))
@@ -1337,10 +1351,6 @@ def upgrade() -> None:
         if ownership_table_exists
         else {}
     )
-    research_branches_baseline = _baseline_owned(
-        baseline_rows, OWNERSHIP_OBJECT_TABLE, "research_branches"
-    )
-
     # 任何 DDL 前完成归属凭据校验（拒绝来源不明/外部预建）
     unowned_targets = [
         table_name
@@ -1358,7 +1368,11 @@ def upgrade() -> None:
             f"research_branches.{column_name}",
         )
         not in existing_ledger
-        and not research_branches_baseline
+        and not _baseline_owned(
+            baseline_rows,
+            OWNERSHIP_OBJECT_COLUMN,
+            f"research_branches.{column_name}",
+        )
     ]
     if unowned_targets or unowned_extensions:
         raise RuntimeError(
@@ -1538,7 +1552,10 @@ def downgrade() -> None:
         == OWNERSHIP_MIGRATION
     ]
     if extension_to_drop:
-        with op.batch_alter_table("research_branches") as batch_op:
+        with op.batch_alter_table(
+            "research_branches",
+            reflect_kwargs={"resolve_fks": False},
+        ) as batch_op:
             for column_name in extension_to_drop:
                 batch_op.drop_column(column_name)
 

@@ -94,6 +94,17 @@ def _table_names(db_path: Path) -> set[str]:
         conn.close()
 
 
+def _foreign_keys(db_path: Path, table_name: str) -> list[tuple]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return sorted(
+            tuple(row)
+            for row in conn.execute(f'PRAGMA foreign_key_list("{table_name}")')
+        )
+    finally:
+        conn.close()
+
+
 def _columns(db_path: Path, table_name: str) -> set[str]:
     conn = sqlite3.connect(db_path)
     try:
@@ -380,10 +391,30 @@ def test_baseline_create_all_path_records_baseline_and_reupgrades(
     baseline_ledger = _ledger_rows(db_path, "20260624_01")
     assert baseline_ledger is not None
     baseline_objects = {(row[1], row[2]): row[3] for row in baseline_ledger}
+    target_columns = {
+        table_name: _columns(db_path, table_name) for table_name in NEW_TABLES
+    }
+    research_branch_columns = _columns(db_path, "research_branches")
+    ownership_columns = _columns(db_path, OWNERSHIP_TABLE)
     for table_name in NEW_TABLES:
         assert baseline_objects[("table", table_name)] == "baseline"
+        for column_name in target_columns[table_name]:
+            assert (
+                baseline_objects[("column", f"{table_name}.{column_name}")]
+                == "baseline"
+            )
     assert baseline_objects[("table", "research_branches")] == "baseline"
+    for column_name in research_branch_columns:
+        assert (
+            baseline_objects[("column", f"research_branches.{column_name}")]
+            == "baseline"
+        )
     assert baseline_objects[("table", OWNERSHIP_TABLE)] == "baseline"
+    for column_name in ownership_columns:
+        assert (
+            baseline_objects[("column", f"{OWNERSHIP_TABLE}.{column_name}")]
+            == "baseline"
+        )
 
     downgrade_01 = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
     assert downgrade_01.returncode == 0, downgrade_01.stderr or downgrade_01.stdout
@@ -399,7 +430,17 @@ def test_baseline_create_all_path_records_baseline_and_reupgrades(
     }
     for table_name in NEW_TABLES:
         assert ("table", table_name) not in baseline_objects_after
+        for column_name in target_columns[table_name]:
+            assert (
+                ("column", f"{table_name}.{column_name}")
+                not in baseline_objects_after
+            )
     assert baseline_objects_after[("table", "research_branches")] == "baseline"
+    for column_name in research_branch_columns:
+        assert (
+            baseline_objects_after[("column", f"research_branches.{column_name}")]
+            == "baseline"
+        )
     assert baseline_objects_after[("table", OWNERSHIP_TABLE)] == "baseline"
     assert _alembic_version(db_path) == PREVIOUS_REVISION
 
@@ -1207,3 +1248,129 @@ def test_unrelated_live_metadata_model_does_not_break_phase_b_migration(
     assert result.returncode == 0, result.stderr or result.stdout
     assert "UNRELATED_MODEL_OK" in result.stdout
     assert _alembic_version(db_path) == REVISION
+
+
+def test_minimal_history_schema_without_users_upgrade_and_downgrade(
+    tmp_path: Path,
+) -> None:
+    """最小历史 schema（无 users 表）下 B 升降级与 batch 删列不因 FK 反射失败。"""
+    db_path = tmp_path / "minimal_no_users.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);
+            INSERT INTO alembic_version (version_num) VALUES ('20261207_03');
+            CREATE TABLE projects (id VARCHAR(36) PRIMARY KEY);
+            CREATE TABLE tasks (id VARCHAR(36) PRIMARY KEY);
+            CREATE TABLE candidates (id VARCHAR(36) PRIMARY KEY);
+            CREATE TABLE targets (id VARCHAR(36) PRIMARY KEY);
+            """
+        )
+    finally:
+        conn.close()
+
+    upgrade_a = _run_alembic("upgrade", "20261220_01", db_path=db_path)
+    assert upgrade_a.returncode == 0, upgrade_a.stderr or upgrade_a.stdout
+    fk_before = _foreign_keys(db_path, "research_branches")
+    assert fk_before, "research_branches 应有外键 campaigns.id"
+
+    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
+    tables = _table_names(db_path)
+    assert "prediction_result" in tables
+    assert "research_branches" in tables
+    assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
+
+    downgrade_b = _run_alembic("downgrade", "20261220_01", db_path=db_path)
+    assert downgrade_b.returncode == 0, downgrade_b.stderr or downgrade_b.stdout
+    assert "research_branches" in _table_names(db_path)
+    assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
+    assert _foreign_keys(db_path, "research_branches") == fk_before
+
+    downgrade_history = _run_alembic("downgrade", "20261207_03", db_path=db_path)
+    assert downgrade_history.returncode == 0, (
+        downgrade_history.stderr or downgrade_history.stdout
+    )
+    assert "prediction_result" not in _table_names(db_path)
+
+
+def test_a_downgrade_clears_ownership_rows_and_rejects_external_extension(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "stale_credential.db"
+    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
+
+    downgrade = _run_alembic("downgrade", "20261210_01", db_path=db_path)
+    assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
+    baseline_rows = _ledger_rows(db_path, "20260624_01")
+    assert baseline_rows is not None
+    assert all(
+        object_name != "research_branches"
+        and not object_name.startswith("research_branches.")
+        for _, _, object_name, _ in baseline_rows
+    )
+
+    upgrade_a = _run_alembic("upgrade", "20261220_01", db_path=db_path)
+    assert upgrade_a.returncode == 0, upgrade_a.stderr or upgrade_a.stdout
+    assert "research_branches" in _table_names(db_path)
+    assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute('ALTER TABLE research_branches ADD COLUMN "paused" TEXT')
+        conn.commit()
+    finally:
+        conn.close()
+    _insert_sentinel_campaign(db_path)
+    before = _snapshot(db_path)
+
+    result = _run_alembic("upgrade", "head", db_path=db_path)
+    assert result.returncode != 0, result.stdout
+    output = result.stdout + result.stderr
+    assert "结构签名" in output or "拒绝执行" in output, output
+    assert _snapshot(db_path) == before
+    assert _alembic_version(db_path) == "20261220_01"
+    assert not set(NEW_TABLES) & _table_names(db_path)
+    assert _ledger_rows(db_path) == []
+
+
+def test_missing_single_column_credential_rejects_upgrade(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "missing_column_credential.db"
+    upgrade_a = _run_alembic("upgrade", "20261220_01", db_path=db_path)
+    assert upgrade_a.returncode == 0, upgrade_a.stderr or upgrade_a.stdout
+    baseline_rows = _ledger_rows(db_path, "20260624_01")
+    assert baseline_rows is not None
+    baseline_objects = {(row[1], row[2]): row[3] for row in baseline_rows}
+    assert baseline_objects[("table", "research_branches")] == "baseline"
+    assert (
+        baseline_objects[("column", "research_branches.paused")] == "baseline"
+    )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "DELETE FROM arch_v2_table_ownership "
+            "WHERE revision = ? AND object_type = 'column' AND object_name = ?",
+            ("20260624_01", "research_branches.paused"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _insert_sentinel_campaign(db_path)
+    before = _snapshot(db_path)
+
+    result = _run_alembic("upgrade", "head", db_path=db_path)
+    assert result.returncode != 0, result.stdout
+    output = result.stdout + result.stderr
+    assert "paused" in output
+    assert (
+        "归属凭据" in output or "无 baseline" in output or "外部预建" in output
+    ), output
+    assert _snapshot(db_path) == before
+    assert _alembic_version(db_path) == "20261220_01"
+    assert _ledger_rows(db_path) == []

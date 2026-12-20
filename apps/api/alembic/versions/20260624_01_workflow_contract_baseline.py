@@ -110,7 +110,7 @@ def _record_created_table_ownership(
     metadata,
     created_tables: set[str],
 ) -> None:
-    """仅记录本次 create_all 真正新建的 metadata 表归属 baseline。
+    """仅记录本次 create_all 真正新建的 metadata 表及逐列归属 baseline。
 
     已存在而被 checkfirst 跳过的表（外部预建）不写 baseline 行；同 revision/对象
     已有记录时幂等跳过。retired agent 表不在当前 metadata 内，不写入账本。
@@ -124,32 +124,39 @@ def _record_created_table_ownership(
     targets = sorted(created_tables & metadata_tables)
     if not targets:
         return
-    existing_names = set(
-        bind.execute(
-            sa.select(table.c.object_name).where(
+    existing_keys = {
+        (row[0], row[1])
+        for row in bind.execute(
+            sa.select(table.c.object_type, table.c.object_name).where(
                 table.c.revision == revision,
-                table.c.object_type == "table",
             )
-        ).scalars()
-    )
+        )
+    }
     now = utcnow()
-    rows = [
-        {
-            "id": str(uuid.uuid4()),
-            "revision": revision,
-            "object_type": "table",
-            "object_name": table_name,
-            "ownership": "baseline",
-            "created_at": now,
-            "updated_at": now,
-        }
-        for table_name in targets
-        if table_name not in existing_names
-    ]
+    rows: list[dict[str, object]] = []
+
+    def _append_row(object_type: str, object_name: str) -> None:
+        if (object_type, object_name) in existing_keys:
+            return
+        existing_keys.add((object_type, object_name))
+        rows.append(
+            {
+                "id": str(uuid.uuid4()),
+                "revision": revision,
+                "object_type": object_type,
+                "object_name": object_name,
+                "ownership": "baseline",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+
+    for table_name in targets:
+        _append_row("table", table_name)
+        for column in metadata.tables[table_name].columns:
+            _append_row("column", f"{table_name}.{column.name}")
     if rows:
         bind.execute(table.insert(), rows)
-
-
 
 def upgrade() -> None:
     bind = op.get_bind()
