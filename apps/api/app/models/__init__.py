@@ -38,6 +38,15 @@ from app.models.compounds import (
 from app.models.traceability import AuditLog, TaskInputSnapshot
 from app.models.decisions import DecisionItem, DecisionRecord
 from app.models.campaigns import Campaign, CampaignGrant, CampaignRevision, ResearchBranch
+from app.models.collaboration import (
+    AgentDelegation,
+    AgentDelivery,
+    AgentWaitpoint,
+    BranchDependency,
+    PlanDelta,
+    ReviewIssue,
+    WaitMember,
+)
 from app.models.uploads import DataFile, Dataset, UploadPart, UploadSession
 from app.models.idempotency import IdempotencyKey
 from app.models.versions import DataVersion
@@ -80,4 +89,6 @@ __all__ = [
     "PredictionResult",
     "ActivityRecord", "ImportBatch", "ImportError",
     "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
+    "BranchDependency", "AgentDelegation", "AgentDelivery", "AgentWaitpoint",
+    "WaitMember", "ReviewIssue", "PlanDelta",
 ]

@@ -121,6 +121,22 @@ def _existing_target_columns() -> dict[str, set[str]]:
     }
 
 
+#: Phase B 迁移 ``20261220_02`` 在 research_branches 上追加的扩展列。基线
+#: ``20260624_01`` 的 ``create_all`` 会按最新 metadata 预建这些列，因此 01 的
+#: 列签名需同时接受 Phase A 基准列集与「基准列 + Phase B 扩展列」两种形态，
+#: 以免与 02 的幂等列补齐冲突；其它任意额外/缺失列仍会被拒绝。
+PHASE_B_BRANCH_EXTENSION_COLUMNS: frozenset[str] = frozenset(
+    {"controller", "paused", "required", "input_digest", "route_state"}
+)
+
+
+def _allowed_signatures(table_name: str, expected: set[str]) -> list[set[str]]:
+    signatures = [expected]
+    if table_name == "research_branches":
+        signatures.append(expected | set(PHASE_B_BRANCH_EXTENSION_COLUMNS))
+    return signatures
+
+
 def _column_mismatches(
     existing_columns: dict[str, set[str]],
 ) -> dict[str, dict[str, list[str]]]:
@@ -128,11 +144,14 @@ def _column_mismatches(
     mismatches: dict[str, dict[str, list[str]]] = {}
     for table_name, actual_columns in existing_columns.items():
         expected = set(EXPECTED_COLUMNS[table_name])
-        if actual_columns != expected:
-            mismatches[table_name] = {
-                "missing": sorted(expected - actual_columns),
-                "unexpected": sorted(actual_columns - expected),
-            }
+        allowed = _allowed_signatures(table_name, expected)
+        if actual_columns in allowed:
+            continue
+        nearest = min(allowed, key=lambda signature: len(signature ^ actual_columns))
+        mismatches[table_name] = {
+            "missing": sorted(nearest - actual_columns),
+            "unexpected": sorted(actual_columns - nearest),
+        }
     return mismatches
 
 
