@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "CandidateHandoffDraft@1"
+    },
+    "state": {
+      "const": "DRAFT"
+    },
+    "project_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "project_map_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "campaign_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cycle": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "recommendation_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "line_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "candidate_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "structure_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "routes": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "screen",
+                "optimize",
+                "denovo"
+              ]
+            }
+          },
+          "parent_ids": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "group": {
+            "enum": [
+              "core",
+              "explore",
+              "alternate"
+            ]
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "evidence_refs": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "rationale": {
+            "type": "string",
+            "minLength": 1
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "limitations": {
+            "type": "string",
+            "minLength": 1
+          },
+          "replaces": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "line_id",
+          "candidate_id",
+          "structure_version",
+          "routes",
+          "group",
+          "rank",
+          "evidence_refs",
+          "rationale",
+          "question",
+          "limitations"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "routes": {
+                  "contains": {
+                    "const": "optimize"
+                  }
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "parent_ids"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "group": {
+                  "const": "alternate"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "replaces"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "state",
+    "project_id",
+    "project_map_ref",
+    "campaign_id",
+    "cycle",
+    "recommendation_revision",
+    "created_at",
+    "items",
+    "payload_sha256"
+  ],
+  "additionalProperties": false
+}

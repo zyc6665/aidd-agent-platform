@@ -1,0 +1,11 @@
+{
+  "task_id": "at-07",
+  "campaign_revision": 3,
+  "role": "route.optimize",
+  "question": "能否在保留指定母体约束的前提下改善第二目标？",
+  "inputs": ["snapshot:S3", "parent:P1", "protocol:V2", "capabilities:C8"],
+  "allowed_actions": ["read_evidence", "inspect_tool_schema", "propose_experiment"],
+  "limits": {"tool_calls": 6, "seconds": 120},
+  "deliverable": "ExperimentProposal@1",
+  "stop_if": ["parent_unresolved", "no_compatible_method"]
+}

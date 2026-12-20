@@ -1,0 +1,23 @@
+{
+  "kind": "ReviewReport@1",
+  "task_id": "D-review",
+  "revision": 2,
+  "control_epoch": 4,
+  "recommendation_version": 2,
+  "evidence_snapshot_id": "E1",
+  "issues": [
+    {
+      "subject_ref": "candidate:D2",
+      "category": "missing",
+      "blocking_scope": "item",
+      "evidence_refs": [
+        "a3:r2"
+      ],
+      "resolve_by": "核实缺项前保留在待补证组"
+    }
+  ],
+  "checked_refs": [
+    "evidence:E1",
+    "policy:P2"
+  ]
+}

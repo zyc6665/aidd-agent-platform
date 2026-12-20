@@ -1,0 +1,32 @@
+{
+  "kind": "FeedbackEnvelope@1",
+  "source_system": "SIMULATOR",
+  "project_id": "DEMO",
+  "record_id": "measurement-001",
+  "event_id": "evt-1",
+  "revision": 1,
+  "op": "record",
+  "previous_event_id": null,
+  "reason": "首次接收",
+  "measurement": {
+    "schema": "MeasurementReturned@1",
+    "source_system": "SIMULATOR",
+    "event_id": "evt-1",
+    "revision": 1,
+    "project_id": "DEMO",
+    "handoff_line_id": "demo.C1.v3.01",
+    "sample_id": "mock-s1",
+    "batch_id": "mock-b1",
+    "structure_version": "L5001.form1",
+    "target_context": "demo-target@1",
+    "endpoint": "synthetic-E",
+    "protocol_version": "mock-protocol@1",
+    "value": 120,
+    "unit": "nM",
+    "relation": ">",
+    "replicate": 1,
+    "qc": "PASS",
+    "measured_at": "2026-12-17T11:00:00+08:00",
+    "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

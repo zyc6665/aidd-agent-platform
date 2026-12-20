@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "const": "AnalysisSpec@1"
+    },
+    "campaign_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "branch_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "grant_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "input_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "code_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "code_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "image_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "entrypoint_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "cpu_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "memory_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "wall_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "output_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pids": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "network": {
+      "const": "none"
+    },
+    "input_mode": {
+      "const": "read_only"
+    },
+    "output_slot": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "output_schema_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "parent_analysis_ref": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "kind",
+    "campaign_id",
+    "revision",
+    "branch_id",
+    "grant_ref",
+    "input_refs",
+    "code_ref",
+    "code_digest",
+    "image_digest",
+    "entrypoint_id",
+    "cpu_seconds",
+    "memory_mib",
+    "wall_seconds",
+    "output_mib",
+    "pids",
+    "network",
+    "input_mode",
+    "output_slot",
+    "output_schema_ref",
+    "checks",
+    "purpose",
+    "parent_analysis_ref"
+  ],
+  "additionalProperties": false
+}

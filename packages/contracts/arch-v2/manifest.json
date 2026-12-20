@@ -1,0 +1,11 @@
+{
+  "name": "arch-v2-internal-contracts",
+  "design_baseline": "AIDD 总体与三阶段详细设计 v2.0（2026-12-19）",
+  "baseline_commit": "31601b21422cf4c146cf1b385d7bae518dd6aceb",
+  "source": "docs/新版架构方案/AIDD_三阶段完整工程包_v2.0.zip :: 03_contracts（联网试点 08_pilot 不在此目录）",
+  "openapi": "openapi.json",
+  "api_csv": "API.csv",
+  "expected_path_count": 51,
+  "expected_operation_count": 53,
+  "example_schema_note": "feedback-*.example.json 共用 feedback.schema.json"
+}

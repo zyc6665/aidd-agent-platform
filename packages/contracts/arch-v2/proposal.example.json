@@ -1,0 +1,29 @@
+{
+  "task_id": "at-07",
+  "campaign_revision": 3,
+  "status": "proposed",
+  "hypothesis": "保留母体约束后，第二个虚构指标 Y 仍有改善空间。",
+  "control": "parent:P1",
+  "metric": "按 protocol:V2 记录同条件 ΔX 与 ΔY",
+  "claims": [
+    {
+      "text": "本例指定 P1 作为比较对象。",
+      "evidence_refs": [
+        "parent:P1"
+      ]
+    }
+  ],
+  "evidence_refs": [
+    "parent:P1",
+    "protocol:V2"
+  ],
+  "unknowns": [
+    "待核实母体与子代的评价版本。"
+  ],
+  "proposed_actions": [
+    "read_evidence",
+    "propose_experiment"
+  ],
+  "cost_bound": 3,
+  "conflicts": []
+}

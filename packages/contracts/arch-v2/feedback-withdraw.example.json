@@ -1,0 +1,12 @@
+{
+  "kind": "FeedbackEnvelope@1",
+  "source_system": "SIMULATOR",
+  "project_id": "DEMO",
+  "record_id": "measurement-001",
+  "event_id": "evt-3",
+  "revision": 3,
+  "op": "withdraw",
+  "previous_event_id": "evt-2",
+  "reason": "样本关联待核实",
+  "measurement": null
+}

@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "mode": {
+      "const": "internal_only"
+    },
+    "external": {
+      "const": false
+    },
+    "allowed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "preferred": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$"
+    },
+    "outbound_classes": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "currency": {
+      "type": "string",
+      "enum": [
+        "CNY",
+        "USD"
+      ]
+    },
+    "limit_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "grant_ref": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "mode",
+    "external",
+    "allowed",
+    "preferred",
+    "outbound_classes",
+    "currency",
+    "limit_minor",
+    "grant_ref"
+  ],
+  "additionalProperties": false
+}
