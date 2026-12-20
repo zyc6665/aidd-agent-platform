@@ -3,17 +3,22 @@
 新增 campaigns / campaign_revisions / campaign_grants / research_branches 四张表，
 对应《AIDD 总体与三阶段详细设计 v2.0》§7.1 的核心持久化对象。不修改任何既有表。
 
-安全约束：``upgrade`` 在创建任何表之前先统一检查四张目标表；若其中任意一张已存在
-（可能来自手工建表或其他分支），直接抛出 ``RuntimeError`` 要求人工确认来源，**不做
-静默跳过，也不做部分创建**，避免留下半套结构并在 ``downgrade`` 时误删既有数据。
-``downgrade`` 仅在表存在时按创建逆序删除，保证可安全回退。
+幂等语义：仓库基线迁移 ``20260624_01`` 通过 ``Base.metadata.create_all(checkfirst=True)``
+建表，``app.models`` 已注册 campaigns 模型，因此基线在任何库上都会提前建出这四张表。
+本迁移遵循仓库既有的「幂等跳过」约定，不再把同名表视为冲突；但为避免误把外部/其他
+来源的同名表当成本迁移的表并在回滚时误删，``upgrade`` 与 ``downgrade`` 都会先核对
+已存在目标表的**列签名**（列集合必须与本迁移期望完全一致）：
+
+* 结构签名一致 → 视为本迁移的表，``upgrade`` 跳过创建，``downgrade`` 允许删除；
+* 结构签名不一致 → 抛出 ``RuntimeError``（包含表名与差异），``upgrade`` 不做部分创建，
+  ``downgrade`` 不删除任何表，交由人工确认来源。
 
 JSONB：§7.1 指定规则/清单类字段使用 PostgreSQL ``JSONB``。迁移以
 ``sa.JSON().with_variant(JSONB, "postgresql")`` 声明，PostgreSQL 上生成 ``JSONB``，
 SQLite 与达梦 8 仍分别编译为通用 JSON / CLOB。
 
 Revision ID: 20261220_01
-Revises: 20261210_01
+Revises: 20261218_01
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "20261220_01"
-down_revision = "20261210_01"
+down_revision = "20261218_01"
 branch_labels = None
 depends_on = None
 
@@ -34,113 +39,218 @@ TABLE_NAMES: tuple[str, ...] = (
     "research_branches",
 )
 
+#: 四张表的期望列签名（与 app/models/campaigns.py 及本迁移 create_table 完全一致）。
+EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+    "campaigns": frozenset(
+        {
+            "id",
+            "project_id",
+            "owner_id",
+            "status",
+            "current_revision",
+            "event_seq",
+            "current_rec_id",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "campaign_revisions": frozenset(
+        {
+            "id",
+            "campaign_id",
+            "revision",
+            "parent_rev",
+            "goal",
+            "snapshot_ref",
+            "hard",
+            "preferences",
+            "plan_ref",
+            "digest",
+            "actor_id",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "campaign_grants": frozenset(
+        {
+            "id",
+            "campaign_id",
+            "base_revision",
+            "actor_id",
+            "scope",
+            "digest",
+            "expires_at",
+            "revoked_at",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "research_branches": frozenset(
+        {
+            "id",
+            "campaign_id",
+            "revision",
+            "cycle",
+            "route",
+            "instance",
+            "status",
+            "control_epoch",
+            "reason",
+            "depends_on",
+            "created_at",
+            "updated_at",
+        }
+    ),
+}
+
 
 def _json_type() -> sa.types.TypeEngine:
     """PostgreSQL 用 ``JSONB``（设计 §7.1），SQLite / 达梦沿用通用 ``JSON``。"""
     return sa.JSON().with_variant(JSONB, "postgresql")
 
 
-def _existing_tables() -> set[str]:
+def _existing_target_columns() -> dict[str, set[str]]:
+    """返回已存在的目标表及其实际列集合。"""
     bind = op.get_bind()
-    return set(sa.inspect(bind).get_table_names())
+    inspector = sa.inspect(bind)
+    existing_tables = set(inspector.get_table_names())
+    return {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in TABLE_NAMES
+        if table_name in existing_tables
+    }
+
+
+def _column_mismatches(
+    existing_columns: dict[str, set[str]],
+) -> dict[str, dict[str, list[str]]]:
+    """比较已存在目标表的列集合与期望签名，返回差异明细。"""
+    mismatches: dict[str, dict[str, list[str]]] = {}
+    for table_name, actual_columns in existing_columns.items():
+        expected = set(EXPECTED_COLUMNS[table_name])
+        if actual_columns != expected:
+            mismatches[table_name] = {
+                "missing": sorted(expected - actual_columns),
+                "unexpected": sorted(actual_columns - expected),
+            }
+    return mismatches
+
+
+def _format_mismatches(mismatches: dict[str, dict[str, list[str]]]) -> str:
+    return "；".join(
+        f"{table_name}（缺少列：{detail['missing'] or '无'}，"
+        f"多出列：{detail['unexpected'] or '无'}）"
+        for table_name, detail in sorted(mismatches.items())
+    )
 
 
 def upgrade() -> None:
-    existing = _existing_tables()
-    conflicts = sorted(name for name in TABLE_NAMES if name in existing)
-    if conflicts:
+    existing = _existing_target_columns()
+    mismatches = _column_mismatches(existing)
+    if mismatches:
         raise RuntimeError(
-            "迁移 20261220_01 拒绝执行：目标表已存在 "
-            f"{', '.join(conflicts)}。请人工确认这些表的来源并清理后重试；"
-            "本迁移不会静默跳过或部分创建。"
+            "迁移 20261220_01 拒绝执行：已存在同名表但列签名与迁移期望不一致："
+            f"{_format_mismatches(mismatches)}。请人工确认这些表的来源后处理；"
+            "本迁移不会跳过结构不匹配的表，也不会部分创建。"
         )
 
-    op.create_table(
-        "campaigns",
-        sa.Column("id", sa.String(length=36), primary_key=True),
-        sa.Column("project_id", sa.String(length=36), sa.ForeignKey("projects.id"), nullable=False),
-        sa.Column("owner_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
-        sa.Column("status", sa.String(length=32), nullable=False, server_default="draft"),
-        sa.Column("current_revision", sa.Integer(), nullable=False, server_default="1"),
-        sa.Column("event_seq", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("current_rec_id", sa.String(length=36), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-    )
-    op.create_index("ix_campaigns_project_updated", "campaigns", ["project_id", "updated_at", "id"])
+    # 结构签名一致的同名表（例如基线 20260624_01 的 create_all 已建出）幂等跳过。
+    if "campaigns" not in existing:
+        op.create_table(
+            "campaigns",
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column("project_id", sa.String(length=36), sa.ForeignKey("projects.id"), nullable=False),
+            sa.Column("owner_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
+            sa.Column("status", sa.String(length=32), nullable=False, server_default="draft"),
+            sa.Column("current_revision", sa.Integer(), nullable=False, server_default="1"),
+            sa.Column("event_seq", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("current_rec_id", sa.String(length=36), nullable=True),
+            sa.Column("created_at", sa.DateTime(), nullable=False),
+            sa.Column("updated_at", sa.DateTime(), nullable=False),
+        )
+        op.create_index("ix_campaigns_project_updated", "campaigns", ["project_id", "updated_at", "id"])
 
-    op.create_table(
-        "campaign_revisions",
-        sa.Column("id", sa.String(length=36), primary_key=True),
-        sa.Column(
-            "campaign_id",
-            sa.String(length=36),
-            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-        sa.Column("revision", sa.Integer(), nullable=False),
-        sa.Column("parent_rev", sa.Integer(), nullable=True),
-        sa.Column("goal", sa.Text(), nullable=False, server_default=""),
-        sa.Column("snapshot_ref", sa.String(length=255), nullable=True),
-        sa.Column("hard", _json_type(), nullable=False, server_default="{}"),
-        sa.Column("preferences", _json_type(), nullable=False, server_default="{}"),
-        sa.Column("plan_ref", sa.String(length=255), nullable=True),
-        sa.Column("digest", sa.String(length=128), nullable=False, server_default=""),
-        sa.Column("actor_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-        sa.UniqueConstraint("campaign_id", "revision", name="uq_campaign_revisions_campaign_revision"),
-    )
+    if "campaign_revisions" not in existing:
+        op.create_table(
+            "campaign_revisions",
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column(
+                "campaign_id",
+                sa.String(length=36),
+                sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            sa.Column("revision", sa.Integer(), nullable=False),
+            sa.Column("parent_rev", sa.Integer(), nullable=True),
+            sa.Column("goal", sa.Text(), nullable=False, server_default=""),
+            sa.Column("snapshot_ref", sa.String(length=255), nullable=True),
+            sa.Column("hard", _json_type(), nullable=False, server_default="{}"),
+            sa.Column("preferences", _json_type(), nullable=False, server_default="{}"),
+            sa.Column("plan_ref", sa.String(length=255), nullable=True),
+            sa.Column("digest", sa.String(length=128), nullable=False, server_default=""),
+            sa.Column("actor_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
+            sa.Column("created_at", sa.DateTime(), nullable=False),
+            sa.Column("updated_at", sa.DateTime(), nullable=False),
+            sa.UniqueConstraint("campaign_id", "revision", name="uq_campaign_revisions_campaign_revision"),
+        )
 
-    op.create_table(
-        "campaign_grants",
-        sa.Column("id", sa.String(length=36), primary_key=True),
-        sa.Column(
-            "campaign_id",
-            sa.String(length=36),
-            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-        sa.Column("base_revision", sa.Integer(), nullable=False),
-        sa.Column("actor_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
-        sa.Column("scope", _json_type(), nullable=False, server_default="{}"),
-        sa.Column("digest", sa.String(length=128), nullable=False, server_default=""),
-        sa.Column("expires_at", sa.DateTime(), nullable=True),
-        sa.Column("revoked_at", sa.DateTime(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-    )
-    op.create_index("ix_campaign_grants_campaign", "campaign_grants", ["campaign_id"])
+    if "campaign_grants" not in existing:
+        op.create_table(
+            "campaign_grants",
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column(
+                "campaign_id",
+                sa.String(length=36),
+                sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            sa.Column("base_revision", sa.Integer(), nullable=False),
+            sa.Column("actor_id", sa.String(length=36), sa.ForeignKey("users.id"), nullable=False),
+            sa.Column("scope", _json_type(), nullable=False, server_default="{}"),
+            sa.Column("digest", sa.String(length=128), nullable=False, server_default=""),
+            sa.Column("expires_at", sa.DateTime(), nullable=True),
+            sa.Column("revoked_at", sa.DateTime(), nullable=True),
+            sa.Column("created_at", sa.DateTime(), nullable=False),
+            sa.Column("updated_at", sa.DateTime(), nullable=False),
+        )
+        op.create_index("ix_campaign_grants_campaign", "campaign_grants", ["campaign_id"])
 
-    op.create_table(
-        "research_branches",
-        sa.Column("id", sa.String(length=36), primary_key=True),
-        sa.Column(
-            "campaign_id",
-            sa.String(length=36),
-            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-        sa.Column("revision", sa.Integer(), nullable=False),
-        sa.Column("cycle", sa.Integer(), nullable=False, server_default="1"),
-        sa.Column("route", sa.String(length=64), nullable=False),
-        sa.Column("instance", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("status", sa.String(length=32), nullable=False, server_default="pending"),
-        sa.Column("control_epoch", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("reason", sa.Text(), nullable=True),
-        sa.Column("depends_on", _json_type(), nullable=False, server_default="[]"),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-        sa.UniqueConstraint(
-            "campaign_id", "revision", "cycle", "route", "instance",
-            name="uq_research_branches_route_instance",
-        ),
-    )
+    if "research_branches" not in existing:
+        op.create_table(
+            "research_branches",
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column(
+                "campaign_id",
+                sa.String(length=36),
+                sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
+            sa.Column("revision", sa.Integer(), nullable=False),
+            sa.Column("cycle", sa.Integer(), nullable=False, server_default="1"),
+            sa.Column("route", sa.String(length=64), nullable=False),
+            sa.Column("instance", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("status", sa.String(length=32), nullable=False, server_default="pending"),
+            sa.Column("control_epoch", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("reason", sa.Text(), nullable=True),
+            sa.Column("depends_on", _json_type(), nullable=False, server_default="[]"),
+            sa.Column("created_at", sa.DateTime(), nullable=False),
+            sa.Column("updated_at", sa.DateTime(), nullable=False),
+            sa.UniqueConstraint(
+                "campaign_id", "revision", "cycle", "route", "instance",
+                name="uq_research_branches_route_instance",
+            ),
+        )
 
 
 def downgrade() -> None:
-    """仅删除确实存在的表，按建的逆序执行，避免误删既有同名表。"""
-    existing = _existing_tables()
+    """校验已存在目标表的列签名后按创建逆序删除；签名不匹配时不删除任何表。"""
+    existing = _existing_target_columns()
+    mismatches = _column_mismatches(existing)
+    if mismatches:
+        raise RuntimeError(
+            "迁移 20261220_01 拒绝回滚：已存在同名表但列签名与迁移期望不一致："
+            f"{_format_mismatches(mismatches)}。未删除任何表，请人工确认来源。"
+        )
     if "research_branches" in existing:
         op.drop_table("research_branches")
     if "campaign_grants" in existing:
