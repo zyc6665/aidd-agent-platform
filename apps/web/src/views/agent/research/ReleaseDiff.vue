@@ -28,8 +28,8 @@
           <tr v-for="component in components" :key="`${component.category}:${component.name}`">
             <td>{{ categoryLabel(component.category) }}</td>
             <td>{{ component.name }}</td>
-            <td>{{ component.from_version || '—' }}</td>
-            <td>{{ component.to_version || '—' }}</td>
+            <td>{{ component.from_version || EMPTY_DISPLAY }}</td>
+            <td>{{ component.to_version || EMPTY_DISPLAY }}</td>
           </tr>
         </tbody>
       </table>
@@ -49,6 +49,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { ReleasePreviewResult } from '@/api/platform'
+import { EMPTY_DISPLAY } from '@/domain/common/format'
 
 type ReleaseComponentCategory = 'model' | 'role' | 'skill' | 'tool' | 'policy'
 

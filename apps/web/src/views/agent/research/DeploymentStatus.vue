@@ -19,7 +19,7 @@
         </div>
         <dl class="deployment-status__fields">
           <dt>部署版本</dt>
-          <dd>{{ deployment.deployment_version || '—' }}</dd>
+          <dd>{{ deployment.deployment_version || EMPTY_DISPLAY }}</dd>
           <dt>驻留范围</dt>
           <dd data-testid="deployment-status-residency">{{ deployment.residency || '未声明' }}</dd>
           <dt>并发</dt>
@@ -47,6 +47,7 @@
 
 <script setup lang="ts">
 import type { DeploymentItem } from '@/api/platform'
+import { EMPTY_DISPLAY } from '@/domain/common/format'
 
 interface DeploymentViewItem extends DeploymentItem {
   /** 端点别名。 */
