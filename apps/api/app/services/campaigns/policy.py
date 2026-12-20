@@ -1,0 +1,109 @@
+"""Campaign 策略与预算校验占位（DD01，纯函数，不依赖数据库）。
+
+这里只放可在单测中直接调用的确定性逻辑：范围摘要规范化、授权范围覆盖判断、
+预算限额的基本合法性检查。涉及数据库行锁与账户余额的检查由命令服务在同一事务内完成。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+#: 授权范围允许参与摘要的稳定字段（供上层对齐，不强制限制额外元数据）。
+SCOPE_DIGEST_FIELDS: tuple[str, ...] = (
+    "project_id",
+    "campaign_id",
+    "revision",
+    "input_refs",
+    "tool_versions",
+    "allowed_actions",
+    "derivation_limits",
+)
+
+
+class PolicyViolationError(ValueError):
+    """策略校验失败（上层按语义映射 422/409）。"""
+
+    def __init__(self, reason: str, fields: Sequence[str] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.fields = tuple(fields or ())
+
+
+def canonical_json(value: Any) -> str:
+    """稳定序列化：键排序、无多余空白，保证跨请求可复现。"""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def scope_digest(scope: Mapping[str, Any]) -> str:
+    """计算授权范围摘要（sha256 十六进制）。
+
+    仅对恒定内容求摘要，不纳入展示文案、请求时间与临时链接。
+    """
+    payload = {key: scope.get(key) for key in SCOPE_DIGEST_FIELDS if key in scope}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def validate_scope(scope: Mapping[str, Any]) -> list[str]:
+    """检查授权范围的最小必需字段，返回缺失字段名列表（空列表表示通过）。"""
+    required = ("project_id", "input_refs", "tool_versions")
+    return [key for key in required if scope.get(key) in (None, "", [], {})]
+
+
+def validate_budget_limit(budget_limit: float) -> None:
+    """预算上限必须为非负有限数；无费用上界的计划不能自动执行。"""
+    if budget_limit != budget_limit:  # NaN
+        raise PolicyViolationError("INVALID_BUDGET_LIMIT", ("budget_limit",))
+    if budget_limit < 0 or budget_limit == float("inf"):
+        raise PolicyViolationError("INVALID_BUDGET_LIMIT", ("budget_limit",))
+
+
+def scope_covers(grant_scope: Mapping[str, Any], requested_scope: Mapping[str, Any]) -> bool:
+    """判断已有授权范围是否覆盖新请求范围（逐字段子集判断）。"""
+    for key, requested in requested_scope.items():
+        granted = grant_scope.get(key)
+        if isinstance(granted, (list, tuple, set)) and isinstance(requested, (list, tuple, set)):
+            if not set(requested).issubset(set(granted)):
+                return False
+        elif granted != requested:
+            return False
+    return True
+
+
+def required_authorization(
+    previous_revision: Mapping[str, Any],
+    next_revision: Mapping[str, Any],
+) -> bool:
+    """判断新修订是否需要研究员明确确认。
+
+    仅调整偏好、收紧已有筛选阈值且不引入新计算时无需重新授权；
+    放宽硬约束、修改目标或增加数据范围需要明确确认。
+    """
+    if previous_revision.get("goal") != next_revision.get("goal"):
+        return True
+    if next_revision.get("hard") != previous_revision.get("hard"):
+        return True
+    old_inputs = set(previous_revision.get("input_refs") or ())
+    new_inputs = set(next_revision.get("input_refs") or ())
+    if not new_inputs.issubset(old_inputs):
+        return True
+    return bool(next_revision.get("requires_new_compute"))
+
+
+__all__ = [
+    "PolicyViolationError",
+    "SCOPE_DIGEST_FIELDS",
+    "canonical_json",
+    "required_authorization",
+    "scope_covers",
+    "scope_digest",
+    "validate_budget_limit",
+    "validate_scope",
+]
