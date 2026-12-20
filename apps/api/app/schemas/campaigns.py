@@ -1,69 +1,77 @@
 """Research Campaign v2.0 请求/响应模型（Wave 0 骨架）。
 
-对齐设计 §7.2 的 A 阶段接口主干；仅定义结构，端点实现留待 Wave 1。
+字段与约束以 ``packages/contracts/arch-v2/openapi.json`` 为唯一真源，对齐设计 §7.2
+的 A 阶段 11 个主干端点；仅定义结构，端点实现留待 Wave 1。
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 
 class CampaignCreateRequest(BaseModel):
     goal: str = Field(..., min_length=1)
-    snapshot_ref: str | None = None
+    snapshot_ref: str = Field(..., min_length=1)
 
 
 class CampaignCreateResponse(BaseModel):
-    campaign_id: str
-    revision: int
-    main_thread_id: str
+    campaign_id: str = Field(..., min_length=1)
+    thread_id: str = Field(..., min_length=1)
+    revision: int = Field(..., ge=0)
+
+
+class CampaignBudget(BaseModel):
+    """Campaign 预算快照（契约中 budget 为可空对象）。"""
+
+    limit: int = Field(..., ge=0)
+    reserved: int = Field(..., ge=0)
+    spent: int = Field(..., ge=0)
 
 
 class CampaignStateResponse(BaseModel):
-    campaign_id: str
-    status: str
-    revision: int
-    last_seq: int
-    budget: dict[str, Any] = Field(default_factory=dict)
-    current_recommendation_ref: str | None = None
+    status: str = Field(..., min_length=1)
+    revision: int = Field(..., ge=0)
+    last_seq: int = Field(..., ge=0)
+    budget: CampaignBudget | None
+    recommendation_version: int | None = Field(..., ge=0)
 
 
 class PreviewRequest(BaseModel):
-    expected_revision: int
+    expected_revision: int = Field(..., ge=1)
 
 
 class AuthorizeRequest(BaseModel):
-    expected_revision: int
-    plan_digest: str
-    scope_ref: str
-    budget_limit: float = Field(ge=0)
+    expected_revision: int = Field(..., ge=1)
+    plan_digest: str = Field(..., min_length=1)
+    scope_ref: str = Field(..., min_length=1)
+    budget_limit: int = Field(..., ge=1)
 
 
 class ThreadInputRequest(BaseModel):
-    mode: str
-    text: str
-    expected_revision: int
+    mode: Literal["ask", "steer", "follow_up"]
+    text: str = Field(..., min_length=1)
+    expected_revision: int = Field(..., ge=1)
 
 
 class BranchCommandRequest(BaseModel):
-    command: str
-    expected_revision: int
+    command: Literal["pause", "resume", "takeover", "stop_agent", "return_control"]
+    expected_revision: int = Field(..., ge=1)
 
 
 class CancelJobRequest(BaseModel):
-    expected_revision: int
-    reason: str | None = None
+    expected_revision: int = Field(..., ge=1)
+    reason: str = Field(..., min_length=1)
 
 
 class RevisionRequest(BaseModel):
-    expected_revision: int
-    priority: str | None = None
-    min_x: float | None = None
+    expected_revision: int = Field(..., ge=1)
+    priority: Literal["x", "y"] | None = None
+    min_x: int | None = Field(default=None, ge=0, le=100)
 
 
 class HandoffDraftRequest(BaseModel):
-    expected_revision: int
-    recommendation_version: int
-    candidate_ids: list[str] = Field(default_factory=list)
+    expected_revision: int = Field(..., ge=1)
+    recommendation_version: int = Field(..., ge=1)
+    candidate_ids: list[str]

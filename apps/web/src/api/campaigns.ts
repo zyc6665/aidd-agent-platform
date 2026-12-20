@@ -3,13 +3,13 @@ import { get, post, type RequestOptions } from '@/api/request'
 /**
  * AIDD v2.0 研究任务（Campaign）接口骨架。
  *
- * 契约依据：docs/新版架构方案/AIDD_总体与三阶段详细设计_v2.0.md §7.2。
+ * 契约唯一真源：`packages/contracts/arch-v2/openapi.json`（对应设计 §7.2）。
  * - 基础前缀 `/api/v1` 已包含在 `VITE_API_BASE_URL` 中，与 `@/api/agent` 保持一致。
  * - 所有 POST 请求必须携带 `X-Idempotency-Key`（业务去重键，与 trace requestId 分离）。
  * - 响应沿用现有 `ApiResponse<T>` 信封（code / message / data / requestId / timestamp）。
  *
- * 说明：当前为 Wave 0/1 骨架，字段名先按设计文档落型，接入后端后需与
- * `apps/api/app/schemas/campaigns.py` 逐项对齐；本次不引入额外依赖。
+ * 说明：当前为 Wave 0/1 骨架，字段名与类型逐一对照 openapi 契约落型，
+ * 后端模型见 `apps/api/app/schemas/campaigns.py`；本次不引入额外依赖。
  */
 
 const CAMPAIGNS_BASE = '/campaigns'
@@ -54,9 +54,9 @@ export type CampaignStatus =
   | 'canceled'
   | 'failed'
 
-export type ThreadInputMode = 'ask' | 'next_cycle' | 'expert_only' | string
+export type ThreadInputMode = 'ask' | 'steer' | 'follow_up'
 
-export type BranchCommand = 'pause' | 'resume' | 'handoff' | string
+export type BranchCommand = 'pause' | 'resume' | 'takeover' | 'stop_agent' | 'return_control'
 
 // ---------------------------------------------------------------------------
 // 创建任务
@@ -69,9 +69,9 @@ export interface CreateCampaignRequest {
 
 export interface CreateCampaignResult {
   campaign_id: string
-  revision: number
-  /** 主 thread id（设计文档中为「主 thread_id」，字段名待后端 schema 确认）。 */
+  /** 主 thread id。 */
   thread_id: string
+  revision: number
 }
 
 /** POST /projects/{p}/campaigns —— 创建研究任务（201）。 */
@@ -93,25 +93,18 @@ export function createCampaign(
 // ---------------------------------------------------------------------------
 
 export interface CampaignBudgetSummary {
-  limit?: number
-  reserved?: number
-  spent?: number
-  currency?: string | null
-}
-
-export interface CampaignRecommendationRef {
-  recommendation_id: string
-  version: number
+  limit: number
+  reserved: number
+  spent: number
 }
 
 export interface CampaignState {
-  campaign_id?: string
   status: CampaignStatus | string
   revision: number
   last_seq: number
-  budget?: CampaignBudgetSummary
-  /** 当前建议引用；尚无建议时为 null。 */
-  current_recommendation_ref?: CampaignRecommendationRef | null
+  budget: CampaignBudgetSummary | null
+  /** 当前建议版本；尚无建议时为 null。 */
+  recommendation_version: number | null
 }
 
 /** GET /campaigns/{c} —— 可见状态与版本（200）。 */
@@ -127,18 +120,13 @@ export interface PreviewCampaignRequest {
   expected_revision: number
 }
 
-export interface PreviewBlocker {
-  code: string
-  message: string
-  field?: string
-}
-
 export interface PreviewCampaignResult {
+  plan_ref: string
   plan_digest: string
-  cost_bound?: Record<string, unknown> | null
-  blockers: PreviewBlocker[]
-  inputs_ref?: string | null
-  plan_ref?: string | null
+  scope_ref: string
+  cost_bound: number
+  blockers: string[]
+  inputs: string[]
 }
 
 /** POST /campaigns/{c}/preview —— 预演计划，不派发任何实验作业（200 / 202）。 */
@@ -169,9 +157,7 @@ export interface AuthorizeCampaignRequest {
 export interface AuthorizeCampaignResult {
   grant_id: string
   intent_id: string
-  accepted: boolean
-  /** 受理状态（如 queued / accepted），由后端返回。 */
-  status?: string
+  state: string
 }
 
 /** POST /campaigns/{c}/authorize —— 人工授权并生成授权与派发意图（202）。 */
@@ -201,7 +187,7 @@ export interface SubmitThreadInputRequest {
 export interface SubmitThreadInputResult {
   input_id: string
   receipt_seq: number
-  received: boolean
+  state: string
 }
 
 /** POST /campaigns/{c}/threads/{t}/inputs —— 向研究线程提交输入（202）。 */
@@ -230,7 +216,7 @@ export interface BranchCommandRequest {
 
 export interface BranchCommandResult {
   command_id: string
-  status: string
+  state: string
 }
 
 /** POST /campaigns/{c}/branches/{b}/commands —— 分支控制命令（202）。 */
@@ -258,8 +244,8 @@ export interface CancelJobRequest {
 }
 
 export interface CancelJobResult {
-  requested: boolean
   job_id: string
+  state: string
 }
 
 /** POST /campaigns/{c}/jobs/{j}/cancel —— 请求取消平台作业（202）。 */
@@ -284,10 +270,9 @@ export function cancelCampaignJob(
 export interface CreateCampaignRevisionRequest {
   expected_revision: number
   /** 偏好重排示例：候选优先级相关字段，具体差异受类型约束。 */
-  priority?: string
+  priority?: 'x' | 'y'
   /** 收紧门槛示例：X 最低值。 */
   min_x?: number
-  [key: string]: unknown
 }
 
 export interface CreateCampaignRevisionResult {
@@ -295,7 +280,7 @@ export interface CreateCampaignRevisionResult {
   reuse_refs: string[]
   requires_authorization: boolean
   /** 扩大范围时新增的原始预测数量。 */
-  additional_raw_prediction_count: number
+  added_predictions: number
 }
 
 /** POST /campaigns/{c}/revisions —— 生成新修订版本（201）。 */
@@ -330,21 +315,13 @@ export interface CampaignEventsParams {
   after?: number
 }
 
-export interface CampaignEventsPage {
-  events: CampaignEvent[]
-  last_seq: number
-}
-
-/**
- * GET /campaigns/{c}/events?after={seq} —— 事件续读（SSE / 分页由后端决定）。
- * 前端先取快照再按游标续读；seq ≤ 游标丢弃，缺口补读，410 时刷新快照。
- */
+/** GET /campaigns/{c}/events?after={seq} —— 事件续读（SSE / 分页由后端决定）。 */
 export function getCampaignEvents(
   campaignId: string,
   params?: CampaignEventsParams,
   config?: RequestOptions
 ) {
-  return get<CampaignEventsPage, CampaignEventsParams>(
+  return get<CampaignEvent[], CampaignEventsParams>(
     `${CAMPAIGNS_BASE}/${enc(campaignId)}/events`,
     params,
     config
@@ -362,19 +339,34 @@ export function campaignEventsUrl(campaignId: string, afterSeq?: number): string
 // 推荐版本
 // ---------------------------------------------------------------------------
 
-export interface RecommendationGroup {
-  group: string
-  members: Array<Record<string, unknown>>
-  /** 证据定位引用（record id / artifact version 等）。 */
-  evidence_refs?: string[]
+export interface RecommendationGroupMember {
+  candidate_id: string
+  evidence_ref: string
+  reason: string
+}
+
+export interface CampaignRecommendationGroups {
+  core: RecommendationGroupMember[]
+  explore: RecommendationGroupMember[]
+  alternates: RecommendationGroupMember[]
+  held: RecommendationGroupMember[]
+  excluded: RecommendationGroupMember[]
+}
+
+export interface CampaignRecommendationCoverage {
+  expected: number
+  seen: number
+  eligible: number
+  held: number
+  excluded: number
 }
 
 export interface CampaignRecommendation {
-  recommendation_id?: string
+  revision: number
   version: number
-  coverage?: Record<string, unknown>
-  groups?: RecommendationGroup[]
-  [key: string]: unknown
+  coverage: CampaignRecommendationCoverage
+  groups: CampaignRecommendationGroups
+  excluded_next_cursor: string | null
 }
 
 export interface RecommendationParams {
@@ -409,10 +401,9 @@ export interface CreateHandoffDraftRequest {
 
 export interface HandoffDraftResult {
   draft_id: string
-  status: 'DRAFT'
-  /** 关联的推荐版本 / 修订快照引用。 */
-  recommendation_version?: number
-  revision?: number
+  state: string
+  /** 关联的推荐版本。 */
+  recommendation_version: number
 }
 
 /** POST /campaigns/{c}/handoff-drafts —— 生成内部交接草稿，不发送（201）。 */

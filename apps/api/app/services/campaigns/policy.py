@@ -1,17 +1,22 @@
-"""Campaign 策略与预算校验占位（DD01，纯函数，不依赖数据库）。
+"""Campaign 策略与预算校验（DD01，纯函数，不依赖数据库）。
 
 这里只放可在单测中直接调用的确定性逻辑：范围摘要规范化、授权范围覆盖判断、
 预算限额的基本合法性检查。涉及数据库行锁与账户余额的检查由命令服务在同一事务内完成。
+
+口径约定：除 :data:`NON_SEMANTIC_SCOPE_FIELDS` 中显式声明的展示/追踪元数据外，
+scope 的所有字段都视为授权语义字段，参与摘要与覆盖判断，因此新增语义字段会自动
+被摘要捕获，不会出现「摘要未变但范围已漂移」的漏检。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-#: 授权范围允许参与摘要的稳定字段（供上层对齐，不强制限制额外元数据）。
+#: 授权范围中已知的语义字段（供上层对齐；摘要对全部非元数据字段敏感）。
 SCOPE_DIGEST_FIELDS: tuple[str, ...] = (
     "project_id",
     "campaign_id",
@@ -21,6 +26,21 @@ SCOPE_DIGEST_FIELDS: tuple[str, ...] = (
     "allowed_actions",
     "derivation_limits",
 )
+
+#: 明确不参与授权语义的元数据字段：展示文案、时间戳与请求/追踪标识等。
+#: 这些字段不进入摘要，也不参与覆盖判断，且允许出现在 scope 中。
+NON_SEMANTIC_SCOPE_FIELDS: tuple[str, ...] = (
+    "display_name",
+    "description",
+    "created_at",
+    "updated_at",
+    "request_id",
+    "trace_id",
+    "idempotency_key",
+)
+
+#: 授权范围必须提供的字段。
+REQUIRED_SCOPE_FIELDS: tuple[str, ...] = ("project_id", "input_refs", "tool_versions")
 
 
 class PolicyViolationError(ValueError):
@@ -42,32 +62,61 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def _semantic_fields(scope: Mapping[str, Any]) -> dict[str, Any]:
+    """提取授权语义字段：排除 :data:`NON_SEMANTIC_SCOPE_FIELDS` 中的元数据。"""
+    return {
+        key: value
+        for key, value in scope.items()
+        if key not in NON_SEMANTIC_SCOPE_FIELDS
+    }
+
+
+def unknown_scope_fields(scope: Mapping[str, Any]) -> list[str]:
+    """返回未知字段名（既不在已知语义字段中，也不在非语义字段清单中）。"""
+    allowed = set(SCOPE_DIGEST_FIELDS) | set(NON_SEMANTIC_SCOPE_FIELDS)
+    return [key for key in scope if key not in allowed]
+
+
 def scope_digest(scope: Mapping[str, Any]) -> str:
     """计算授权范围摘要（sha256 十六进制）。
 
-    仅对恒定内容求摘要，不纳入展示文案、请求时间与临时链接。
+    对全部授权语义字段做规范序列化（键排序、无多余空白），不纳入展示文案、
+    请求时间与临时链接等非语义字段；任何新增语义字段都会改变摘要。
     """
-    payload = {key: scope.get(key) for key in SCOPE_DIGEST_FIELDS if key in scope}
+    payload = _semantic_fields(scope)
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def validate_scope(scope: Mapping[str, Any]) -> list[str]:
-    """检查授权范围的最小必需字段，返回缺失字段名列表（空列表表示通过）。"""
-    required = ("project_id", "input_refs", "tool_versions")
-    return [key for key in required if scope.get(key) in (None, "", [], {})]
+    """校验授权范围。
+
+    未知字段（不在 ``SCOPE_DIGEST_FIELDS`` 且不在 ``NON_SEMANTIC_SCOPE_FIELDS``）
+    直接拒绝并抛出 :class:`PolicyViolationError`；其余情况返回缺失或为空的必需
+    字段名列表（空列表表示通过）。非语义字段允许存在但被忽略。
+    """
+    unknown = unknown_scope_fields(scope)
+    if unknown:
+        raise PolicyViolationError("UNKNOWN_SCOPE_FIELDS", unknown)
+    return [
+        key
+        for key in REQUIRED_SCOPE_FIELDS
+        if scope.get(key) in (None, "", [], {})
+    ]
 
 
 def validate_budget_limit(budget_limit: float) -> None:
     """预算上限必须为非负有限数；无费用上界的计划不能自动执行。"""
-    if budget_limit != budget_limit:  # NaN
-        raise PolicyViolationError("INVALID_BUDGET_LIMIT", ("budget_limit",))
-    if budget_limit < 0 or budget_limit == float("inf"):
+    if not math.isfinite(budget_limit) or budget_limit < 0:
         raise PolicyViolationError("INVALID_BUDGET_LIMIT", ("budget_limit",))
 
 
 def scope_covers(grant_scope: Mapping[str, Any], requested_scope: Mapping[str, Any]) -> bool:
-    """判断已有授权范围是否覆盖新请求范围（逐字段子集判断）。"""
-    for key, requested in requested_scope.items():
+    """判断已有授权范围是否覆盖新请求范围（逐字段子集判断）。
+
+    仅比较授权语义字段：非语义元数据字段在两侧都被忽略，与 :func:`scope_digest`
+    的字段口径保持一致。
+    """
+    for key, requested in _semantic_fields(requested_scope).items():
         granted = grant_scope.get(key)
         if isinstance(granted, (list, tuple, set)) and isinstance(requested, (list, tuple, set)):
             if not set(requested).issubset(set(granted)):
@@ -98,12 +147,15 @@ def required_authorization(
 
 
 __all__ = [
+    "NON_SEMANTIC_SCOPE_FIELDS",
     "PolicyViolationError",
+    "REQUIRED_SCOPE_FIELDS",
     "SCOPE_DIGEST_FIELDS",
     "canonical_json",
     "required_authorization",
     "scope_covers",
     "scope_digest",
+    "unknown_scope_fields",
     "validate_budget_limit",
     "validate_scope",
 ]

@@ -47,7 +47,7 @@ async def create_campaign(
 
 @router.get("/campaigns/{c}")
 async def get_campaign(c: str) -> dict[str, object]:
-    """读取 Campaign 可见状态、版本、事件序号、预算与当前建议引用。"""
+    """读取 Campaign 可见状态、版本、事件序号、预算与当前建议版本。"""
     _not_implemented()
 
 

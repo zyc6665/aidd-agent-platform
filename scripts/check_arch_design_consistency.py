@@ -4,6 +4,10 @@
 用途：把「设计文档 / 计划 / 契约 / 示例」之间最容易漂移的几处做成机器校验，
 避免 openapi 与 API.csv 操作数不一致、示例不符合 schema、阶段包缺失。
 
+默认模式始终校验仓库内契约目录 ``packages/contracts/arch-v2``；若
+``docs/新版架构方案/AIDD_三阶段完整工程包_v2.0.zip`` 存在则额外校验，缺少外部
+工程包不会跳过仓库契约。
+
 对每个工程包 zip（或已解压目录）检查：
   1. 必需文件齐全：01_design/00_总体架构与实施决策.md、02_plan/Tasks.csv
      与 Capacity.csv、03_contracts/openapi.json 与 API.csv。
@@ -13,10 +17,11 @@
      （无同名 schema 时，feedback-* 三例统一用 feedback.schema.json）。
   4. 试点包（含 08_pilot）额外校验其内部 openapi.json 与 API.csv 一致。
 
-包不存在时以 skip 退出（返回 0），不阻断 CI。
+显式 ``--package`` 路径不存在时直接报错并返回非 0；``--all`` 校验目录下全部 zip，
+若无 zip 则以 skip 退出（返回 0）。
 
 用法：
-  python scripts/check_arch_design_consistency.py            # 默认完整包
+  python scripts/check_arch_design_consistency.py            # 仓库契约 + 可选外部完整包
   python scripts/check_arch_design_consistency.py --all      # 目录内全部 zip
   python scripts/check_arch_design_consistency.py --package <zip|dir>
 """
@@ -34,6 +39,7 @@ from pathlib import Path
 
 DEFAULT_DIR = Path(__file__).resolve().parents[1] / "docs" / "新版架构方案"
 DEFAULT_PKG = DEFAULT_DIR / "AIDD_三阶段完整工程包_v2.0.zip"
+REPO_CONTRACTS_DIR = Path(__file__).resolve().parents[1] / "packages" / "contracts" / "arch-v2"
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
@@ -256,7 +262,11 @@ def _iter_targets(args) -> list[Path]:
         return [Path(args.package)]
     if args.all:
         return sorted(DEFAULT_DIR.glob("*.zip"))
-    return [DEFAULT_PKG]
+    # 默认模式：仓库内契约目录必检；外部工程包存在时才附带校验。
+    targets = [REPO_CONTRACTS_DIR]
+    if DEFAULT_PKG.exists():
+        targets.append(DEFAULT_PKG)
+    return targets
 
 
 def main() -> int:
@@ -266,9 +276,11 @@ def main() -> int:
     args = ap.parse_args()
 
     targets = _iter_targets(args)
-    existing = [t for t in targets if t.exists()]
-    if not existing:
-        print(f"[SKIP] 未找到工程包（默认 {DEFAULT_PKG}）；跳过一致性校验。")
+    if args.package and not targets[0].exists():
+        print(f"[ERROR] 指定的工程包不存在：{targets[0]}")
+        return 1
+    if not targets:
+        print(f"[SKIP] 未找到可校验的工程包（{DEFAULT_DIR} 下无 zip）；跳过一致性校验。")
         return 0
 
     print("=" * 60)
@@ -278,7 +290,8 @@ def main() -> int:
     for t in targets:
         print(f"\n--- {t.name} ---")
         if not t.exists():
-            print("  [SKIP] 不存在")
+            print("  ✗ 不存在")
+            total_fail += 1
             continue
         if t.is_dir():
             ok, notes, errors = check_dir_as_pkg(t)

@@ -37,6 +37,7 @@ SCAN_DIRS = [
     "apps/web/src",
     "deploy",
     "scripts",
+    "packages",
     "example",
 ]
 SCAN_SUFFIXES = {

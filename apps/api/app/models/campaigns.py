@@ -13,13 +13,13 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     UniqueConstraint,
 )
 
 from app.database.base import Base, TimestampMixin, UUIDMixin
+from app.database.types import PortableJSON
 
 
 class Campaign(Base, UUIDMixin, TimestampMixin):
@@ -45,8 +45,8 @@ class CampaignRevision(Base, UUIDMixin, TimestampMixin):
     parent_rev = Column(Integer, nullable=True)
     goal = Column(Text, nullable=False, default="", server_default="")
     snapshot_ref = Column(String(255), nullable=True)
-    hard = Column(JSON, nullable=False, default=dict)
-    preferences = Column(JSON, nullable=False, default=dict)
+    hard = Column(PortableJSON(), nullable=False, default=dict)
+    preferences = Column(PortableJSON(), nullable=False, default=dict)
     plan_ref = Column(String(255), nullable=True)
     digest = Column(String(128), nullable=False, default="", server_default="")
     actor_id = Column(String(36), ForeignKey("users.id"), nullable=False)
@@ -66,7 +66,7 @@ class CampaignGrant(Base, UUIDMixin, TimestampMixin):
     )
     base_revision = Column(Integer, nullable=False)
     actor_id = Column(String(36), ForeignKey("users.id"), nullable=False)
-    scope = Column(JSON, nullable=False, default=dict)
+    scope = Column(PortableJSON(), nullable=False, default=dict)
     digest = Column(String(128), nullable=False, default="", server_default="")
     expires_at = Column(DateTime, nullable=True)
     revoked_at = Column(DateTime, nullable=True)
@@ -87,7 +87,7 @@ class ResearchBranch(Base, UUIDMixin, TimestampMixin):
     status = Column(String(32), nullable=False, default="pending", server_default="pending")
     control_epoch = Column(Integer, nullable=False, default=0, server_default="0")
     reason = Column(Text, nullable=True)
-    depends_on = Column(JSON, nullable=False, default=list)
+    depends_on = Column(PortableJSON(), nullable=False, default=list)
 
     __table_args__ = (
         UniqueConstraint(
