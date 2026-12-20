@@ -532,6 +532,11 @@ def test_capacity_snapshot_expires_at_rfc3339_validation():
         1767225600,
         1767225600.0,
         "2026-13-40T00:00:00Z",
+        "2026-12-31T00:00:00+00:60",
+        "2026-12-31T00:00:00+01:99",
+        "2026-12-31T00:00:00+24:00",
+        "2026-12-31T00:00:00-24:00",
+        "2026-12-31T00:00:00+0000",
     ):
         with pytest.raises(ValidationError):
             CapacitySnapshotRequest(**payload, expires_at=invalid)
@@ -623,7 +628,16 @@ def test_phase_b_request_validation_rejects_bad_body_before_route():
     assert response.status_code == 501
 
     capacity_url = "/api/v1/campaigns/C1/capacity-snapshots"
-    for bad_expires in (1767225600, 1767225600.0, "2026-12-31T00:00:00", "bad-time"):
+    for bad_expires in (
+        1767225600,
+        1767225600.0,
+        "2026-12-31T00:00:00",
+        "bad-time",
+        "2026-12-31T00:00:00+00:60",
+        "2026-12-31T00:00:00+01:99",
+        "2026-12-31T00:00:00+24:00",
+        "2026-12-31T00:00:00+0000",
+    ):
         response = client.post(
             capacity_url,
             json={
@@ -635,7 +649,11 @@ def test_phase_b_request_validation_rejects_bad_body_before_route():
             headers={"X-Idempotency-Key": "k-bad-time"},
         )
         assert response.status_code == 422, (bad_expires, response.text)
-    for good_expires in ("2026-12-31T00:00:00Z", "2026-12-31T08:00:00+08:00"):
+    for good_expires in (
+        "2026-12-31T00:00:00Z",
+        "2026-12-31T08:00:00+08:00",
+        "2026-12-31T09:30:00-05:30",
+    ):
         response = client.post(
             capacity_url,
             json={

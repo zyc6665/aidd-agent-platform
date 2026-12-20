@@ -7,33 +7,26 @@ route_state；并维护 ``arch_v2_table_ownership`` 归属账本。
 
 结构签名与归属（任何 DDL 前预检）：
 
-* 列（name / type / nullable / server_default），类型按当前 bind 方言取模型
-  ``dialect_impl`` 后编译归一：PostgreSQL 期望 JSONB、SQLite 期望 JSON，JSON 与
-  JSONB 不再跨方言混同；
-* 主键通过 ``inspector.get_pk_constraint(table)["constrained_columns"]`` 有序比较
-  （不依赖各列字典里的 ``primary_key`` 标记，兼容 PostgreSQL 反射）；
+* 期望结构（列/主键/唯一约束/索引/FK/扩展列）在本迁移内以固定版本参考元数据
+  定义，**不读取实时 ORM/Base.metadata**；类型按当前 bind 方言取 ``dialect_impl``
+  后编译归一（PG 期望 JSONB、SQLite 期望 JSON，不跨方言混同）；
+* 主键通过 ``inspector.get_pk_constraint(table)["constrained_columns"]`` 有序比较；
 * 唯一约束（名称+列组合）、索引（名称+有序列+unique+无额外谓词/表达式/选项）、
-  外键（本地列→目标表列+ondelete）；
-* research_branches 5 个扩展列逐列校验 type/nullable/server_default。
+  外键（本地列→目标表列+ondelete）；research_branches 扩展列逐列校验。
 
-状态分类与归属：
+归属来源由账本凭据决定（不靠表名覆盖/footprint）：
 
-* baseline 全量 footprint（Base.metadata 所有表均存在且 7 表+5 扩展列签名匹配）
-  → 记账归属 ``baseline``，不建表/不加列；
-* 干净迁移路径（7 表全不存在、扩展列全不存在）→ 创建/加列，记账归属
-  ``migration``；
-* 重升级路径（7 表全不存在、扩展列均存在且签名匹配）→ 仅建 7 表并记
-  ``migration``，扩展列记 ``baseline``；
-* 其它混合/部分存在/签名不符 → 视为外部预建，直接 RuntimeError 不做任何 DDL。
-
-账本优先：upgrade 重跑时，本 revision 已有账本行校验后原样沿用，只对无记录对象
-补记，绝不把已记账的 ``migration`` 改判为 ``baseline``。
-
-downgrade：先预检签名与 baseline footprint，再要求每个仍存在对象都有合法账本记录；
-先按子表逆序删除全部 7 张目标表（``baseline``/``migration`` 均删，确保随后 A 迁移
-可删父表），扩展列仅在归属 ``migration`` 时删除（``baseline`` 扩展列保留，A 迁移
-已允许 base+扩展列签名），最后删本 revision 账本行并在账本表归属 ``migration`` 且
-清空时 drop 账本表。
+* 目标表已存在：仅当存在 baseline 账本行（revision 20260624_01,
+  ownership=baseline，该表）或本 revision 已有合法归属记录时接纳；否则视为
+  外部预建，RuntimeError 且不做任何 DDL；
+* 扩展列已存在：仅当 research_branches 有 baseline 账本行或本 revision 已有这些
+  列的合法归属记录时接纳；缺失则 add_column 并记 migration；
+* 目标表缺失：create_table 并记 migration；重跑 upgrade 校验并沿用既有本 revision
+  归属，只对无记录对象补记；
+* downgrade：目标表/扩展列必须都有本 revision 归属记录否则拒绝；目标表按子→父
+  逆序全部删除并同步删除其 baseline 归属行（保留 research_branches baseline 行
+  作为降级后重升级凭据，扩展列仅删 migration、保留 baseline）；最后删本 revision
+  账本行，账本表若归属 migration 且已空则 drop。
 
 Revision ID: 20261220_02
 Revises: 20261220_01
@@ -50,21 +43,10 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.common.time import utcnow
-from app.database.base import Base
-from app.models.campaigns import ResearchBranch
-from app.models.collaboration import (
-    AgentDelegation,
-    AgentDelivery,
-    AgentWaitpoint,
-    ArchV2TableOwnership,
-    BranchDependency,
-    PlanDelta,
-    ReviewIssue,
-    WaitMember,
-)
 
 revision = "20261220_02"
 down_revision = "20261220_01"
+BASELINE_REVISION = "20260624_01"
 branch_labels = None
 depends_on = None
 
@@ -236,21 +218,297 @@ OWNERSHIP_EXPECTED_COLUMNS: frozenset[str] = frozenset(
     }
 )
 
-MODEL_TABLES: dict[str, sa.Table] = {
-    "branch_dependencies": BranchDependency.__table__,
-    "agent_delegations": AgentDelegation.__table__,
-    "agent_deliveries": AgentDelivery.__table__,
-    "agent_waitpoints": AgentWaitpoint.__table__,
-    "wait_members": WaitMember.__table__,
-    "review_issues": ReviewIssue.__table__,
-    "plan_deltas": PlanDelta.__table__,
-}
-OWNERSHIP_MODEL_TABLE: sa.Table = ArchV2TableOwnership.__table__
-
-
 def _json_type() -> sa.types.TypeEngine:
     """PostgreSQL 用 ``JSONB``，SQLite / 达梦沿用通用 ``JSON``。"""
     return sa.JSON().with_variant(JSONB, "postgresql")
+
+
+def _build_reference_metadata() -> sa.MetaData:
+    """固定版本的期望结构常量（不读取实时 ORM 模型/metadata）。"""
+    metadata = sa.MetaData()
+
+    # 占位父表用于解析外键目标（只用于构造期望签名，不参与校验）。
+    sa.Table(
+        "campaigns",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+    )
+    sa.Table(
+        "research_branches",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column("controller", sa.String(length=64), nullable=True),
+        sa.Column(
+            "paused", sa.Boolean(), nullable=False, server_default=sa.false()
+        ),
+        sa.Column(
+            "required", sa.Boolean(), nullable=False, server_default=sa.false()
+        ),
+        sa.Column("input_digest", sa.String(length=128), nullable=True),
+        sa.Column("route_state", _json_type(), nullable=False),
+    )
+
+    sa.Table(
+        "branch_dependencies",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column(
+            "parent_branch_id",
+            sa.String(length=36),
+            sa.ForeignKey("research_branches.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column(
+            "child_branch_id",
+            sa.String(length=36),
+            sa.ForeignKey("research_branches.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("required_ref", sa.String(length=255), nullable=False),
+        sa.Column("condition", _json_type(), nullable=False, server_default="{}"),
+        sa.Column("satisfied_by", _json_type(), nullable=False, server_default="{}"),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "campaign_id",
+            "parent_branch_id",
+            "child_branch_id",
+            "required_ref",
+            name="uq_branch_dependencies_parent_child_required",
+        ),
+        sa.Index(
+            "ix_branch_dependencies_campaign_child",
+            "campaign_id",
+            "child_branch_id",
+        ),
+    )
+
+    sa.Table(
+        "agent_delegations",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("delegation_key", sa.String(length=128), nullable=False),
+        sa.Column("attempt", sa.Integer(), nullable=False, server_default="1"),
+        sa.Column("question_digest", sa.String(length=128), nullable=False),
+        sa.Column("input_digest", sa.String(length=128), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("cycle", sa.Integer(), nullable=False, server_default="1"),
+        sa.Column("branch_id", sa.String(length=64), nullable=False),
+        sa.Column("control_epoch", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("source_turn", sa.String(length=64), nullable=False),
+        sa.Column("target_thread", sa.String(length=64), nullable=True),
+        sa.Column("role", sa.String(length=64), nullable=False),
+        sa.Column("role_version", sa.String(length=64), nullable=False),
+        sa.Column("scope_ref", sa.String(length=255), nullable=False),
+        sa.Column("deliverable", sa.String(length=255), nullable=False),
+        sa.Column("deadline", sa.DateTime(), nullable=True),
+        sa.Column("question", sa.Text(), nullable=False),
+        sa.Column("input_refs", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("allowed_actions", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("grant_ref", sa.String(length=36), nullable=True),
+        sa.Column("state", sa.String(length=32), nullable=False, server_default="pending"),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "delegation_key",
+            "attempt",
+            name="uq_agent_delegations_key_attempt",
+        ),
+        sa.Index("ix_agent_delegations_campaign_state", "campaign_id", "state"),
+    )
+
+    sa.Table(
+        "agent_deliveries",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("task", sa.String(length=64), nullable=False),
+        sa.Column("digest", sa.String(length=128), nullable=False),
+        sa.Column("source_epoch", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("snapshot_ref", sa.String(length=255), nullable=True),
+        sa.Column("usable", sa.Boolean(), nullable=False, server_default=sa.true()),
+        sa.Column("reason", sa.Text(), nullable=True),
+        sa.Column("payload", _json_type(), nullable=True),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "campaign_id",
+            "task",
+            "digest",
+            name="uq_agent_deliveries_campaign_task_digest",
+        ),
+        sa.Index("ix_agent_deliveries_digest", "digest"),
+    )
+
+    sa.Table(
+        "agent_waitpoints",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("thread_id", sa.String(length=64), nullable=False),
+        sa.Column("turn", sa.String(length=64), nullable=False),
+        sa.Column("generation", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("policy", sa.String(length=64), nullable=False),
+        sa.Column("quorum", sa.Integer(), nullable=True),
+        sa.Column("state", sa.String(length=32), nullable=False, server_default="waiting"),
+        sa.Column("deadline", sa.DateTime(), nullable=True),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "thread_id",
+            "turn",
+            "generation",
+            name="uq_agent_waitpoints_thread_turn_generation",
+        ),
+        sa.Index("ix_agent_waitpoints_campaign_state", "campaign_id", "state"),
+    )
+
+    sa.Table(
+        "wait_members",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "waitpoint_id",
+            sa.String(length=36),
+            sa.ForeignKey("agent_waitpoints.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("task", sa.String(length=64), nullable=False),
+        sa.Column("required", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("state", sa.String(length=32), nullable=False, server_default="pending"),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "waitpoint_id",
+            "task",
+            name="uq_wait_members_waitpoint_task",
+        ),
+    )
+
+    sa.Table(
+        "review_issues",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("recommendation_id", sa.String(length=64), nullable=False),
+        sa.Column("recommendation_version", sa.Integer(), nullable=False),
+        sa.Column("evidence_snapshot_id", sa.String(length=128), nullable=False),
+        sa.Column("candidate_ref", sa.String(length=128), nullable=False),
+        sa.Column("kind", sa.String(length=64), nullable=False),
+        sa.Column("blocking_scope", sa.String(length=64), nullable=False),
+        sa.Column("reason", sa.Text(), nullable=True),
+        sa.Column("filed_by", sa.String(length=64), nullable=True),
+        sa.Column("refs", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("resolution_ref", sa.String(length=255), nullable=True),
+        sa.Column("status", sa.String(length=32), nullable=False, server_default="open"),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Index(
+            "ix_review_issues_campaign_recommendation",
+            "campaign_id",
+            "recommendation_id",
+        ),
+    )
+
+    sa.Table(
+        "plan_deltas",
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column(
+            "campaign_id",
+            sa.String(length=36),
+            sa.ForeignKey("campaigns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("base_revision", sa.Integer(), nullable=False),
+        sa.Column("cycle", sa.Integer(), nullable=False, server_default="1"),
+        sa.Column("affected", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("reuse_refs", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("invalidated_refs", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("cost_bound", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("decision", sa.String(length=64), nullable=False, server_default="proposed"),
+        sa.Column("plan_digest", sa.String(length=128), nullable=False, server_default=""),
+        sa.Column("gaps", _json_type(), nullable=False, server_default="[]"),
+        sa.Column("decision_impact", sa.Text(), nullable=True),
+        sa.Column("stop_conditions", _json_type(), nullable=False, server_default="[]"),
+        sa.Column(
+            "alternative_method_refs",
+            _json_type(),
+            nullable=False,
+            server_default="[]",
+        ),
+        sa.Column("authorization_ref", sa.String(length=255), nullable=True),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.Index(
+            "ix_plan_deltas_campaign_base_revision",
+            "campaign_id",
+            "base_revision",
+        ),
+    )
+
+    sa.Table(
+        OWNERSHIP_TABLE,
+        metadata,
+        sa.Column("id", sa.String(length=36), primary_key=True),
+        sa.Column("revision", sa.String(length=32), nullable=False),
+        sa.Column("object_type", sa.String(length=16), nullable=False),
+        sa.Column("object_name", sa.String(length=255), nullable=False),
+        sa.Column("ownership", sa.String(length=16), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.UniqueConstraint(
+            "revision",
+            "object_type",
+            "object_name",
+            name="uq_arch_v2_table_ownership_revision_object",
+        ),
+    )
+    return metadata
+
+
+REFERENCE_METADATA = _build_reference_metadata()
+MODEL_TABLES: dict[str, sa.Table] = {
+    "branch_dependencies": REFERENCE_METADATA.tables["branch_dependencies"],
+    "agent_delegations": REFERENCE_METADATA.tables["agent_delegations"],
+    "agent_deliveries": REFERENCE_METADATA.tables["agent_deliveries"],
+    "agent_waitpoints": REFERENCE_METADATA.tables["agent_waitpoints"],
+    "wait_members": REFERENCE_METADATA.tables["wait_members"],
+    "review_issues": REFERENCE_METADATA.tables["review_issues"],
+    "plan_deltas": REFERENCE_METADATA.tables["plan_deltas"],
+}
+OWNERSHIP_MODEL_TABLE: sa.Table = REFERENCE_METADATA.tables[OWNERSHIP_TABLE]
+EXTENSION_REFERENCE_COLUMNS: dict[str, sa.Column] = {
+    column_name: REFERENCE_METADATA.tables["research_branches"].columns[column_name]
+    for column_name in BRANCH_EXTENSION_COLUMNS
+}
 
 
 def _normalize_ownership(value: str) -> str:
@@ -632,7 +890,7 @@ def _validate_existing_structure(
             if column_name not in actual_columns:
                 continue
             expected_column = _expected_column_signature(
-                ResearchBranch.__table__.columns[column_name],
+                EXTENSION_REFERENCE_COLUMNS[column_name],
                 dialect,
             )
             actual_column = _reflected_column_signature(
@@ -657,71 +915,6 @@ def _validate_existing_structure(
             f"迁移 20261220_02 拒绝{action}：已存在对象结构签名与迁移期望不一致："
             + " || ".join(problems)
             + "。未执行任何建表/加列/删表/删列。"
-        )
-
-
-def _baseline_footprint_tables() -> set[str]:
-    """当前 Base.metadata 注册的全部业务表（baseline create_all 的完整 footprint）。"""
-    return set(Base.metadata.tables.keys())
-
-
-def _classify_upgrade_state(
-    existing_tables: set[str],
-    branch_columns: set[str],
-    ledger: dict[tuple[str, str], str],
-) -> str:
-    """分类 upgrade 状态；外部/部分存在在任何 DDL 前拒绝。"""
-    baseline_missing = _baseline_footprint_tables() - existing_tables
-    target_present = [name for name in TABLE_NAMES if name in existing_tables]
-    ext_present = [
-        name for name in BRANCH_EXTENSION_COLUMNS if name in branch_columns
-    ]
-    if not baseline_missing and len(target_present) == len(TABLE_NAMES) and len(ext_present) == len(
-        BRANCH_EXTENSION_COLUMNS
-    ):
-        return "baseline"
-    if len(target_present) == len(TABLE_NAMES) and len(ext_present) == len(
-        BRANCH_EXTENSION_COLUMNS
-    ):
-        present_keys = [
-            (OWNERSHIP_OBJECT_TABLE, name) for name in target_present
-        ] + [
-            (OWNERSHIP_OBJECT_COLUMN, f"research_branches.{name}")
-            for name in ext_present
-        ]
-        unrecorded = [key for key in present_keys if key not in ledger]
-        if unrecorded:
-            raise RuntimeError(
-                "迁移 20261220_02 拒绝执行：数据库非 baseline 全量 footprint 且存在"
-                f"未记账的同名目标对象（视为外部预建）：{unrecorded}。未执行任何 DDL。"
-            )
-        return "existing_recorded"
-    if len(target_present) == 0:
-        if len(ext_present) == 0:
-            return "clean_migration"
-        if len(ext_present) == len(BRANCH_EXTENSION_COLUMNS):
-            return "reupgrade"
-        raise RuntimeError(
-            "迁移 20261220_02 拒绝执行：research_branches 扩展列仅部分存在，"
-            "视为外部/混合状态。未执行任何 DDL。"
-        )
-    if 0 < len(target_present) < len(TABLE_NAMES):
-        raise RuntimeError(
-            "迁移 20261220_02 拒绝执行：目标表仅部分存在（视为外部/混合预建）："
-            f"{target_present}。未执行任何 DDL。"
-        )
-    raise RuntimeError(
-        "迁移 20261220_02 拒绝执行：目标表与扩展列状态混合或与 baseline footprint"
-        "不一致（视为外部预建）。未执行任何 DDL。"
-    )
-
-
-def _ensure_downgrade_footprint(existing_tables: set[str]) -> None:
-    missing = sorted(_baseline_footprint_tables() - existing_tables)
-    if missing:
-        raise RuntimeError(
-            "迁移 20261220_02 拒绝回滚：数据库不是 baseline 全量 footprint，"
-            f"缺少表 {missing}（存在外部预建/混合对象）。未删除任何表或列。"
         )
 
 
@@ -1027,7 +1220,7 @@ def _insert_missing_ownership_rows(
     bind: sa.engine.Connection,
     records: list[tuple[str, str, str]],
 ) -> None:
-    """仅向账本补记无记录对象；已有记录校验并原样沿用。"""
+    """仅向本 revision 账本补记无记录对象；已有记录校验并原样沿用。"""
     existing = _read_ownership_rows(bind)
     _validate_ledger_values(existing)
     now = utcnow()
@@ -1060,13 +1253,17 @@ def _insert_missing_ownership_rows(
     )
 
 
-def _read_ownership_rows(bind: sa.engine.Connection) -> dict[tuple[str, str], str]:
+def _read_ownership_rows(
+    bind: sa.engine.Connection,
+    target_revision: str | None = None,
+) -> dict[tuple[str, str], str]:
+    query_revision = target_revision if target_revision is not None else revision
     result = bind.execute(
         sa.text(
             f"SELECT object_type, object_name, ownership FROM {OWNERSHIP_TABLE} "
             "WHERE revision = :revision"
         ),
-        {"revision": revision},
+        {"revision": query_revision},
     )
     return {(row[0], row[1]): row[2] for row in result}
 
@@ -1076,6 +1273,34 @@ def _delete_ownership_rows(bind: sa.engine.Connection) -> None:
         sa.text(f"DELETE FROM {OWNERSHIP_TABLE} WHERE revision = :revision"),
         {"revision": revision},
     )
+
+
+def _delete_baseline_table_ownership_rows(
+    bind: sa.engine.Connection,
+    table_names: list[str],
+) -> None:
+    if not table_names:
+        return
+    bind.execute(
+        sa.text(
+            f"DELETE FROM {OWNERSHIP_TABLE} "
+            "WHERE revision = :baseline_revision "
+            "AND object_type = :object_type AND object_name = :object_name"
+        ),
+        [
+            {
+                "baseline_revision": BASELINE_REVISION,
+                "object_type": OWNERSHIP_OBJECT_TABLE,
+                "object_name": table_name,
+            }
+            for table_name in table_names
+        ],
+    )
+
+
+def _baseline_owned(baseline_rows: dict[tuple[str, str], str], object_type: str, object_name: str) -> bool:
+    value = baseline_rows.get((object_type, object_name))
+    return value is not None and _normalize_ownership(value) == OWNERSHIP_BASELINE
 
 
 def upgrade() -> None:
@@ -1099,61 +1324,122 @@ def upgrade() -> None:
     branch_columns = {
         column["name"] for column in inspector.get_columns("research_branches")
     }
-    existing_ledger = (
+    existing_ledger_raw = (
         _read_ownership_rows(bind) if ownership_table_exists else {}
     )
-    _validate_ledger_values(existing_ledger)
-    state = _classify_upgrade_state(existing_tables, branch_columns, existing_ledger)
+    _validate_ledger_values(existing_ledger_raw)
+    existing_ledger = {
+        key: _normalize_ownership(value)
+        for key, value in existing_ledger_raw.items()
+    }
+    baseline_rows = (
+        _read_ownership_rows(bind, BASELINE_REVISION)
+        if ownership_table_exists
+        else {}
+    )
+    research_branches_baseline = _baseline_owned(
+        baseline_rows, OWNERSHIP_OBJECT_TABLE, "research_branches"
+    )
+
+    # 任何 DDL 前完成归属凭据校验（拒绝来源不明/外部预建）
+    unowned_targets = [
+        table_name
+        for table_name in TABLE_NAMES
+        if table_name in existing_tables
+        and (OWNERSHIP_OBJECT_TABLE, table_name) not in existing_ledger
+        and not _baseline_owned(baseline_rows, OWNERSHIP_OBJECT_TABLE, table_name)
+    ]
+    unowned_extensions = [
+        column_name
+        for column_name in BRANCH_EXTENSION_COLUMNS
+        if column_name in branch_columns
+        and (
+            OWNERSHIP_OBJECT_COLUMN,
+            f"research_branches.{column_name}",
+        )
+        not in existing_ledger
+        and not research_branches_baseline
+    ]
+    if unowned_targets or unowned_extensions:
+        raise RuntimeError(
+            "迁移 20261220_02 拒绝执行：已存在目标对象但无 baseline 或本 revision "
+            "归属凭据（视为外部预建）："
+            f"tables={unowned_targets}, columns={unowned_extensions}。"
+            "未执行任何 DDL。"
+        )
+
+    ownership_table_ownership: str
+    if ownership_table_exists:
+        ownership_key = (OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE)
+        if ownership_key in existing_ledger:
+            ownership_table_ownership = existing_ledger[ownership_key]
+        elif _baseline_owned(
+            baseline_rows, OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE
+        ):
+            ownership_table_ownership = OWNERSHIP_BASELINE
+        else:
+            raise RuntimeError(
+                "迁移 20261220_02 拒绝执行：归属账本表已存在但无 baseline 或本 revision "
+                "归属凭据（视为外部预建）。未执行任何 DDL。"
+            )
+    else:
+        ownership_table_ownership = OWNERSHIP_MIGRATION
 
     proposed: list[tuple[str, str, str]] = []
     for table_name in TABLE_NAMES:
-        existing = table_name in existing_tables
-        if state == "baseline":
-            ownership = OWNERSHIP_BASELINE
-        elif state in {"clean_migration", "reupgrade"}:
-            ownership = OWNERSHIP_BASELINE if existing else OWNERSHIP_MIGRATION
+        key = (OWNERSHIP_OBJECT_TABLE, table_name)
+        if key in existing_ledger:
+            continue
+        if table_name in existing_tables:
+            proposed.append(
+                (OWNERSHIP_OBJECT_TABLE, table_name, OWNERSHIP_BASELINE)
+            )
         else:
-            ownership = OWNERSHIP_BASELINE
-        proposed.append((OWNERSHIP_OBJECT_TABLE, table_name, ownership))
+            proposed.append(
+                (OWNERSHIP_OBJECT_TABLE, table_name, OWNERSHIP_MIGRATION)
+            )
     for column_name in BRANCH_EXTENSION_COLUMNS:
-        existing = column_name in branch_columns
-        if state == "baseline":
-            ownership = OWNERSHIP_BASELINE
-        elif state == "clean_migration":
-            ownership = OWNERSHIP_BASELINE if existing else OWNERSHIP_MIGRATION
-        elif state == "reupgrade":
-            ownership = OWNERSHIP_BASELINE
+        key = (
+            OWNERSHIP_OBJECT_COLUMN,
+            f"research_branches.{column_name}",
+        )
+        if key in existing_ledger:
+            continue
+        if column_name in branch_columns:
+            proposed.append(
+                (
+                    OWNERSHIP_OBJECT_COLUMN,
+                    f"research_branches.{column_name}",
+                    OWNERSHIP_BASELINE,
+                )
+            )
         else:
-            ownership = OWNERSHIP_BASELINE
+            proposed.append(
+                (
+                    OWNERSHIP_OBJECT_COLUMN,
+                    f"research_branches.{column_name}",
+                    OWNERSHIP_MIGRATION,
+                )
+            )
+    ownership_key = (OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE)
+    if ownership_key not in existing_ledger:
         proposed.append(
             (
-                OWNERSHIP_OBJECT_COLUMN,
-                f"research_branches.{column_name}",
-                ownership,
+                OWNERSHIP_OBJECT_TABLE,
+                OWNERSHIP_TABLE,
+                ownership_table_ownership,
             )
         )
-    if state == "clean_migration" and not ownership_table_exists:
-        ownership_table_ownership = OWNERSHIP_MIGRATION
-    elif state == "baseline":
-        ownership_table_ownership = OWNERSHIP_BASELINE
-    else:
-        ownership_table_ownership = (
-            OWNERSHIP_BASELINE if ownership_table_exists else OWNERSHIP_MIGRATION
-        )
-    proposed.append(
-        (OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE, ownership_table_ownership)
-    )
 
     if not ownership_table_exists:
         _create_ownership_table()
     for table_name in TABLE_NAMES:
         if table_name not in existing_tables:
             _CREATE_FUNCTIONS[table_name]()
-    if state == "clean_migration":
-        definitions = _extension_column_definitions()
-        for column_name in BRANCH_EXTENSION_COLUMNS:
-            if column_name not in branch_columns:
-                op.add_column("research_branches", definitions[column_name])
+    definitions = _extension_column_definitions()
+    for column_name in BRANCH_EXTENSION_COLUMNS:
+        if column_name not in branch_columns:
+            op.add_column("research_branches", definitions[column_name])
 
     _insert_missing_ownership_rows(bind, proposed)
 
@@ -1170,7 +1456,6 @@ def downgrade() -> None:
         dialect,
         action="回滚",
     )
-    _ensure_downgrade_footprint(existing_tables)
 
     ownership_table_exists = OWNERSHIP_TABLE in existing_tables
     raw_ledger = _read_ownership_rows(bind) if ownership_table_exists else {}
@@ -1182,23 +1467,27 @@ def downgrade() -> None:
     branch_columns = {
         column["name"] for column in inspector.get_columns("research_branches")
     }
-    existing_objects: list[tuple[str, str]] = [
-        (OWNERSHIP_OBJECT_TABLE, table_name)
-        for table_name in TABLE_NAMES
-        if table_name in existing_tables
+    existing_targets = [
+        table_name for table_name in TABLE_NAMES if table_name in existing_tables
     ]
-    for column_name in BRANCH_EXTENSION_COLUMNS:
-        if column_name in branch_columns:
-            existing_objects.append(
-                (OWNERSHIP_OBJECT_COLUMN, f"research_branches.{column_name}")
-            )
-    if ownership_table_exists:
-        existing_objects.append((OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE))
+    existing_extensions = [
+        column_name
+        for column_name in BRANCH_EXTENSION_COLUMNS
+        if column_name in branch_columns
+    ]
 
     missing_records = [
-        f"{object_type}:{object_name}"
-        for object_type, object_name in existing_objects
-        if (object_type, object_name) not in ledger
+        f"{OWNERSHIP_OBJECT_TABLE}:{table_name}"
+        for table_name in existing_targets
+        if (OWNERSHIP_OBJECT_TABLE, table_name) not in ledger
+    ] + [
+        f"{OWNERSHIP_OBJECT_COLUMN}:research_branches.{column_name}"
+        for column_name in existing_extensions
+        if (
+            OWNERSHIP_OBJECT_COLUMN,
+            f"research_branches.{column_name}",
+        )
+        not in ledger
     ]
     if missing_records:
         raise RuntimeError(
@@ -1207,23 +1496,45 @@ def downgrade() -> None:
             + "。未删除任何表或列。"
         )
 
-    ownership_table_ownership = (
-        ledger.get((OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE))
+    baseline_rows = (
+        _read_ownership_rows(bind, BASELINE_REVISION)
         if ownership_table_exists
-        else None
+        else {}
     )
+    ownership_table_ownership = ledger.get(
+        (OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE)
+    )
+    if ownership_table_ownership is None and ownership_table_exists:
+        if _baseline_owned(
+            baseline_rows, OWNERSHIP_OBJECT_TABLE, OWNERSHIP_TABLE
+        ):
+            ownership_table_ownership = OWNERSHIP_BASELINE
+        else:
+            raise RuntimeError(
+                "迁移 20261220_02 拒绝回滚：归属账本表缺少 baseline 或本 revision "
+                "归属凭据，无法证明归属。未删除任何表或列。"
+            )
 
-    # 先按逆序删除子表（baseline 与 migration 归属均删，确保 A 迁移可删父表）
+    # 目标表（baseline/migration）按子→父逆序全部删除，保证 A 迁移可删父表。
     for table_name in reversed(TABLE_NAMES):
         if table_name in existing_tables:
             op.drop_table(table_name)
 
-    # 扩展列仅在归属 migration 时删除；baseline 扩展列保留给 A 迁移签名兼容。
+    # 表已删除，同步删除其 baseline 归属行；research_branches baseline 行保留。
+    if ownership_table_exists:
+        _delete_baseline_table_ownership_rows(bind, existing_targets)
+
+    # 扩展列仅删除归属 migration 的；baseline 扩展列与 research_branches 凭据保留。
     extension_to_drop = [
         column_name
         for column_name in reversed(BRANCH_EXTENSION_COLUMNS)
         if column_name in branch_columns
-        and ledger.get((OWNERSHIP_OBJECT_COLUMN, f"research_branches.{column_name}"))
+        and ledger.get(
+            (
+                OWNERSHIP_OBJECT_COLUMN,
+                f"research_branches.{column_name}",
+            )
+        )
         == OWNERSHIP_MIGRATION
     ]
     if extension_to_drop:

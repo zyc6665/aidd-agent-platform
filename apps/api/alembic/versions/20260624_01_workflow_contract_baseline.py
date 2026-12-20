@@ -14,6 +14,8 @@ Create Date: 2026-06-24 00:00:00
 
 from __future__ import annotations
 
+import uuid
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -100,10 +102,63 @@ def _create_retired_agent_tables(bind) -> None:
         )
 
 
+OWNERSHIP_TABLE = "arch_v2_table_ownership"
+
+
+def _record_created_table_ownership(
+    bind,
+    metadata,
+    created_tables: set[str],
+) -> None:
+    """仅记录本次 create_all 真正新建的 metadata 表归属 baseline。
+
+    已存在而被 checkfirst 跳过的表（外部预建）不写 baseline 行；同 revision/对象
+    已有记录时幂等跳过。retired agent 表不在当前 metadata 内，不写入账本。
+    """
+    from app.common.time import utcnow
+
+    table = metadata.tables.get(OWNERSHIP_TABLE)
+    if table is None or OWNERSHIP_TABLE not in _existing_tables(bind):
+        return
+    metadata_tables = set(metadata.tables.keys())
+    targets = sorted(created_tables & metadata_tables)
+    if not targets:
+        return
+    existing_names = set(
+        bind.execute(
+            sa.select(table.c.object_name).where(
+                table.c.revision == revision,
+                table.c.object_type == "table",
+            )
+        ).scalars()
+    )
+    now = utcnow()
+    rows = [
+        {
+            "id": str(uuid.uuid4()),
+            "revision": revision,
+            "object_type": "table",
+            "object_name": table_name,
+            "ownership": "baseline",
+            "created_at": now,
+            "updated_at": now,
+        }
+        for table_name in targets
+        if table_name not in existing_names
+    ]
+    if rows:
+        bind.execute(table.insert(), rows)
+
+
+
 def upgrade() -> None:
     bind = op.get_bind()
-    _metadata().create_all(bind=bind, checkfirst=True)
+    before = _existing_tables(bind)
+    metadata = _metadata()
+    metadata.create_all(bind=bind, checkfirst=True)
     _create_retired_agent_tables(bind)
+    after = _existing_tables(bind)
+    _record_created_table_ownership(bind, metadata, after - before)
 
 
 def downgrade() -> None:

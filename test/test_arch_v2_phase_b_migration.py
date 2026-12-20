@@ -111,7 +111,10 @@ def _alembic_version(db_path: Path) -> str | None:
         conn.close()
 
 
-def _ledger_rows(db_path: Path) -> list[tuple[str, str, str, str]] | None:
+def _ledger_rows(
+    db_path: Path,
+    target_revision: str = REVISION,
+) -> list[tuple[str, str, str, str]] | None:
     conn = sqlite3.connect(db_path)
     try:
         tables = {
@@ -123,7 +126,9 @@ def _ledger_rows(db_path: Path) -> list[tuple[str, str, str, str]] | None:
         return sorted(
             conn.execute(
                 f"SELECT revision, object_type, object_name, ownership "
-                f"FROM {OWNERSHIP_TABLE} ORDER BY object_type, object_name"
+                f"FROM {OWNERSHIP_TABLE} WHERE revision = ? "
+                "ORDER BY object_type, object_name",
+                (target_revision,),
             ).fetchall()
         )
     finally:
@@ -361,7 +366,7 @@ def phase_a_template(head_template: Path, tmp_path_factory) -> Path:
     return db_path
 
 
-def test_baseline_create_all_path_records_baseline_and_deletes_tables_on_downgrade(
+def test_baseline_create_all_path_records_baseline_and_reupgrades(
     head_template: Path,
     tmp_path: Path,
 ) -> None:
@@ -372,6 +377,14 @@ def test_baseline_create_all_path_records_baseline_and_deletes_tables_on_downgra
     assert {(row[1], row[2]) for row in ledger} == ALL_TARGET_OBJECTS
     assert {row[3] for row in ledger} == {"baseline"}
 
+    baseline_ledger = _ledger_rows(db_path, "20260624_01")
+    assert baseline_ledger is not None
+    baseline_objects = {(row[1], row[2]): row[3] for row in baseline_ledger}
+    for table_name in NEW_TABLES:
+        assert baseline_objects[("table", table_name)] == "baseline"
+    assert baseline_objects[("table", "research_branches")] == "baseline"
+    assert baseline_objects[("table", OWNERSHIP_TABLE)] == "baseline"
+
     downgrade_01 = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
     assert downgrade_01.returncode == 0, downgrade_01.stderr or downgrade_01.stdout
     tables = _table_names(db_path)
@@ -379,7 +392,32 @@ def test_baseline_create_all_path_records_baseline_and_deletes_tables_on_downgra
     assert OWNERSHIP_TABLE in tables
     assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
     assert _ledger_rows(db_path) == []
+    baseline_after = _ledger_rows(db_path, "20260624_01")
+    assert baseline_after is not None
+    baseline_objects_after = {
+        (row[1], row[2]): row[3] for row in baseline_after
+    }
+    for table_name in NEW_TABLES:
+        assert ("table", table_name) not in baseline_objects_after
+    assert baseline_objects_after[("table", "research_branches")] == "baseline"
+    assert baseline_objects_after[("table", OWNERSHIP_TABLE)] == "baseline"
     assert _alembic_version(db_path) == PREVIOUS_REVISION
+
+    reupgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
+    assert set(NEW_TABLES) <= _table_names(db_path)
+    assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
+    b_rows = _ledger_rows(db_path)
+    assert b_rows is not None
+    b_objects = {(row[1], row[2]): row[3] for row in b_rows}
+    for table_name in NEW_TABLES:
+        assert b_objects[("table", table_name)] == "migration"
+    for column_name in EXT_COLUMNS:
+        assert (
+            b_objects[("column", f"research_branches.{column_name}")]
+            == "baseline"
+        )
+    assert b_objects[("table", OWNERSHIP_TABLE)] == "baseline"
 
     downgrade_base = _run_alembic("downgrade", "base", db_path=db_path)
     assert downgrade_base.returncode == 0, downgrade_base.stderr or downgrade_base.stdout
@@ -387,7 +425,6 @@ def test_baseline_create_all_path_records_baseline_and_deletes_tables_on_downgra
     assert not (set(NEW_TABLES) | {OWNERSHIP_TABLE}) & remaining
     assert "campaigns" not in remaining
     assert "research_branches" not in remaining
-
 
 def test_migration_creation_path_records_migration_and_cleans_on_downgrade(
     phase_a_template: Path,
@@ -716,7 +753,12 @@ def test_downgrade_rejects_external_matching_table_in_partial_footprint(
     result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
-    assert "baseline 全量 footprint" in output or "外部预建" in output, output
+    assert (
+        "归属账本" in output
+        or "无法证明" in output
+        or "外部预建" in output
+        or "baseline 全量 footprint" in output
+    ), output
     assert _snapshot(db_path) == before
     assert _alembic_version(db_path) == REVISION
     assert set(NEW_TABLES) & _table_names(db_path) == {"agent_deliveries"}
@@ -977,3 +1019,191 @@ def test_phase_b_models_persistence_round_trip(tmp_path: Path) -> None:
         assert read_delta.alternative_method_refs == ["method-2"]
         assert read_delta.authorization_ref == "G1"
         assert read_delta.invalidated_refs == ["evidence:E2"]
+
+
+def _create_external_complete_schema_with_data(db_path: Path) -> None:
+    """直接用 Base.metadata.create_all 建完整 ORM schema 并写入 B 表数据。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    import app.models  # noqa: F401  注册全部模型
+    from app.database.base import Base
+    from app.models.collaboration import AgentDelivery, PlanDelta
+
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(
+            AgentDelivery(
+                campaign_id="external-campaign",
+                task="external-task",
+                digest="external-digest",
+                source_epoch=1,
+                usable=True,
+                payload={"external": True},
+            )
+        )
+        session.add(
+            PlanDelta(
+                campaign_id="external-campaign",
+                base_revision=1,
+                cycle=1,
+                affected=["external-branch"],
+                cost_bound=5,
+                plan_digest="external-plan",
+            )
+        )
+        session.commit()
+    engine.dispose()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS alembic_version "
+            "(version_num VARCHAR(32) NOT NULL)"
+        )
+        conn.execute("DELETE FROM alembic_version")
+        conn.execute(
+            "INSERT INTO alembic_version (version_num) VALUES (?)",
+            (PREVIOUS_REVISION,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _external_data_snapshot(db_path: Path) -> list[tuple]:
+    conn = sqlite3.connect(db_path)
+    try:
+        deliveries = conn.execute(
+            "SELECT id, campaign_id, task, digest, payload FROM agent_deliveries "
+            "ORDER BY id"
+        ).fetchall()
+        deltas = conn.execute(
+            "SELECT id, campaign_id, base_revision, cycle, plan_digest "
+            "FROM plan_deltas ORDER BY id"
+        ).fetchall()
+        return deliveries + deltas
+    finally:
+        conn.close()
+
+
+def test_external_complete_schema_with_data_rejected_without_ddl(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "external_complete.db"
+    _create_external_complete_schema_with_data(db_path)
+    before = _snapshot(db_path)
+    data_before = _external_data_snapshot(db_path)
+    assert len(data_before) == 2
+
+    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    assert upgrade.returncode != 0, upgrade.stdout
+    output = upgrade.stdout + upgrade.stderr
+    assert "外部预建" in output or "无 baseline" in output or "归属凭据" in output, output
+    assert _snapshot(db_path) == before
+    assert _external_data_snapshot(db_path) == data_before
+    assert _alembic_version(db_path) == PREVIOUS_REVISION
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE alembic_version SET version_num = ?", (REVISION,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    before_downgrade = _snapshot(db_path)
+    downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    assert downgrade.returncode != 0, downgrade.stdout
+    output = downgrade.stdout + downgrade.stderr
+    assert "归属账本" in output or "无法证明" in output, output
+    assert _snapshot(db_path) == before_downgrade
+    assert _external_data_snapshot(db_path) == data_before
+    assert _alembic_version(db_path) == REVISION
+
+
+def _install_extension_columns_without_ledger(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(
+            'ALTER TABLE research_branches ADD COLUMN "controller" VARCHAR(64)'
+        )
+        conn.execute(
+            'ALTER TABLE research_branches ADD COLUMN "paused" '
+            "BOOLEAN NOT NULL DEFAULT 0"
+        )
+        conn.execute(
+            'ALTER TABLE research_branches ADD COLUMN "required" '
+            "BOOLEAN NOT NULL DEFAULT 0"
+        )
+        conn.execute(
+            'ALTER TABLE research_branches ADD COLUMN "input_digest" VARCHAR(128)'
+        )
+        conn.execute(
+            'ALTER TABLE research_branches ADD COLUMN "route_state" '
+            "JSON NOT NULL DEFAULT '{}'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_external_extension_columns_without_baseline_ledger_rejected(
+    phase_a_template: Path,
+    tmp_path: Path,
+) -> None:
+    db_path = _copy_db(phase_a_template, tmp_path, "external_extensions.db")
+    _install_extension_columns_without_ledger(db_path)
+    _insert_sentinel_campaign(db_path)
+    before = _snapshot(db_path)
+
+    result = _run_alembic("upgrade", "head", db_path=db_path)
+    assert result.returncode != 0, result.stdout
+    output = result.stdout + result.stderr
+    assert "外部预建" in output or "归属凭据" in output or "无 baseline" in output, output
+    assert _snapshot(db_path) == before
+    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert OWNERSHIP_TABLE not in _table_names(db_path)
+    assert not set(NEW_TABLES) & _table_names(db_path)
+
+
+_UNRELATED_MODEL_RUNNER = r"""
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from app.database.base import Base
+import app.models  # noqa: F401
+
+cfg = Config("alembic.ini")
+command.upgrade(cfg, "20261220_01")
+sa.Table(
+    "_unrelated_unmigrated_test_table",
+    Base.metadata,
+    sa.Column("id", sa.String(36), primary_key=True),
+)
+command.upgrade(cfg, "head")
+command.downgrade(cfg, "20261220_01")
+command.upgrade(cfg, "head")
+print("UNRELATED_MODEL_OK")
+"""
+
+
+def test_unrelated_live_metadata_model_does_not_break_phase_b_migration(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "unrelated_model.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    result = subprocess.run(
+        [sys.executable, "-c", _UNRELATED_MODEL_RUNNER],
+        cwd=BACKEND_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "UNRELATED_MODEL_OK" in result.stdout
+    assert _alembic_version(db_path) == REVISION

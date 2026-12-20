@@ -16,7 +16,8 @@ T = TypeVar("T")
 
 #: RFC3339 时间字符串且必须带 Z 或 ±HH:MM 时区偏移。
 _RFC3339_WITH_TZ_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"(?P<tz>Z|(?P<sign>[+-])(?P<hour>\d{2}):(?P<minute>\d{2}))$"
 )
 
 
@@ -112,8 +113,14 @@ class CapacitySnapshotRequest(BaseModel):
     def _require_rfc3339_with_timezone(cls, value: Any) -> datetime:
         if not isinstance(value, str):
             raise ValueError("expires_at 必须是带时区的 RFC3339 字符串")
-        if _RFC3339_WITH_TZ_RE.fullmatch(value) is None:
+        match = _RFC3339_WITH_TZ_RE.fullmatch(value)
+        if match is None:
             raise ValueError("expires_at 必须是带时区的 RFC3339 字符串")
+        if match.group("tz") != "Z":
+            offset_hours = int(match.group("hour"))
+            offset_minutes = int(match.group("minute"))
+            if not (0 <= offset_hours <= 23 and 0 <= offset_minutes <= 59):
+                raise ValueError("expires_at 时区偏移超出有效范围")
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
