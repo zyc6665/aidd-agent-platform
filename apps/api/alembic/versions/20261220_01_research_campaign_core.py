@@ -7,10 +7,11 @@
 建表，``app.models`` 已注册 campaigns 模型，因此基线在任何库上都会提前建出这四张表。
 本迁移遵循仓库既有的「幂等跳过」约定，不再把同名表视为冲突；但为避免误把外部/其他
 来源的同名表当成本迁移的表并在回滚时误删，``upgrade`` 与 ``downgrade`` 都会先核对
-已存在目标表的**列签名**（列集合必须与本迁移期望完全一致）：
+已存在目标表的**列签名**（必须包含本迁移期望的全部列；**允许后续迁移为同一张表
+新增扩展列**，保持前向兼容）：
 
-* 结构签名一致 → 视为本迁移的表，``upgrade`` 跳过创建，``downgrade`` 允许删除；
-* 结构签名不一致 → 抛出 ``RuntimeError``（包含表名与差异），``upgrade`` 不做部分创建，
+* 期望列齐全 → 视为本迁移的表，``upgrade`` 跳过创建，``downgrade`` 允许删除；
+* 缺少期望列 → 抛出 ``RuntimeError``（包含表名与缺失列），``upgrade`` 不做部分创建，
   ``downgrade`` 不删除任何表，交由人工确认来源。
 
 JSONB：§7.1 指定规则/清单类字段使用 PostgreSQL ``JSONB``。迁移以
@@ -28,9 +29,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "20261220_01"
-down_revision = "20261210_01"
-BASELINE_REVISION = "20260624_01"
-OWNERSHIP_TABLE = "arch_v2_table_ownership"
+down_revision = "20261218_01"
 branch_labels = None
 depends_on = None
 
@@ -123,45 +122,27 @@ def _existing_target_columns() -> dict[str, set[str]]:
     }
 
 
-#: Phase B 迁移 ``20261220_02`` 在 research_branches 上追加的扩展列。基线
-#: ``20260624_01`` 的 ``create_all`` 会按最新 metadata 预建这些列，因此 01 的
-#: 列签名需同时接受 Phase A 基准列集与「基准列 + Phase B 扩展列」两种形态，
-#: 以免与 02 的幂等列补齐冲突；其它任意额外/缺失列仍会被拒绝。
-PHASE_B_BRANCH_EXTENSION_COLUMNS: frozenset[str] = frozenset(
-    {"controller", "paused", "required", "input_digest", "route_state"}
-)
-
-
-def _allowed_signatures(table_name: str, expected: set[str]) -> list[set[str]]:
-    signatures = [expected]
-    if table_name == "research_branches":
-        signatures.append(expected | set(PHASE_B_BRANCH_EXTENSION_COLUMNS))
-    return signatures
-
-
 def _column_mismatches(
     existing_columns: dict[str, set[str]],
-) -> dict[str, dict[str, list[str]]]:
-    """比较已存在目标表的列集合与期望签名，返回差异明细。"""
-    mismatches: dict[str, dict[str, list[str]]] = {}
+) -> dict[str, list[str]]:
+    """校验已存在目标表是否包含全部期望列，返回各表缺失列。
+
+    后续迁移可能在同一张表上新增扩展列（例如 Phase B 对 ``research_branches``
+    的扩展），因此只要求期望列齐全；多出的列允许保留。缺少期望列则视为结构不符。
+    """
+    mismatches: dict[str, list[str]] = {}
     for table_name, actual_columns in existing_columns.items():
         expected = set(EXPECTED_COLUMNS[table_name])
-        allowed = _allowed_signatures(table_name, expected)
-        if actual_columns in allowed:
-            continue
-        nearest = min(allowed, key=lambda signature: len(signature ^ actual_columns))
-        mismatches[table_name] = {
-            "missing": sorted(nearest - actual_columns),
-            "unexpected": sorted(actual_columns - nearest),
-        }
+        missing = sorted(expected - actual_columns)
+        if missing:
+            mismatches[table_name] = missing
     return mismatches
 
 
-def _format_mismatches(mismatches: dict[str, dict[str, list[str]]]) -> str:
+def _format_mismatches(mismatches: dict[str, list[str]]) -> str:
     return "；".join(
-        f"{table_name}（缺少列：{detail['missing'] or '无'}，"
-        f"多出列：{detail['unexpected'] or '无'}）"
-        for table_name, detail in sorted(mismatches.items())
+        f"{table_name}（缺少列：{missing}）"
+        for table_name, missing in sorted(mismatches.items())
     )
 
 
@@ -263,52 +244,6 @@ def upgrade() -> None:
         )
 
 
-def _cleanup_baseline_ownership(bind) -> None:
-    """删除本迁移四张表（及 research_branches 扩展列）的 baseline 归属行。
-
-    账本表不存在时安全跳过；清理表行与所有列行，避免旧凭据在后续重升级中
-    误认领外部新增列。
-    """
-    inspector = sa.inspect(bind)
-    if OWNERSHIP_TABLE not in set(inspector.get_table_names()):
-        return
-    dropped_tables = set(TABLE_NAMES)
-    rows = bind.execute(
-        sa.text(
-            f"SELECT object_type, object_name FROM {OWNERSHIP_TABLE} "
-            "WHERE revision = :revision"
-        ),
-        {"revision": BASELINE_REVISION},
-    ).fetchall()
-    deletions = []
-    for object_type, object_name in rows:
-        if object_type == "table" and object_name in dropped_tables:
-            deletions.append((object_type, object_name))
-        elif object_type == "column":
-            if any(
-                object_name.startswith(f"{table_name}.")
-                for table_name in dropped_tables
-            ):
-                deletions.append((object_type, object_name))
-    if not deletions:
-        return
-    bind.execute(
-        sa.text(
-            f"DELETE FROM {OWNERSHIP_TABLE} "
-            "WHERE revision = :revision AND object_type = :object_type "
-            "AND object_name = :object_name"
-        ),
-        [
-            {
-                "revision": BASELINE_REVISION,
-                "object_type": object_type,
-                "object_name": object_name,
-            }
-            for object_type, object_name in deletions
-        ],
-    )
-
-
 def downgrade() -> None:
     """校验已存在目标表的列签名后按创建逆序删除；签名不匹配时不删除任何表。"""
     existing = _existing_target_columns()
@@ -318,7 +253,6 @@ def downgrade() -> None:
             "迁移 20261220_01 拒绝回滚：已存在同名表但列签名与迁移期望不一致："
             f"{_format_mismatches(mismatches)}。未删除任何表，请人工确认来源。"
         )
-    bind = op.get_bind()
     if "research_branches" in existing:
         op.drop_table("research_branches")
     if "campaign_grants" in existing:
@@ -327,4 +261,3 @@ def downgrade() -> None:
         op.drop_table("campaign_revisions")
     if "campaigns" in existing:
         op.drop_table("campaigns")
-    _cleanup_baseline_ownership(bind)

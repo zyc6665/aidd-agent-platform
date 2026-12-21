@@ -14,8 +14,6 @@ Create Date: 2026-06-24 00:00:00
 
 from __future__ import annotations
 
-import uuid
-
 import sqlalchemy as sa
 from alembic import op
 
@@ -102,70 +100,10 @@ def _create_retired_agent_tables(bind) -> None:
         )
 
 
-OWNERSHIP_TABLE = "arch_v2_table_ownership"
-
-
-def _record_created_table_ownership(
-    bind,
-    metadata,
-    created_tables: set[str],
-) -> None:
-    """仅记录本次 create_all 真正新建的 metadata 表及逐列归属 baseline。
-
-    已存在而被 checkfirst 跳过的表（外部预建）不写 baseline 行；同 revision/对象
-    已有记录时幂等跳过。retired agent 表不在当前 metadata 内，不写入账本。
-    """
-    from app.common.time import utcnow
-
-    table = metadata.tables.get(OWNERSHIP_TABLE)
-    if table is None or OWNERSHIP_TABLE not in _existing_tables(bind):
-        return
-    metadata_tables = set(metadata.tables.keys())
-    targets = sorted(created_tables & metadata_tables)
-    if not targets:
-        return
-    existing_keys = {
-        (row[0], row[1])
-        for row in bind.execute(
-            sa.select(table.c.object_type, table.c.object_name).where(
-                table.c.revision == revision,
-            )
-        )
-    }
-    now = utcnow()
-    rows: list[dict[str, object]] = []
-
-    def _append_row(object_type: str, object_name: str) -> None:
-        if (object_type, object_name) in existing_keys:
-            return
-        existing_keys.add((object_type, object_name))
-        rows.append(
-            {
-                "id": str(uuid.uuid4()),
-                "revision": revision,
-                "object_type": object_type,
-                "object_name": object_name,
-                "ownership": "baseline",
-                "created_at": now,
-                "updated_at": now,
-            }
-        )
-
-    for table_name in targets:
-        _append_row("table", table_name)
-        for column in metadata.tables[table_name].columns:
-            _append_row("column", f"{table_name}.{column.name}")
-    if rows:
-        bind.execute(table.insert(), rows)
-
 def upgrade() -> None:
     bind = op.get_bind()
-    before = _existing_tables(bind)
-    metadata = _metadata()
-    metadata.create_all(bind=bind, checkfirst=True)
+    _metadata().create_all(bind=bind, checkfirst=True)
     _create_retired_agent_tables(bind)
-    after = _existing_tables(bind)
-    _record_created_table_ownership(bind, metadata, after - before)
 
 
 def downgrade() -> None:

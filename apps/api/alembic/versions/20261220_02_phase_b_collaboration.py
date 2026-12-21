@@ -14,7 +14,8 @@ route_state；并维护 ``arch_v2_table_ownership`` 归属账本。
 * 唯一约束（名称+列组合）、索引（名称+有序列+unique+无额外谓词/表达式/选项）、
   外键（本地列→目标表列+ondelete）；research_branches 扩展列逐列校验。
 
-归属来源由账本凭据决定（不靠表名覆盖/footprint）：
+归属来源由账本凭据决定（不靠表名覆盖/footprint）；baseline 归属行由修正迁移
+``20261220_01a_baseline_ownership.py`` 在 A 之后、本迁移之前登记：
 
 * 目标表已存在：仅当存在 baseline 账本行（revision 20260624_01,
   ownership=baseline，该表）或本 revision 已有合法归属记录时接纳；否则视为
@@ -30,7 +31,7 @@ route_state；并维护 ``arch_v2_table_ownership`` 归属账本。
   账本行，账本表若归属 migration 且已空则 drop。
 
 Revision ID: 20261220_02
-Revises: 20261220_01
+Revises: 20261220_01a
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from app.common.time import utcnow
 
 revision = "20261220_02"
-down_revision = "20261220_01"
+down_revision = "20261220_01a"
 BASELINE_REVISION = "20260624_01"
 branch_labels = None
 depends_on = None

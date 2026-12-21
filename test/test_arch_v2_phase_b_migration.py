@@ -1,10 +1,11 @@
 """Phase B 迁移 20261220_02 完整结构签名与归属账本测试（SQLite）。
 
 覆盖：
-- baseline create_all 预建路径：升级记账 preexisting，回滚到 20261220_01 保留对象，
+- 归属修正迁移 20261220_01a：为受管表写入 baseline 表/列归属行，downgrade 清理
+  受管 baseline 行但保留账本表；
+- baseline 预建路径：升级记账 baseline，回滚到 20261220_01a 保留对象，
   继续 downgrade base 由 baseline 清空；
-- 迁移创建路径：Phase A 状态缺失 7 表/扩展列/账本时升级创建并记账 migration，
-  回滚到 20261220_01 删除迁移创建对象；
+- 迁移创建路径：Phase A 状态缺失 7 表/扩展列/账本时升级创建并记账 migration；
 - 负例：research_branches.paused 错类型、缺唯一约束、错类型/nullable/default/index
   在 upgrade 与 downgrade 中均于任何 DDL/数据变动前报错；
 - 无账本记录但对象存在时 downgrade 拒绝删除。
@@ -31,8 +32,9 @@ ALEMBIC_INI = BACKEND_ROOT / "alembic.ini"
 MIGRATION_FILE = (
     BACKEND_ROOT / "alembic" / "versions" / "20261220_02_phase_b_collaboration.py"
 )
+PHASE_A_REVISION = "20261220_01"
+CORRECTION_REVISION = "20261220_01a"
 REVISION = "20261220_02"
-PREVIOUS_REVISION = "20261220_01"
 OWNERSHIP_TABLE = "arch_v2_table_ownership"
 NEW_TABLES = (
     "branch_dependencies",
@@ -367,13 +369,35 @@ def head_template(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def phase_a_template(head_template: Path, tmp_path_factory) -> Path:
-    """版本停在 20261220_01 且不含 B 表/扩展列/账本表的 Phase A 状态。"""
+    """版本停在 Phase A（20261220_01）且不含 B 表/扩展列/账本表的 state。"""
     db_path = tmp_path_factory.mktemp("phase_b_phase_a") / "phase_a.db"
     shutil.copy2(head_template, db_path)
-    result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    result = _run_alembic("downgrade", PHASE_A_REVISION, db_path=db_path)
     assert result.returncode == 0, result.stderr or result.stdout
     _remove_phase_b_objects(db_path)
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert _alembic_version(db_path) == PHASE_A_REVISION
+    return db_path
+
+
+@pytest.fixture(scope="module")
+def correction_template(phase_a_template: Path, tmp_path_factory) -> Path:
+    """修正迁移 20261220_01a 已执行、但 B 尚未执行且扩展列缺失的状态。"""
+    db_path = tmp_path_factory.mktemp("phase_b_correction") / "correction.db"
+    shutil.copy2(phase_a_template, db_path)
+    result = _run_alembic("upgrade", CORRECTION_REVISION, db_path=db_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert _alembic_version(db_path) == CORRECTION_REVISION
+    return db_path
+
+
+@pytest.fixture(scope="module")
+def correction_full_template(head_template: Path, tmp_path_factory) -> Path:
+    """从 head 降级到修正迁移后状态：扩展列/B 表均已清理且账本无 B 表行。"""
+    db_path = tmp_path_factory.mktemp("phase_b_correction_full") / "correction_full.db"
+    shutil.copy2(head_template, db_path)
+    result = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert _alembic_version(db_path) == CORRECTION_REVISION
     return db_path
 
 
@@ -416,7 +440,7 @@ def test_baseline_create_all_path_records_baseline_and_reupgrades(
             == "baseline"
         )
 
-    downgrade_01 = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    downgrade_01 = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert downgrade_01.returncode == 0, downgrade_01.stderr or downgrade_01.stdout
     tables = _table_names(db_path)
     assert not set(NEW_TABLES) & tables
@@ -442,7 +466,7 @@ def test_baseline_create_all_path_records_baseline_and_reupgrades(
             == "baseline"
         )
     assert baseline_objects_after[("table", OWNERSHIP_TABLE)] == "baseline"
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert _alembic_version(db_path) == CORRECTION_REVISION
 
     reupgrade = _run_alembic("upgrade", "head", db_path=db_path)
     assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
@@ -484,26 +508,41 @@ def test_migration_creation_path_records_migration_and_cleans_on_downgrade(
     assert ledger is not None
     assert len(ledger) == len(ALL_TARGET_OBJECTS)
     assert {(row[1], row[2]) for row in ledger} == ALL_TARGET_OBJECTS
-    assert {row[3] for row in ledger} == {"migration"}
+    b_objects = {(row[1], row[2]): row[3] for row in ledger}
+    for table_name in NEW_TABLES:
+        assert b_objects[("table", table_name)] == "migration"
+    for column_name in EXT_COLUMNS:
+        assert (
+            b_objects[("column", f"research_branches.{column_name}")]
+            == "migration"
+        )
+    assert b_objects[("table", OWNERSHIP_TABLE)] == "baseline"
     assert _alembic_version(db_path) == REVISION
 
-    downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    downgrade = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
     tables = _table_names(db_path)
-    assert not (set(NEW_TABLES) | {OWNERSHIP_TABLE}) & tables
+    assert not set(NEW_TABLES) & tables
+    assert OWNERSHIP_TABLE in tables
     assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
     assert {"campaigns", "research_branches"} <= tables
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert _alembic_version(db_path) == CORRECTION_REVISION
+
+    downgrade_a = _run_alembic("downgrade", PHASE_A_REVISION, db_path=db_path)
+    assert downgrade_a.returncode == 0, downgrade_a.stderr or downgrade_a.stdout
+    assert _alembic_version(db_path) == PHASE_A_REVISION
+    assert _ledger_rows(db_path, "20260624_01") == []
+    assert OWNERSHIP_TABLE in _table_names(db_path)
 
 
 @pytest.mark.parametrize("scenario", NEGATIVE_SCENARIOS)
 def test_upgrade_rejects_malformed_structure_before_any_ddl(
-    phase_a_template: Path,
+    correction_template: Path,
     head_template: Path,
     tmp_path: Path,
     scenario: str,
 ) -> None:
-    db_path = _copy_db(phase_a_template, tmp_path, f"upgrade_{scenario}.db")
+    db_path = _copy_db(correction_template, tmp_path, f"upgrade_{scenario}.db")
     _apply_malformed_for_upgrade(db_path, scenario, head_template)
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
@@ -513,8 +552,9 @@ def test_upgrade_rejects_malformed_structure_before_any_ddl(
     output = result.stdout + result.stderr
     assert "结构签名" in output or "拒绝执行" in output, output
     assert _snapshot(db_path) == before
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
-    assert OWNERSHIP_TABLE not in _table_names(db_path)
+    assert _alembic_version(db_path) == CORRECTION_REVISION
+    assert OWNERSHIP_TABLE in _table_names(db_path)
+    assert _ledger_rows(db_path) == []
     if scenario == "paused_text":
         assert set(EXT_COLUMNS) & _columns(db_path, "research_branches") == {"paused"}
     else:
@@ -533,7 +573,7 @@ def test_downgrade_rejects_malformed_structure_before_any_ddl(
     ledger_before = _ledger_rows(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    result = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "结构签名" in output or "拒绝回滚" in output, output
@@ -556,7 +596,7 @@ def test_downgrade_rejects_objects_without_ledger_records(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    result = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "归属账本" in output or "归属" in output, output
@@ -720,12 +760,20 @@ def test_reupgrade_preserves_migration_ownership_and_cleans_all(
     assert first.returncode == 0, first.stderr or first.stdout
     ledger_before = _ledger_rows(db_path)
     assert ledger_before is not None
-    assert {row[3] for row in ledger_before} == {"migration"}
+    first_objects = {(row[1], row[2]): row[3] for row in ledger_before}
+    for table_name in NEW_TABLES:
+        assert first_objects[("table", table_name)] == "migration"
+    for column_name in EXT_COLUMNS:
+        assert (
+            first_objects[("column", f"research_branches.{column_name}")]
+            == "migration"
+        )
+    assert first_objects[("table", OWNERSHIP_TABLE)] == "baseline"
 
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(
-            "UPDATE alembic_version SET version_num = ?", (PREVIOUS_REVISION,)
+            "UPDATE alembic_version SET version_num = ?", (CORRECTION_REVISION,)
         )
         conn.commit()
     finally:
@@ -735,9 +783,11 @@ def test_reupgrade_preserves_migration_ownership_and_cleans_all(
     assert second.returncode == 0, second.stderr or second.stdout
     assert _ledger_rows(db_path) == ledger_before
 
-    downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    downgrade = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
-    assert not (set(NEW_TABLES) | {OWNERSHIP_TABLE}) & _table_names(db_path)
+    tables = _table_names(db_path)
+    assert not set(NEW_TABLES) & tables
+    assert OWNERSHIP_TABLE in tables
     assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
 
 
@@ -753,12 +803,13 @@ def _install_matching_delivery_table(db_path: Path, template_head: Path) -> None
         conn.close()
 
 
-def test_upgrade_rejects_external_matching_table_in_partial_footprint(
-    phase_a_template: Path,
+def test_upgrade_rejects_external_matching_table_after_correction(
+    correction_template: Path,
     head_template: Path,
     tmp_path: Path,
 ) -> None:
-    db_path = _copy_db(phase_a_template, tmp_path, "external_upgrade.db")
+    # 修正迁移已执行后（账本无该表 baseline 行）外部再建同名匹配表，B 必须拒绝
+    db_path = _copy_db(correction_template, tmp_path, "external_upgrade.db")
     _install_matching_delivery_table(db_path, head_template)
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
@@ -766,19 +817,20 @@ def test_upgrade_rejects_external_matching_table_in_partial_footprint(
     result = _run_alembic("upgrade", "head", db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
-    assert "外部" in output or "预建" in output or "baseline 全量 footprint" in output, output
+    assert "外部" in output or "预建" in output or "归属凭据" in output, output
     assert _snapshot(db_path) == before
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
-    assert OWNERSHIP_TABLE not in _table_names(db_path)
+    assert _alembic_version(db_path) == CORRECTION_REVISION
+    assert OWNERSHIP_TABLE in _table_names(db_path)
+    assert _ledger_rows(db_path) == []
     assert set(NEW_TABLES) & _table_names(db_path) == {"agent_deliveries"}
 
 
-def test_downgrade_rejects_external_matching_table_in_partial_footprint(
-    phase_a_template: Path,
+def test_downgrade_rejects_external_matching_table_after_correction(
+    correction_template: Path,
     head_template: Path,
     tmp_path: Path,
 ) -> None:
-    db_path = _copy_db(phase_a_template, tmp_path, "external_downgrade.db")
+    db_path = _copy_db(correction_template, tmp_path, "external_downgrade.db")
     _install_matching_delivery_table(db_path, head_template)
     conn = sqlite3.connect(db_path)
     try:
@@ -791,14 +843,14 @@ def test_downgrade_rejects_external_matching_table_in_partial_footprint(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    result = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert (
         "归属账本" in output
         or "无法证明" in output
         or "外部预建" in output
-        or "baseline 全量 footprint" in output
+        or "归属凭据" in output
     ), output
     assert _snapshot(db_path) == before
     assert _alembic_version(db_path) == REVISION
@@ -1105,7 +1157,7 @@ def _create_external_complete_schema_with_data(db_path: Path) -> None:
         conn.execute("DELETE FROM alembic_version")
         conn.execute(
             "INSERT INTO alembic_version (version_num) VALUES (?)",
-            (PREVIOUS_REVISION,),
+            (CORRECTION_REVISION,),
         )
         conn.commit()
     finally:
@@ -1129,9 +1181,12 @@ def _external_data_snapshot(db_path: Path) -> list[tuple]:
 
 
 def test_external_complete_schema_with_data_rejected_without_ddl(
+    correction_full_template: Path,
     tmp_path: Path,
 ) -> None:
-    db_path = tmp_path / "external_complete.db"
+    # 修正迁移已执行（B 表无 baseline/本 revision 记录）后，外部完整 ORM schema
+    # 预建 B 表并写入数据；B 升级/降级均必须在任何 DDL 前拒绝且数据不变。
+    db_path = _copy_db(correction_full_template, tmp_path, "external_complete.db")
     _create_external_complete_schema_with_data(db_path)
     before = _snapshot(db_path)
     data_before = _external_data_snapshot(db_path)
@@ -1143,7 +1198,7 @@ def test_external_complete_schema_with_data_rejected_without_ddl(
     assert "外部预建" in output or "无 baseline" in output or "归属凭据" in output, output
     assert _snapshot(db_path) == before
     assert _external_data_snapshot(db_path) == data_before
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
+    assert _alembic_version(db_path) == CORRECTION_REVISION
 
     conn = sqlite3.connect(db_path)
     try:
@@ -1154,7 +1209,7 @@ def test_external_complete_schema_with_data_rejected_without_ddl(
     finally:
         conn.close()
     before_downgrade = _snapshot(db_path)
-    downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
+    downgrade = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert downgrade.returncode != 0, downgrade.stdout
     output = downgrade.stdout + downgrade.stderr
     assert "归属账本" in output or "无法证明" in output, output
@@ -1191,10 +1246,11 @@ def _install_extension_columns_without_ledger(db_path: Path) -> None:
 
 
 def test_external_extension_columns_without_baseline_ledger_rejected(
-    phase_a_template: Path,
+    correction_template: Path,
     tmp_path: Path,
 ) -> None:
-    db_path = _copy_db(phase_a_template, tmp_path, "external_extensions.db")
+    # correction 在扩展列缺失时已执行（基线列行不含扩展列），随后外部新增扩展列
+    db_path = _copy_db(correction_template, tmp_path, "external_extensions.db")
     _install_extension_columns_without_ledger(db_path)
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
@@ -1204,8 +1260,9 @@ def test_external_extension_columns_without_baseline_ledger_rejected(
     output = result.stdout + result.stderr
     assert "外部预建" in output or "归属凭据" in output or "无 baseline" in output, output
     assert _snapshot(db_path) == before
-    assert _alembic_version(db_path) == PREVIOUS_REVISION
-    assert OWNERSHIP_TABLE not in _table_names(db_path)
+    assert _alembic_version(db_path) == CORRECTION_REVISION
+    assert OWNERSHIP_TABLE in _table_names(db_path)
+    assert _ledger_rows(db_path) == []
     assert not set(NEW_TABLES) & _table_names(db_path)
 
 
@@ -1217,14 +1274,14 @@ from app.database.base import Base
 import app.models  # noqa: F401
 
 cfg = Config("alembic.ini")
-command.upgrade(cfg, "20261220_01")
+command.upgrade(cfg, "20261220_01a")
 sa.Table(
     "_unrelated_unmigrated_test_table",
     Base.metadata,
     sa.Column("id", sa.String(36), primary_key=True),
 )
 command.upgrade(cfg, "head")
-command.downgrade(cfg, "20261220_01")
+command.downgrade(cfg, "20261220_01a")
 command.upgrade(cfg, "head")
 print("UNRELATED_MODEL_OK")
 """
@@ -1282,8 +1339,9 @@ def test_minimal_history_schema_without_users_upgrade_and_downgrade(
     assert "research_branches" in tables
     assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
 
-    downgrade_b = _run_alembic("downgrade", "20261220_01", db_path=db_path)
+    downgrade_b = _run_alembic("downgrade", CORRECTION_REVISION, db_path=db_path)
     assert downgrade_b.returncode == 0, downgrade_b.stderr or downgrade_b.stdout
+    assert _alembic_version(db_path) == CORRECTION_REVISION
     assert "research_branches" in _table_names(db_path)
     assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
     assert _foreign_keys(db_path, "research_branches") == fk_before
@@ -1295,53 +1353,42 @@ def test_minimal_history_schema_without_users_upgrade_and_downgrade(
     assert "prediction_result" not in _table_names(db_path)
 
 
-def test_a_downgrade_clears_ownership_rows_and_rejects_external_extension(
+def test_correction_downgrade_clears_managed_baseline_rows(
+    head_template: Path,
     tmp_path: Path,
 ) -> None:
-    db_path = tmp_path / "stale_credential.db"
-    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
-    assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
-
-    downgrade = _run_alembic("downgrade", "20261210_01", db_path=db_path)
+    db_path = _copy_db(head_template, tmp_path, "correction_cleanup.db")
+    downgrade = _run_alembic("downgrade", PHASE_A_REVISION, db_path=db_path)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
+    assert _alembic_version(db_path) == PHASE_A_REVISION
+    assert _ledger_rows(db_path, "20260624_01") == []
+    assert OWNERSHIP_TABLE in _table_names(db_path)
+    assert "research_branches" in _table_names(db_path)
+
+    upgrade_correction = _run_alembic(
+        "upgrade", CORRECTION_REVISION, db_path=db_path
+    )
+    assert upgrade_correction.returncode == 0, (
+        upgrade_correction.stderr or upgrade_correction.stdout
+    )
     baseline_rows = _ledger_rows(db_path, "20260624_01")
     assert baseline_rows is not None
-    assert all(
-        object_name != "research_branches"
-        and not object_name.startswith("research_branches.")
-        for _, _, object_name, _ in baseline_rows
-    )
-
-    upgrade_a = _run_alembic("upgrade", "20261220_01", db_path=db_path)
-    assert upgrade_a.returncode == 0, upgrade_a.stderr or upgrade_a.stdout
-    assert "research_branches" in _table_names(db_path)
-    assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
-
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("PRAGMA foreign_keys=OFF")
-        conn.execute('ALTER TABLE research_branches ADD COLUMN "paused" TEXT')
-        conn.commit()
-    finally:
-        conn.close()
-    _insert_sentinel_campaign(db_path)
-    before = _snapshot(db_path)
-
-    result = _run_alembic("upgrade", "head", db_path=db_path)
-    assert result.returncode != 0, result.stdout
-    output = result.stdout + result.stderr
-    assert "结构签名" in output or "拒绝执行" in output, output
-    assert _snapshot(db_path) == before
-    assert _alembic_version(db_path) == "20261220_01"
-    assert not set(NEW_TABLES) & _table_names(db_path)
-    assert _ledger_rows(db_path) == []
+    baseline_objects = {(row[1], row[2]): row[3] for row in baseline_rows}
+    assert baseline_objects[("table", "research_branches")] == "baseline"
+    for column_name in _columns(db_path, "research_branches"):
+        assert (
+            baseline_objects[("column", f"research_branches.{column_name}")]
+            == "baseline"
+        )
 
 
 def test_missing_single_column_credential_rejects_upgrade(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "missing_column_credential.db"
-    upgrade_a = _run_alembic("upgrade", "20261220_01", db_path=db_path)
+    upgrade_a = _run_alembic(
+        "upgrade", CORRECTION_REVISION, db_path=db_path
+    )
     assert upgrade_a.returncode == 0, upgrade_a.stderr or upgrade_a.stdout
     baseline_rows = _ledger_rows(db_path, "20260624_01")
     assert baseline_rows is not None
@@ -1372,7 +1419,7 @@ def test_missing_single_column_credential_rejects_upgrade(
         "归属凭据" in output or "无 baseline" in output or "外部预建" in output
     ), output
     assert _snapshot(db_path) == before
-    assert _alembic_version(db_path) == "20261220_01"
+    assert _alembic_version(db_path) == CORRECTION_REVISION
     assert _ledger_rows(db_path) == []
 
 
