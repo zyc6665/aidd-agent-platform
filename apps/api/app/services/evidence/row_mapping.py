@@ -185,7 +185,23 @@ class RowMappingEntry:
 
 @dataclass(frozen=True, slots=True)
 class RowMappingResult:
-    """行级映射对账结果（各口径独立计数，漏行与重复不互抵）。"""
+    """行级映射对账结果（各口径独立计数，漏行与重复不互抵）。
+
+    ``conflict_rows`` / ``conflict_row_refs`` 的登记口径（两种分支互斥，
+    同一观测不会在两处重复计数）：
+
+    - 单行预期行分支：每条与观测在来源/记录/版本/指标上冲突的预期行计 1，
+      ``conflict_row_refs`` 登记该预期行；
+    - 重复预期行分支：每条顶层字段与 ``raw_row`` 自相矛盾的观测计 1，
+      ``conflict_row_refs`` 登记该冲突观测的原始定位（顶层优先、缺失字段
+      由 ``raw_row`` 补全）；冲突观测不归属到任何预期输入项，也不计入
+      ``unattributed_observations`` / 重复观测统计，避免双计数或把冲突
+      掩盖为普通未归属；该分支的预期输入行仍各自保留一条
+      ``expected_duplicate`` 结果。
+
+    因此 ``conflict_rows == len(conflict_row_refs)`` 恒成立；在重复预期行
+    分支中 ``conflict_rows`` 统计的是冲突观测条数，而非行状态计数。
+    """
 
     input_rows: int = 0
     observed_rows: int = 0
@@ -563,8 +579,11 @@ def reconcile_row_mapping(
       ``identity_pending`` / ``failed`` / ``incomparable`` 等）；
     - 同一 ``(partition, row_key)`` 在预期输入中出现多次时，**不静默折叠**：
       每个重复输入项各保留一条独立结果并标记为 ``expected_duplicate``，
-      观测按各自定位字段归属到对应输入项，无法归属/观测重复单独计数并
-      暴露原因，整体标记为不可完成的对账；
+      观测按各自定位字段归属到对应输入项；顶层字段与 ``raw_row``
+      自相矛盾的观测不归属到任何输入项，按冲突观测原始定位登记到
+      ``conflict_rows`` / ``conflict_row_refs`` 并触发
+      ``REASON_EVIDENCE_CONFLICT``（不计入 unattributed/重复观测统计）；
+      其余无法归属/观测重复单独计数并暴露原因，整体标记为不可完成的对账；
     - 漏行与重复独立计数，绝不互抵；
     - 预期外行键记为未映射记录，保留原始定位；
     - 观测分区超出声明分区或声明分区与预期行分区不一致时标记异常；
@@ -620,9 +639,16 @@ def reconcile_row_mapping(
         if len(expected_group) > 1:
             # 预期输入行重复：每个输入项各生成一条独立的 expected_duplicate 结果，
             # 观测仅按该输入项自身定位归属，不复制整组计数。
+            # 观测顶层字段与 raw_row 自相矛盾的，不归属到任何输入项，也不计入
+            # unattributed，而是按该冲突观测的原始定位登记为证据冲突，避免把
+            # 冲突掩盖成普通未归属；每条冲突观测只计 1，不按预期行重复计数。
             sorted_group = sorted(expected_group, key=_raw_row_sort_key)
             attributed: list[list[RowEvidenceRecord]] = [[] for _ in sorted_group]
             for record in records:
+                if _record_internal_conflict_reasons(record):
+                    conflict_rows += 1
+                    conflict_row_refs.append(_raw_ref_from_record(record))
+                    continue
                 matched_indices = [
                     index
                     for index, candidate in enumerate(sorted_group)

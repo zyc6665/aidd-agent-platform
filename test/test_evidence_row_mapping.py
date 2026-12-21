@@ -1692,6 +1692,120 @@ def test_unattributed_duplicate_observations_are_explicit_and_not_double_counted
     assert third.unattributed_observations == 2
 
 
+def test_expected_duplicate_group_internal_conflict_records_are_registered_as_evidence_conflict():
+    row_a = _raw("a1", 1, source_ref="src-a", record_ref="a1:r1-a")
+    row_b = _raw("a1", 1, source_ref="src-b", record_ref="a1:r1-b")
+    row_c = _raw("a1", 2)
+    # 顶层字段看似匹配 row_a / row_b，但 raw_row 内字段与之矛盾。
+    conflict_a = _obs(
+        row_a,
+        candidate_ref="cand-conflict-a",
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-raw-other",
+            record_ref="a1:r1-a",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+            metric_name="IC50",
+        ),
+    )
+    conflict_b = _obs(
+        row_b,
+        candidate_ref="cand-conflict-b",
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-b",
+            record_ref="a1:r1-raw-other",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+            metric_name="IC50",
+        ),
+    )
+    observed = [conflict_a, _obs(row_a), conflict_b, _obs(row_c)]
+    result = reconcile_row_mapping(
+        [row_a, row_b, row_c],
+        observed,
+        expected_partitions=("a1",),
+        expected_total=3,
+    )
+
+    assert result.conflict_rows == 2
+    assert result.conflict_row_refs == tuple(
+        sorted(
+            (
+                RawRowRef(
+                    partition="a1",
+                    row_key="L1",
+                    source_ref="src-a",
+                    record_ref="a1:r1-a",
+                    structure_version="sv-1",
+                    identity_rule_version="ir-1",
+                    metric_name="IC50",
+                ),
+                RawRowRef(
+                    partition="a1",
+                    row_key="L1",
+                    source_ref="src-b",
+                    record_ref="a1:r1-b",
+                    structure_version="sv-1",
+                    identity_rule_version="ir-1",
+                    metric_name="IC50",
+                ),
+            ),
+            key=lambda row: (
+                row.partition,
+                row.row_key,
+                row.source_ref or "",
+                row.record_ref or "",
+                row.structure_version or "",
+                row.identity_rule_version or "",
+                row.expected_metric or "",
+                row.metric_name or "",
+            ),
+        )
+    )
+    assert REASON_EVIDENCE_CONFLICT in result.reasons
+    assert result.partial is True
+    assert result.can_claim_full_scan is False
+    # 冲突观测不归属到任何预期输入项，也不混入 unattributed / 重复统计。
+    assert result.unattributed_observations == 0
+    assert result.unattributed_records == ()
+    assert REASON_UNATTRIBUTED_OBSERVATIONS not in result.reasons
+    assert result.expected_duplicate_extra_records == 0
+    assert result.duplicate_extra_records == 0
+    entries_by_record_ref = {
+        entry.raw_row.record_ref: entry
+        for entry in result.rows
+        if entry.status == ROW_EXPECTED_DUPLICATE
+    }
+    assert entries_by_record_ref["a1:r1-a"].observed_count == 1
+    assert entries_by_record_ref["a1:r1-a"].record_refs == ("a1:r1-a",)
+    assert entries_by_record_ref["a1:r1-b"].observed_count == 0
+    assert entries_by_record_ref["a1:r1-b"].record_refs == ()
+    assert result.processed_rows == 1
+    # conflict_rows 在该分支统计冲突观测条数，不参与行状态求和。
+    assert (
+        result.processed_rows
+        + result.failed_rows
+        + result.incomparable_rows
+        + result.identity_pending_rows
+        + result.missing_rows
+        + result.duplicate_rows
+        + result.expected_duplicate_rows
+    ) == result.input_rows == len(result.rows) == 3
+
+    # 输入顺序无关。
+    reversed_result = reconcile_row_mapping(
+        [row_c, row_b, row_a],
+        list(reversed(observed)),
+        expected_partitions=("a1",),
+        expected_total=3,
+    )
+    assert reversed_result == result
+
+
 def test_trace_matches_raw_row_location_and_rejects_top_level_conflict():
     expected = [_raw("a1", 1), _raw("a2", 1)]
     raw_only = RowEvidenceRecord(
