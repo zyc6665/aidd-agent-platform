@@ -365,6 +365,49 @@
         "title": "AdminUserUpdate",
         "type": "object"
       },
+      "AgentDefinitionItem": {
+        "additionalProperties": false,
+        "properties": {
+          "base_role": {
+            "minLength": 1,
+            "title": "Base Role",
+            "type": "string"
+          },
+          "definition_ref": {
+            "minLength": 1,
+            "title": "Definition Ref",
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "definition_ref",
+          "name",
+          "base_role"
+        ],
+        "title": "AgentDefinitionItem",
+        "type": "object"
+      },
+      "AgentDefinitionsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentDefinitionItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AgentDefinitionsResponse",
+        "type": "object"
+      },
       "AllocationRequest": {
         "description": "GPU分配请求",
         "properties": {
@@ -391,6 +434,78 @@
           "memory_required_mb"
         ],
         "title": "AllocationRequest",
+        "type": "object"
+      },
+      "ApiEnvelope_AgentDefinitionsResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AgentDefinitionsResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[AgentDefinitionsResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_CampaignCreateResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CampaignCreateResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CampaignCreateResponse]",
         "type": "object"
       },
       "ArtifactContract": {
@@ -634,6 +749,38 @@
         "title": "ArtifactUpdate",
         "type": "object"
       },
+      "AuthorizeRequest": {
+        "properties": {
+          "budget_limit": {
+            "minimum": 1.0,
+            "title": "Budget Limit",
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "plan_digest": {
+            "minLength": 1,
+            "title": "Plan Digest",
+            "type": "string"
+          },
+          "scope_ref": {
+            "minLength": 1,
+            "title": "Scope Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "plan_digest",
+          "scope_ref",
+          "budget_limit"
+        ],
+        "title": "AuthorizeRequest",
+        "type": "object"
+      },
       "Body_convert_sdf_to_pdb_api_v1_files_convert_sdf_to_pdb_post": {
         "properties": {
           "file": {
@@ -805,6 +952,99 @@
           "file"
         ],
         "title": "Body_upload_file_api_v1_files_upload_post",
+        "type": "object"
+      },
+      "BranchCommandRequest": {
+        "properties": {
+          "command": {
+            "enum": [
+              "pause",
+              "resume",
+              "takeover",
+              "stop_agent",
+              "return_control"
+            ],
+            "title": "Command",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command",
+          "expected_revision"
+        ],
+        "title": "BranchCommandRequest",
+        "type": "object"
+      },
+      "CampaignCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "goal": {
+            "minLength": 1,
+            "title": "Goal",
+            "type": "string"
+          },
+          "snapshot_ref": {
+            "minLength": 1,
+            "title": "Snapshot Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal",
+          "snapshot_ref"
+        ],
+        "title": "CampaignCreateRequest",
+        "type": "object"
+      },
+      "CampaignCreateResponse": {
+        "properties": {
+          "campaign_id": {
+            "minLength": 1,
+            "title": "Campaign Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "thread_id": {
+            "minLength": 1,
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "thread_id",
+          "revision"
+        ],
+        "title": "CampaignCreateResponse",
+        "type": "object"
+      },
+      "CancelJobRequest": {
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "reason": {
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "reason"
+        ],
+        "title": "CancelJobRequest",
         "type": "object"
       },
       "CandidateCompareRequest": {
@@ -2196,6 +2436,34 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HandoffDraftRequest": {
+        "properties": {
+          "candidate_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Candidate Ids",
+            "type": "array"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "recommendation_version": {
+            "minimum": 1.0,
+            "title": "Recommendation Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "recommendation_version",
+          "candidate_ids"
+        ],
+        "title": "HandoffDraftRequest",
+        "type": "object"
+      },
       "ImageAssetBindingRequest": {
         "properties": {
           "args": {
@@ -2982,6 +3250,20 @@
         "title": "PredictionSortKey",
         "type": "object"
       },
+      "PreviewRequest": {
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "PreviewRequest",
+        "type": "object"
+      },
       "ProjectCreate": {
         "additionalProperties": false,
         "properties": {
@@ -3538,6 +3820,48 @@
           "taskIds"
         ],
         "title": "ResultCompareRequest",
+        "type": "object"
+      },
+      "RevisionRequest": {
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "min_x": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min X"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "enum": [
+                  "x",
+                  "y"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "RevisionRequest",
         "type": "object"
       },
       "RuntimeArtifactManifest": {
@@ -4242,6 +4566,36 @@
           "tool_id"
         ],
         "title": "TaskCreate",
+        "type": "object"
+      },
+      "ThreadInputRequest": {
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "ask",
+              "steer",
+              "follow_up"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "text": {
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "text",
+          "expected_revision"
+        ],
+        "title": "ThreadInputRequest",
         "type": "object"
       },
       "ToolCategoryCreate": {
@@ -8424,6 +8778,623 @@
         "summary": "Reset Password",
         "tags": [
           "认证"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}": {
+      "get": {
+        "description": "读取 Campaign 可见状态、版本、事件序号、预算与当前建议版本。",
+        "operationId": "get_campaign_api_v1_campaigns__c__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Campaign Api V1 Campaigns  C  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Campaign",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/authorize": {
+      "post": {
+        "description": "一次授权并确认计划摘要；已授权后续任务沿用授权。",
+        "operationId": "authorize_campaign_api_v1_campaigns__c__authorize_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Authorize Campaign Api V1 Campaigns  C  Authorize Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Authorize Campaign",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/branches/{b}/commands": {
+      "post": {
+        "description": "向分支下发控制命令并返回受理状态。",
+        "operationId": "post_branch_command_api_v1_campaigns__c__branches__b__commands_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "b",
+            "required": true,
+            "schema": {
+              "title": "B",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BranchCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Branch Command Api V1 Campaigns  C  Branches  B  Commands Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Branch Command",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/events": {
+      "get": {
+        "description": "按授权可见范围续读有序事件（支持 ``after`` / Last-Event-ID）。",
+        "operationId": "read_campaign_events_api_v1_campaigns__c__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Campaign Events Api V1 Campaigns  C  Events Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read Campaign Events",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/handoff-drafts": {
+      "post": {
+        "description": "固定建议版本生成交接草稿；只返回内部草稿，无发送操作。",
+        "operationId": "create_handoff_draft_api_v1_campaigns__c__handoff_drafts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoffDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Handoff Draft Api V1 Campaigns  C  Handoff Drafts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Handoff Draft",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/jobs/{j}/cancel": {
+      "post": {
+        "description": "请求取消公开作业引用对应的执行意图。",
+        "operationId": "cancel_job_api_v1_campaigns__c__jobs__j__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "j",
+            "required": true,
+            "schema": {
+              "title": "J",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Cancel Job Api V1 Campaigns  C  Jobs  J  Cancel Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Job",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/preview": {
+      "post": {
+        "description": "预演计划，返回 plan_digest、成本上限、阻塞项与受影响分支。",
+        "operationId": "preview_campaign_api_v1_campaigns__c__preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Campaign Api V1 Campaigns  C  Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Preview Campaign",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/recommendations/{v}": {
+      "get": {
+        "description": "读取固定建议版本：覆盖、各组成员与证据定位。",
+        "operationId": "get_recommendation_api_v1_campaigns__c__recommendations__v__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "v",
+            "required": true,
+            "schema": {
+              "title": "V",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Recommendation Api V1 Campaigns  C  Recommendations  V  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Recommendation",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/revisions": {
+      "post": {
+        "description": "提交受类型约束的修订差异，生成新 Revision。",
+        "operationId": "create_revision_api_v1_campaigns__c__revisions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Revision Api V1 Campaigns  C  Revisions Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Revision",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/threads/{t}/inputs": {
+      "post": {
+        "description": "向指定线程提交输入，入口记录 received 并返回回执序号。",
+        "operationId": "submit_thread_input_api_v1_campaigns__c__threads__t__inputs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "t",
+            "required": true,
+            "schema": {
+              "title": "T",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadInputRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Submit Thread Input Api V1 Campaigns  C  Threads  T  Inputs Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Submit Thread Input",
+        "tags": [
+          "研究任务"
         ]
       }
     },
@@ -15263,6 +16234,142 @@
         "summary": "Unarchive Project",
         "tags": [
           "研究项目"
+        ]
+      }
+    },
+    "/api/v1/projects/{p}/agent-definitions": {
+      "get": {
+        "description": "读取 Phase A 获准的专家目录（支持 ``q`` 过滤与 offset ``cursor`` 分页）。",
+        "operationId": "get_agent_definitions_api_v1_projects__p__agent_definitions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "p",
+            "required": true,
+            "schema": {
+              "title": "P",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "title": "Cursor",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "title": "Q",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AgentDefinitionsResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Agent Definitions",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/projects/{p}/campaigns": {
+      "post": {
+        "description": "在项目下创建 Campaign、初始 Revision 与主线程。\n\n``X-Idempotency-Key`` 必填；同键同文重放返回首响 201 快照，同键异文 409。\n成功固定返回 HTTP 201 与统一信封（data 含 campaign_id/thread_id/revision）。",
+        "operationId": "create_campaign_api_v1_projects__p__campaigns_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "p",
+            "required": true,
+            "schema": {
+              "title": "P",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CampaignCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CampaignCreateResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Campaign",
+        "tags": [
+          "研究任务"
         ]
       }
     },

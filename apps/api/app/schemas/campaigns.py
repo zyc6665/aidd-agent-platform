@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CampaignCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     goal: str = Field(..., min_length=1)
     snapshot_ref: str = Field(..., min_length=1)
 
@@ -20,6 +22,18 @@ class CampaignCreateResponse(BaseModel):
     campaign_id: str = Field(..., min_length=1)
     thread_id: str = Field(..., min_length=1)
     revision: int = Field(..., ge=0)
+
+
+class AgentDefinitionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    definition_ref: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    base_role: str = Field(..., min_length=1)
+
+
+class AgentDefinitionsResponse(BaseModel):
+    items: list[AgentDefinitionItem]
 
 
 class CampaignBudget(BaseModel):

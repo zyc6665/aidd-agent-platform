@@ -302,6 +302,7 @@ async def test_feature_flags_endpoint_exposes_aidd_release_gates(
         "AIDD_PROJECT_WORKSPACE_ENABLED",
         "TOOL_PACKAGE_V1_ENABLED",
         "LEGACY_AIDD_API_ENABLED",
+        "AIDD_RESEARCH_MODE_ENABLED",
     }
 
     assert set(items) == expected_keys

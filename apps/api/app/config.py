@@ -55,6 +55,7 @@ _AIDD_FEATURE_FLAG_DESCRIPTIONS = {
     "AIDD_PROJECT_WORKSPACE_ENABLED": "项目优先研究工作台入口",
     "TOOL_PACKAGE_V1_ENABLED": "Tool Package v1 导入、迁移和验证等级",
     "LEGACY_AIDD_API_ENABLED": "旧 AIDD API 已下线",
+    "AIDD_RESEARCH_MODE_ENABLED": "研究任务模式（Campaign）入口",
 }
 
 _DEFAULT_RESOURCE_PROFILE_REGISTRY_JSON = json.dumps(
@@ -905,6 +906,9 @@ class Settings(BaseSettings):
     AIDD_PROJECT_WORKSPACE_ENABLED: Optional[bool] = None
     TOOL_PACKAGE_V1_ENABLED: Optional[bool] = None
     LEGACY_AIDD_API_ENABLED: Optional[bool] = None
+    # 研究任务模式（Campaign）独立开关：默认关闭，开发环境也不自动开启；
+    # 关闭时研究路由整体隐藏（404），不影响既有快捷会话。
+    AIDD_RESEARCH_MODE_ENABLED: Optional[bool] = False
     # 生产/预发布灰度账号。全局新入口关闭时，仅这些内部账号可访问。
     AIDD_ROLLOUT_USER_EMAILS: List[str] = []
     AIDD_ROLLOUT_USER_IDS: List[str] = []
