@@ -48,6 +48,19 @@ from app.models.collaboration import (
     ReviewIssue,
     WaitMember,
 )
+from app.models.platform import (
+    AnalysisAttempt,
+    AnalysisSpec,
+    MemoryEdge,
+    MethodVersion,
+    ModelDeployment,
+    ModelRoute,
+    ProjectMemory,
+    ReleaseManifest,
+    SimEvent,
+    SimHead,
+    SimImpact,
+)
 from app.models.uploads import DataFile, Dataset, UploadPart, UploadSession
 from app.models.idempotency import IdempotencyKey
 from app.models.versions import DataVersion
@@ -92,4 +105,7 @@ __all__ = [
     "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
     "BranchDependency", "AgentDelegation", "AgentDelivery", "AgentWaitpoint",
     "WaitMember", "ReviewIssue", "PlanDelta", "ArchV2TableOwnership",
+    "AnalysisSpec", "AnalysisAttempt", "MethodVersion", "ReleaseManifest",
+    "ProjectMemory", "MemoryEdge", "ModelDeployment", "ModelRoute",
+    "SimEvent", "SimHead", "SimImpact",
 ]

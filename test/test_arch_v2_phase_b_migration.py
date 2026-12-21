@@ -362,7 +362,7 @@ def _remove_phase_b_objects(db_path: Path) -> None:
 @pytest.fixture(scope="module")
 def head_template(tmp_path_factory) -> Path:
     db_path = tmp_path_factory.mktemp("phase_b_head") / "head.db"
-    result = _run_alembic("upgrade", "head", db_path=db_path)
+    result = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert result.returncode == 0, result.stderr or result.stdout
     return db_path
 
@@ -468,7 +468,7 @@ def test_baseline_create_all_path_records_baseline_and_reupgrades(
     assert baseline_objects_after[("table", OWNERSHIP_TABLE)] == "baseline"
     assert _alembic_version(db_path) == CORRECTION_REVISION
 
-    reupgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    reupgrade = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
     assert set(NEW_TABLES) <= _table_names(db_path)
     assert set(EXT_COLUMNS) <= _columns(db_path, "research_branches")
@@ -499,7 +499,7 @@ def test_migration_creation_path_records_migration_and_cleans_on_downgrade(
     assert not (set(NEW_TABLES) | {OWNERSHIP_TABLE}) & _table_names(db_path)
     assert not set(EXT_COLUMNS) & _columns(db_path, "research_branches")
 
-    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    upgrade = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
     assert set(NEW_TABLES) <= _table_names(db_path)
     assert OWNERSHIP_TABLE in _table_names(db_path)
@@ -547,7 +547,7 @@ def test_upgrade_rejects_malformed_structure_before_any_ddl(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("upgrade", "head", db_path=db_path)
+    result = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "结构签名" in output or "拒绝执行" in output, output
@@ -756,7 +756,7 @@ def test_reupgrade_preserves_migration_ownership_and_cleans_all(
     tmp_path: Path,
 ) -> None:
     db_path = _copy_db(phase_a_template, tmp_path, "reupgrade.db")
-    first = _run_alembic("upgrade", "head", db_path=db_path)
+    first = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert first.returncode == 0, first.stderr or first.stdout
     ledger_before = _ledger_rows(db_path)
     assert ledger_before is not None
@@ -779,7 +779,7 @@ def test_reupgrade_preserves_migration_ownership_and_cleans_all(
     finally:
         conn.close()
 
-    second = _run_alembic("upgrade", "head", db_path=db_path)
+    second = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert second.returncode == 0, second.stderr or second.stdout
     assert _ledger_rows(db_path) == ledger_before
 
@@ -814,7 +814,7 @@ def test_upgrade_rejects_external_matching_table_after_correction(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("upgrade", "head", db_path=db_path)
+    result = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "外部" in output or "预建" in output or "归属凭据" in output, output
@@ -917,9 +917,9 @@ def test_sqlite_foreign_keys_on_full_chain_and_downgrade_order(
             sys.executable,
             "-c",
             _FK_ON_RUNNER,
-            "upgrade:head",
+            f"upgrade:{REVISION}",
             "downgrade:base",
-            "upgrade:head",
+            f"upgrade:{REVISION}",
         ],
         cwd=BACKEND_ROOT,
         env=env,
@@ -1192,7 +1192,7 @@ def test_external_complete_schema_with_data_rejected_without_ddl(
     data_before = _external_data_snapshot(db_path)
     assert len(data_before) == 2
 
-    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    upgrade = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert upgrade.returncode != 0, upgrade.stdout
     output = upgrade.stdout + upgrade.stderr
     assert "外部预建" in output or "无 baseline" in output or "归属凭据" in output, output
@@ -1255,7 +1255,7 @@ def test_external_extension_columns_without_baseline_ledger_rejected(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("upgrade", "head", db_path=db_path)
+    result = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "外部预建" in output or "归属凭据" in output or "无 baseline" in output, output
@@ -1280,9 +1280,9 @@ sa.Table(
     Base.metadata,
     sa.Column("id", sa.String(36), primary_key=True),
 )
-command.upgrade(cfg, "head")
+command.upgrade(cfg, "20261220_02")
 command.downgrade(cfg, "20261220_01a")
-command.upgrade(cfg, "head")
+command.upgrade(cfg, "20261220_02")
 print("UNRELATED_MODEL_OK")
 """
 
@@ -1332,7 +1332,7 @@ def test_minimal_history_schema_without_users_upgrade_and_downgrade(
     fk_before = _foreign_keys(db_path, "research_branches")
     assert fk_before, "research_branches 应有外键 campaigns.id"
 
-    upgrade = _run_alembic("upgrade", "head", db_path=db_path)
+    upgrade = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
     tables = _table_names(db_path)
     assert "prediction_result" in tables
@@ -1411,7 +1411,7 @@ def test_missing_single_column_credential_rejects_upgrade(
     _insert_sentinel_campaign(db_path)
     before = _snapshot(db_path)
 
-    result = _run_alembic("upgrade", "head", db_path=db_path)
+    result = _run_alembic("upgrade", REVISION, db_path=db_path)
     assert result.returncode != 0, result.stdout
     output = result.stdout + result.stderr
     assert "paused" in output
