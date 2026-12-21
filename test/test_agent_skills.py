@@ -10,6 +10,9 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from app.agent import harness as harness_mod
@@ -272,3 +275,137 @@ def test_get_skill_doc_tool_and_harness_injection(_isolate_skills_env):
     )
     assert "lead-optimization" in messages[0]["content"]
     assert "get_skill_doc" in messages[0]["content"]
+
+
+# ---------------------------------------------------------------------------
+# git 同步：协议白名单与路径越界防护
+# ---------------------------------------------------------------------------
+
+
+class _FakeTempDir:
+    def __init__(self, path: Path):
+        self._path = path
+
+    def __enter__(self) -> str:
+        return str(self._path)
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
+def _write_git_pointer(
+    root: Path,
+    *,
+    repo: str = "https://git.internal.local/aidd/skills.git",
+    path: str = "SKILL.md",
+) -> None:
+    owner_dir = root / "lingwy"
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    md = GIT_POINTER_MD.replace(
+        "  repo: git@git.internal.local:aidd/skills.git", f"  repo: {repo}"
+    ).replace("  path: skills/retrosynthesis-playbook.md", f"  path: {path}")
+    (owner_dir / "retrosynthesis-playbook.md").write_text(md, encoding="utf-8")
+    skills_mod.clear_cache()
+
+
+def _git_configs(cmd: list[str]) -> set[str]:
+    return {cmd[index + 1] for index, item in enumerate(cmd[:-1]) if item == "-c"}
+
+
+def test_git_clone_command_whitelists_normal_protocols_and_blocks_dangerous():
+    cmd = skills_mod._git_clone_command(
+        "https://git.internal.local/aidd/skills.git", "v1.0.0", "/tmp/dest"
+    )
+    configs = _git_configs(cmd)
+    assert "protocol.allow=never" in configs
+    for proto in ("https", "http", "ssh", "git"):
+        assert f"protocol.{proto}.allow=always" in configs
+    for proto in ("ext", "file"):
+        assert f"protocol.{proto}.allow=never" in configs
+    assert cmd[cmd.index("clone") :] == [
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        "v1.0.0",
+        "https://git.internal.local/aidd/skills.git",
+        "/tmp/dest",
+    ]
+    assert skills_mod._git_clone_env()["GIT_ALLOW_PROTOCOL"] == "https:http:ssh:git"
+
+
+def test_git_install_https_repo_uses_whitelisted_command(
+    _isolate_skills_env, monkeypatch, tmp_path
+):
+    repo_dir = tmp_path / "clone"
+    repo_dir.mkdir()
+    (repo_dir / "SKILL.md").write_text("远端方法论全文", encoding="utf-8")
+    _write_git_pointer(_isolate_skills_env)
+    monkeypatch.setenv("AGENT_SKILLS_GIT_ALLOWED_HOSTS", "git.internal.local")
+    monkeypatch.setattr(
+        skills_mod.tempfile, "TemporaryDirectory", lambda **kw: _FakeTempDir(repo_dir)
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["env"] = kwargs.get("env") or {}
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(skills_mod.subprocess, "run", fake_run)
+
+    result = skills_mod.install_skill_from_git("retrosynthesis-playbook")
+    assert result["ok"] is True, result
+    cmd = captured["cmd"]
+    configs = _git_configs(cmd)
+    assert "protocol.https.allow=always" in configs
+    assert "protocol.ext.allow=never" in configs
+    assert "protocol.file.allow=never" in configs
+    assert cmd[-2] == "https://git.internal.local/aidd/skills.git"
+    assert captured["env"]["GIT_ALLOW_PROTOCOL"] == "https:http:ssh:git"
+    assert Path(result["synced_path"]).read_text(encoding="utf-8") == "远端方法论全文"
+
+
+def test_git_install_rejects_dangerous_protocol_repo(_isolate_skills_env, monkeypatch):
+    monkeypatch.setenv("AGENT_SKILLS_GIT_ALLOWED_HOSTS", "git.internal.local")
+    dangerous_repos = (
+        "file:///etc/skills.git",
+        "ext::sh -c touch% /tmp/pwned",
+    )
+    for repo in dangerous_repos:
+        assert skills_mod._repo_host(repo) == ""
+        assert skills_mod.is_repo_allowed(repo) is False
+        _write_git_pointer(_isolate_skills_env, repo=repo)
+        result = skills_mod.install_skill_from_git("retrosynthesis-playbook")
+        assert result["ok"] is False and "白名单" in result["error"]
+
+
+def test_git_install_rejects_path_escape(_isolate_skills_env, monkeypatch, tmp_path):
+    repo_dir = tmp_path / "clone"
+    repo_dir.mkdir()
+    (repo_dir / "SKILL.md").write_text("正常全文", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("外部敏感文件", encoding="utf-8")
+    monkeypatch.setenv("AGENT_SKILLS_GIT_ALLOWED_HOSTS", "git.internal.local")
+    monkeypatch.setattr(
+        skills_mod.tempfile, "TemporaryDirectory", lambda **kw: _FakeTempDir(repo_dir)
+    )
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(skills_mod.subprocess, "run", fake_run)
+
+    for bad_path in ("../outside.md", "sub/../../outside.md", str(outside)):
+        _write_git_pointer(_isolate_skills_env, path=bad_path)
+        result = skills_mod.install_skill_from_git("retrosynthesis-playbook")
+        assert result["ok"] is False, bad_path
+        assert "越界" in result["error"], bad_path
+        assert not skills_mod.synced_content_path(
+            _isolate_skills_env, "lingwy", "retrosynthesis-playbook"
+        ).exists()
+
+    # 正常相对路径仍可解析到临时目录内
+    assert skills_mod._resolve_repo_relative_path(repo_dir, "SKILL.md") == (
+        repo_dir / "SKILL.md"
+    ).resolve()

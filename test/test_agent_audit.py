@@ -57,6 +57,32 @@ def test_compute_event_hash_deterministic_and_key_order_free():
     assert a == b and a != c
 
 
+def test_compute_event_hash_does_not_truncate_payload():
+    """哈希输入不得在 4000 字符处静默截断，否则长 payload 尾部差异会碰撞。"""
+    big_a = {"blob": "a" * (audit_mod.MAX_PAYLOAD_CHARS * 2)}
+    big_b = {"blob": "a" * (audit_mod.MAX_PAYLOAD_CHARS * 2 - 1) + "b"}
+    h_a = audit_mod.compute_event_hash("", "s1", "tool_call", None, big_a, "T")
+    h_b = audit_mod.compute_event_hash("", "s1", "tool_call", None, big_b, "T")
+    assert h_a != h_b
+
+
+def test_truncate_payload_shrinks_large_payload_with_explicit_marker():
+    big = {
+        "tool": "query_molecule_table",
+        "rows": [{"smiles": "C" * 100, "score": i} for i in range(100)],
+    }
+    assert len(audit_mod._canonical_json(big)) > audit_mod.MAX_PAYLOAD_CHARS
+
+    truncated = audit_mod._truncate_payload(big)
+    assert truncated["truncated"] is True
+    assert isinstance(truncated["preview"], str) and truncated["preview"]
+    assert len(audit_mod._canonical_json(truncated)) <= audit_mod.MAX_PAYLOAD_CHARS
+    assert "rows" not in truncated
+
+    small = {"tool": "get_task_logs"}
+    assert audit_mod._truncate_payload(small) == small
+
+
 @pytest.mark.asyncio
 async def test_append_event_chain_and_verify(db: AsyncSession, session_row):
     e1 = await audit_mod.append_event(
@@ -82,6 +108,49 @@ async def test_append_event_chain_and_verify(db: AsyncSession, session_row):
 
     e2.payload = {"steps": 999}  # 模拟事后篡改
     assert audit_mod.verify_chain(events) == e2.id
+
+
+@pytest.mark.asyncio
+async def test_append_event_truncates_large_payload_and_chain_verifies(
+    db: AsyncSession, session_row
+):
+    big_payload = {
+        "tool": "query_molecule_table",
+        "rows": [{"smiles": "C" * 80, "score": i} for i in range(120)],
+    }
+    assert len(audit_mod._canonical_json(big_payload)) > audit_mod.MAX_PAYLOAD_CHARS
+
+    event = await audit_mod.append_event(
+        db,
+        session_id=session_row.id,
+        project_id="p-1",
+        kind=audit_mod.KIND_TOOL_CALL,
+        payload=big_payload,
+    )
+    second = await audit_mod.append_event(
+        db,
+        session_id=session_row.id,
+        project_id="p-1",
+        kind=audit_mod.KIND_PLAN_APPROVED,
+        payload={"steps": 1},
+    )
+    await db.commit()
+    await db.refresh(event)
+
+    stored = event.payload
+    assert stored["truncated"] is True
+    assert "preview" in stored and "rows" not in stored
+    assert len(audit_mod._canonical_json(stored)) <= audit_mod.MAX_PAYLOAD_CHARS
+    # 落库 payload 与哈希输入一致：用落库内容重算可复现同一 event_hash
+    assert event.event_hash == audit_mod.compute_event_hash(
+        event.prev_hash,
+        event.session_id,
+        event.kind,
+        event.plan_id,
+        stored,
+        event.created_at.isoformat(),
+    )
+    assert audit_mod.verify_chain([event, second]) is None
 
 
 @pytest.mark.asyncio

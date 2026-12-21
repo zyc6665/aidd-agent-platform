@@ -36,9 +36,14 @@ KIND_SKILL_INSTALL = "skill_install"
 
 
 def _canonical_json(payload: dict[str, Any]) -> str:
+    """规范化 JSON 序列化（不截断）。
+
+    截断只在 ``_truncate_payload`` 中显式发生，保证「写入 DB 的 payload」与
+    「参与 event_hash 计算的输入」完全一致，避免哈希与落库内容出现歧义。
+    """
     return json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
-    )[:MAX_PAYLOAD_CHARS]
+    )
 
 
 def compute_event_hash(
@@ -49,6 +54,7 @@ def compute_event_hash(
     payload: dict[str, Any],
     created_at_iso: str,
 ) -> str:
+    """计算事件哈希；入参 ``payload`` 必须是已截断后的最终落库内容。"""
     material = _canonical_json(
         {
             "prev": prev_hash,
@@ -63,10 +69,21 @@ def compute_event_hash(
 
 
 def _truncate_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """超限时返回明确的截断结构；保证截断结果自身序列化也不超过上限。"""
     text = _canonical_json(payload)
     if len(text) <= MAX_PAYLOAD_CHARS:
         return payload
-    return {"truncated": True, "preview": text[:MAX_PAYLOAD_CHARS]}
+    # 二分查找可容纳的最大预览前缀，确保 {"truncated": true, "preview": ...}
+    # 的规范序列化长度同样不超过 MAX_PAYLOAD_CHARS（考虑 JSON 转义膨胀）。
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        candidate = {"truncated": True, "preview": text[:mid]}
+        if len(_canonical_json(candidate)) <= MAX_PAYLOAD_CHARS:
+            low = mid
+        else:
+            high = mid - 1
+    return {"truncated": True, "preview": text[:low]}
 
 
 async def append_event(

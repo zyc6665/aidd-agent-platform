@@ -452,6 +452,48 @@ def pending_git_installs() -> list[dict[str, Any]]:
     ]
 
 
+# 允许的 git 传输协议白名单；ext::、file:// 等危险协议显式禁用。
+_ALLOWED_GIT_PROTOCOLS = ("https", "http", "ssh", "git")
+_BLOCKED_GIT_PROTOCOLS = ("ext", "file")
+_GIT_ALLOW_PROTOCOL_ENV = ":".join(_ALLOWED_GIT_PROTOCOLS)
+
+
+def _git_clone_command(repo: str, ref: str, dest: str) -> list[str]:
+    """构造 git clone 命令：默认拒绝所有协议，仅白名单放行正常传输协议。"""
+    cmd = ["git", "-c", "protocol.allow=never"]
+    for proto in _ALLOWED_GIT_PROTOCOLS:
+        cmd += ["-c", f"protocol.{proto}.allow=always"]
+    for proto in _BLOCKED_GIT_PROTOCOLS:
+        cmd += ["-c", f"protocol.{proto}.allow=never"]
+    cmd += ["clone", "--depth", "1"]
+    if ref:
+        cmd += ["--branch", ref]
+    cmd += [repo, dest]
+    return cmd
+
+
+def _git_clone_env() -> dict[str, str]:
+    """子进程环境：额外用 ``GIT_ALLOW_PROTOCOL`` 把可用协议锁死为白名单。"""
+    env = os.environ.copy()
+    env["GIT_ALLOW_PROTOCOL"] = _GIT_ALLOW_PROTOCOL_ENV
+    return env
+
+
+def _resolve_repo_relative_path(root: Path, rel_path: str) -> Path | None:
+    """把仓库内相对路径解析到 ``root`` 之内；越界或绝对路径返回 None。"""
+    try:
+        root_resolved = root.resolve()
+        candidate = Path(rel_path)
+        if candidate.is_absolute():
+            return None
+        resolved = (root_resolved / candidate).resolve()
+    except (OSError, ValueError):
+        return None
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        return None
+    return resolved
+
+
 def install_skill_from_git(name: str) -> dict[str, Any]:
     """把 git 指针卡声明的全文同步到 ``.synced/``。
 
@@ -472,14 +514,15 @@ def install_skill_from_git(name: str) -> dict[str, Any]:
             "ok": False,
             "error": f"仓库主机不在白名单（AGENT_SKILLS_GIT_ALLOWED_HOSTS）: {repo}",
         }
-    cmd = ["git", "-c", "protocol.allow=never", "clone", "--depth", "1"]
-    if spec.install.ref:
-        cmd += ["--branch", spec.install.ref]
     with tempfile.TemporaryDirectory(prefix="aidd-skill-sync-") as tmp:
-        cmd += [repo, tmp]
+        cmd = _git_clone_command(repo, spec.install.ref, tmp)
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=GIT_SYNC_TIMEOUT_SECONDS
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=GIT_SYNC_TIMEOUT_SECONDS,
+                env=_git_clone_env(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "error": f"git 同步失败: {exc}"}
@@ -488,10 +531,15 @@ def install_skill_from_git(name: str) -> dict[str, Any]:
                 "ok": False,
                 "error": f"git clone 退出码 {proc.returncode}: {proc.stderr.strip()[:300]}",
             }
-        source = Path(tmp) / spec.install.path
+        source = _resolve_repo_relative_path(Path(tmp), spec.install.path)
+        if source is None:
+            return {
+                "ok": False,
+                "error": f"仓库内技能全文路径越界（拒绝绝对路径与 '..' 逃逸）: {spec.install.path}",
+            }
         try:
             content = source.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return {"ok": False, "error": f"仓库内未找到技能全文 {spec.install.path}: {exc}"}
         dest = synced_content_path(skills_root(), spec.owner, spec.name)
         dest.parent.mkdir(parents=True, exist_ok=True)
