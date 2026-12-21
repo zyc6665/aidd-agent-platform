@@ -1,1 +1,6 @@
 export { default as ResearchWorkbench } from './ResearchWorkbench.vue'
+export { default as BranchTree } from './BranchTree.vue'
+export { default as ThreadPanel } from './ThreadPanel.vue'
+export { default as WorkReceipt } from './WorkReceipt.vue'
+export { default as ConflictDrawer } from './ConflictDrawer.vue'
+export { default as PlanDeltaCard } from './PlanDeltaCard.vue'

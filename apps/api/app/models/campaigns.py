@@ -8,6 +8,7 @@ campaign_grants / research_branches。仅建立骨架所需的最小列与约束
 from __future__ import annotations
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     ForeignKey,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 
 from app.database.base import Base, TimestampMixin, UUIDMixin
@@ -86,6 +88,11 @@ class ResearchBranch(Base, UUIDMixin, TimestampMixin):
     instance = Column(Integer, nullable=False, default=0, server_default="0")
     status = Column(String(32), nullable=False, default="pending", server_default="pending")
     control_epoch = Column(Integer, nullable=False, default=0, server_default="0")
+    controller = Column(String(64), nullable=True)
+    paused = Column(Boolean, nullable=False, default=False, server_default=false())
+    required = Column(Boolean, nullable=False, default=False, server_default=false())
+    input_digest = Column(String(128), nullable=True)
+    route_state = Column(PortableJSON(), nullable=False, default=dict)
     reason = Column(Text, nullable=True)
     depends_on = Column(PortableJSON(), nullable=False, default=list)
 
