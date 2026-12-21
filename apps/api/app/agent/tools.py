@@ -26,7 +26,10 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent import audit as audit_mod
+from app.agent import chem as chem_mod
 from app.agent import plan as plan_mod
+from app.agent import skills as skills_mod
 from app.agent.context import load_parameter_schemas
 from app.agent.engine import _read_table, produced_versions
 from app.common.time import utcnow
@@ -116,6 +119,8 @@ TOOL_LABELS: dict[str, str] = {
     "get_tool_schema": "查询工具完整参数规范",
     "propose_plan": "生成可执行工作流方案",
     "propose_step_retry": "提议失败步骤重跑方案",
+    "get_skill_doc": "读取技能方法论文档",
+    "get_run_manifest": "读取会话运行审计清单",
 }
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -384,7 +389,55 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_skill_doc",
+            "description": "读取技能库中某个方法论文档的完整内容（输入前提、完成标准、交付物形态与执行步骤）。当用户请求命中系统提示中的技能索引条目时，先调用本工具取回全文，再据此回答或编排方案；技能库为空时本工具不可用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "技能 name（取自系统提示的技能索引）。",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_run_manifest",
+            "description": "读取当前会话的可审计 run manifest：方案与步骤快照、消息序列、审计事件哈希链（工具调用、审批/驳回）及链完整性校验结果。用户质疑结论依据、要求复盘执行过程或核对审批记录时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plan_id": {
+                        "type": "string",
+                        "description": "可选，只汇总指定方案的运行记录；默认整会话。",
+                    },
+                },
+            },
+        },
+    },
 ]
+
+
+def effective_tool_schemas() -> list[dict[str, Any]]:
+    """当前轮次实际暴露给模型的工具 schema。
+
+    技能库（按 ``AGENT_SKILLS_OWNER`` 解析）为空时隐藏 ``get_skill_doc``，
+    避免模型调用一个永远返回「未配置」的工具。
+    """
+    if skills_mod.load_skills():
+        return TOOL_SCHEMAS
+    return [
+        schema
+        for schema in TOOL_SCHEMAS
+        if schema.get("function", {}).get("name") != "get_skill_doc"
+    ]
 
 
 @dataclass
@@ -1365,6 +1418,17 @@ async def _tool_query_molecule_table(
                 f"仅统计已扫描样本行（{len(row_dicts)}/{total_rows} 行），"
                 "matched_rows 与 column_stats 不代表全表。"
             )
+
+        # 分子坐标统一：输出行附 canonical_smiles，并给 SMILES 列附坐标系体检。
+        # 只读增强，绝不改写产物原表；canonical 折叠出的重复即「同分子多身份」证据。
+        smiles_columns = chem_mod.detect_smiles_columns(columns)
+        if smiles_columns:
+            primary = smiles_columns[0]
+            if primary.strip().lower() != "canonical_smiles":
+                chem_mod.enrich_rows_with_canonical(projected_rows, primary)
+            payload["coordinate_check"] = [
+                chem_mod.coordinate_audit(matched, col) for col in smiles_columns
+            ]
         return payload
 
 
@@ -1553,6 +1617,38 @@ async def _tool_propose_step_retry(ctx: ToolContext, args: dict[str, Any]) -> di
         return await _validate_and_stage_plan(ctx, raw_plan, db)
 
 
+async def _tool_get_skill_doc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """按 name 返回技能方法论全文与结构化契约（只读，无项目数据访问）。"""
+    wanted = str(args.get("name") or "").strip()
+    spec = skills_mod.get_skill(wanted)
+    if spec is None:
+        return {
+            "error": f"技能不存在或技能库未配置: {wanted or '(空)'}",
+            "available": [item.name for item in skills_mod.load_skills()],
+        }
+    return {
+        "name": spec.name,
+        "title": spec.title or spec.name,
+        "owner": spec.owner,
+        "stage": spec.stage,
+        "inputs": spec.inputs,
+        "done_criteria": spec.done_criteria,
+        "deliverables": spec.deliverables,
+        "tool_deps": [dep.to_dict() for dep in spec.tool_deps],
+        "install": spec.install.to_dict() if spec.install else {"method": "local"},
+        "synced": spec.synced,
+        "content": spec.body,
+    }
+
+
+async def _tool_get_run_manifest(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    plan_id = str(args.get("plan_id") or "").strip() or None
+    async with ctx.open_db() as db:
+        return await audit_mod.build_run_manifest(
+            db, ctx.session_id or "", plan_id=plan_id
+        )
+
+
 _TOOL_HANDLERS = {
     "get_session_steps": _tool_get_session_steps,
     "get_task_detail": _tool_get_task_detail,
@@ -1564,6 +1660,8 @@ _TOOL_HANDLERS = {
     "get_tool_schema": _tool_get_tool_schema,
     "propose_plan": _tool_propose_plan,
     "propose_step_retry": _tool_propose_step_retry,
+    "get_skill_doc": _tool_get_skill_doc,
+    "get_run_manifest": _tool_get_run_manifest,
 }
 
 
