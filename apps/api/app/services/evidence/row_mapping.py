@@ -52,6 +52,7 @@ __all__ = [
     "REASON_PARTITION_SET_MISMATCH",
     "REASON_RAW_ROW_AMBIGUOUS",
     "REASON_RAW_ROW_KEY_MISSING",
+    "REASON_RAW_ROW_LOCATION_MISMATCH",
     "REASON_RAW_ROW_NOT_FOUND",
     "REASON_RECORD_REF_MISMATCH",
     "REASON_SOURCE_REF_MISMATCH",
@@ -66,6 +67,7 @@ __all__ = [
     "REASON_TRACE_INCOMPLETE_LOCATION",
     "REASON_TRACE_QUERY_REQUIRED",
     "REASON_TRACE_RECORD_NOT_FOUND",
+    "REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS",
     "REASON_UNATTRIBUTED_OBSERVATIONS",
     "REASON_UNMAPPED_ROWS",
     "REASON_UNPROCESSED_ROWS",
@@ -95,6 +97,7 @@ REASON_EVIDENCE_CONFLICT = "EVIDENCE_CONFLICT"
 REASON_METRIC_MISMATCH = "METRIC_MISMATCH"
 REASON_PARTITION_SET_MISMATCH = "PARTITION_SET_MISMATCH"
 REASON_UNATTRIBUTED_OBSERVATIONS = "UNATTRIBUTED_OBSERVATIONS"
+REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS = "UNATTRIBUTED_DUPLICATE_OBSERVATIONS"
 REASON_DUPLICATE_OBSERVATIONS = "DUPLICATE_OBSERVATIONS"
 
 #: 预期输入行本身重复（同一 ``(partition, row_key)`` 出现多次）时的行状态。
@@ -112,6 +115,7 @@ REASON_TRACE_INCOMPLETE_LOCATION = "TRACE_INCOMPLETE_LOCATION"
 REASON_RAW_ROW_KEY_MISSING = "RAW_ROW_KEY_MISSING"
 REASON_RAW_ROW_NOT_FOUND = "RAW_ROW_NOT_FOUND"
 REASON_RAW_ROW_AMBIGUOUS = "RAW_ROW_AMBIGUOUS"
+REASON_RAW_ROW_LOCATION_MISMATCH = "RAW_ROW_LOCATION_MISMATCH"
 REASON_SOURCE_REF_MISMATCH = "SOURCE_REF_MISMATCH"
 REASON_RECORD_REF_MISMATCH = "RECORD_REF_MISMATCH"
 REASON_STRUCTURE_VERSION_MISMATCH = "STRUCTURE_VERSION_MISMATCH"
@@ -198,6 +202,9 @@ class RowMappingResult:
     expected_duplicate_rows: int = 0
     expected_duplicate_extra_records: int = 0
     unattributed_observations: int = 0
+    unattributed_duplicate_rows: int = 0
+    unattributed_duplicate_extra_records: int = 0
+    unattributed_duplicate_keys: tuple[tuple[str, str], ...] = ()
     unmapped_rows: int = 0
     missing_partitions: tuple[str, ...] = ()
     unexpected_partitions: tuple[str, ...] = ()
@@ -273,47 +280,80 @@ class ExternalReferenceValidation:
     artifact_version: str | None = None
 
 
+def _stable_json(value: Any) -> str:
+    """紧凑稳定 JSON 序列化（用于排序键，含类型标签）。"""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
 def _canonical_value(value: Any) -> Any:
-    """递归规范化任意值，保证排序键输入顺序无关且可 JSON 序列化。"""
+    """类型感知递归规范化，保证排序键输入顺序无关且区分类型。
+
+    与旧的朴素规范化不同，``None`` 与 ``""``、``list`` 与 ``tuple``、
+    ``set`` 与 ``frozenset``、``bool`` 与 ``int`` 等都会带上类型标签，
+    避免不同对象产生相同排序键导致反序输入结果不一致。
+    """
     if isinstance(value, Mapping):
-        return {
-            str(key): _canonical_value(value[key])
-            for key in sorted(value, key=lambda item: str(item))
-        }
+        items = [
+            [_canonical_value(key), _canonical_value(value[key])]
+            for key in value
+        ]
+        items.sort(key=lambda item: _stable_json(item[0]))
+        return ["__mapping__", items]
     if isinstance(value, (set, frozenset)):
+        tag = "__frozenset__" if isinstance(value, frozenset) else "__set__"
         frozen = [_canonical_value(item) for item in value]
-        return sorted(
-            frozen,
-            key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, default=str),
-        )
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item) for item in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return repr(value)
+        frozen.sort(key=_stable_json)
+        return [tag, frozen]
+    if isinstance(value, tuple):
+        return ["__tuple__", [_canonical_value(item) for item in value]]
+    if isinstance(value, list):
+        return ["__list__", [_canonical_value(item) for item in value]]
+    if value is None:
+        return ["__none__", None]
+    if isinstance(value, bool):
+        return ["__bool__", value]
+    if isinstance(value, int):
+        return ["__int__", value]
+    if isinstance(value, float):
+        return ["__float__", repr(value)]
+    if isinstance(value, str):
+        return ["__str__", value]
+    return ["__other__", type(value).__name__, repr(value)]
+
+
+def _field_sort_key(value: Any) -> str:
+    """单个字段的类型感知排序键（``None`` 与 ``""`` 等不碰撞）。"""
+    return _stable_json(_canonical_value(value))
 
 
 def _metadata_sort_key(metadata: Mapping[str, Any] | None) -> str:
-    """将 metadata 规范化为稳定字符串，供排序键使用。"""
-    if not metadata:
-        return ""
-    return json.dumps(_canonical_value(metadata), ensure_ascii=False, sort_keys=True, default=str)
+    """将 metadata 类型感知规范化化为稳定字符串，供排序键使用。"""
+    return _stable_json(_canonical_value(metadata))
 
 
 def _record_sort_key(record: RowEvidenceRecord) -> tuple[str, ...]:
     """观测记录全序稳定排序键（覆盖全部参与结果的字段，输入顺序无关）。"""
-    raw_key = _raw_row_sort_key(record.raw_row) if record.raw_row is not None else ("",) * 9
+    if record.raw_row is not None:
+        raw_key = (_field_sort_key(record.raw_row is not None), *_raw_row_sort_key(record.raw_row))
+    else:
+        raw_key = (_field_sort_key(record.raw_row is not None),) + (_field_sort_key(None),) * 9
     return (
-        record.partition,
-        record.row_key,
-        record.candidate_ref or "",
-        record.metric_code or "",
-        "" if record.metric_value is None else repr(record.metric_value),
-        record.source_ref or "",
-        record.record_ref or "",
-        record.status or "",
-        record.structure_version or "",
-        record.identity_rule_version or "",
+        _field_sort_key(record.partition),
+        _field_sort_key(record.row_key),
+        _field_sort_key(record.candidate_ref),
+        _field_sort_key(record.metric_code),
+        _field_sort_key(record.metric_value),
+        _field_sort_key(record.source_ref),
+        _field_sort_key(record.record_ref),
+        _field_sort_key(record.status),
+        _field_sort_key(record.structure_version),
+        _field_sort_key(record.identity_rule_version),
         _metadata_sort_key(record.metadata),
         *raw_key,
     )
@@ -322,14 +362,14 @@ def _record_sort_key(record: RowEvidenceRecord) -> tuple[str, ...]:
 def _raw_row_sort_key(row: RawRowRef) -> tuple[str, ...]:
     """预期输入行全序稳定排序键（确定性输出，含重复输入项与 metadata）。"""
     return (
-        row.partition,
-        row.row_key,
-        row.source_ref or "",
-        row.record_ref or "",
-        row.structure_version or "",
-        row.identity_rule_version or "",
-        row.expected_metric or "",
-        row.metric_name or "",
+        _field_sort_key(row.partition),
+        _field_sort_key(row.row_key),
+        _field_sort_key(row.source_ref),
+        _field_sort_key(row.record_ref),
+        _field_sort_key(row.structure_version),
+        _field_sort_key(row.identity_rule_version),
+        _field_sort_key(row.expected_metric),
+        _field_sort_key(row.metric_name),
         _metadata_sort_key(row.metadata),
     )
 
@@ -366,8 +406,18 @@ def _raw_ref_from_record(
         return None
 
     return RawRowRef(
-        partition=record.partition,
-        row_key=record.row_key,
+        partition=pick(
+            record.partition,
+            base.partition if base else None,
+            expected.partition if expected else None,
+        )
+        or "",
+        row_key=pick(
+            record.row_key,
+            base.row_key if base else None,
+            expected.row_key if expected else None,
+        )
+        or "",
         source_ref=pick(record.source_ref, base.source_ref if base else None, expected.source_ref if expected else None),
         record_ref=pick(record.record_ref, base.record_ref if base else None, expected.record_ref if expected else None),
         structure_version=pick(
@@ -411,10 +461,47 @@ def _effective_record_raw(record: RowEvidenceRecord) -> RawRowRef:
     return _raw_ref_from_record(record, None)
 
 
-def _record_conflict_reasons(record: RowEvidenceRecord, expected: RawRowRef) -> tuple[str, ...]:
-    """核对单条观测与预期行的来源/原始记录/版本/指标是否一致。"""
-    effective = _effective_record_raw(record)
+def _record_internal_conflict_reasons(record: RowEvidenceRecord) -> tuple[str, ...]:
+    """交叉校验观测记录顶层字段与 ``record.raw_row`` 内字段是否自相矛盾。
+
+    只有两边都有值且不一致时才判冲突；顶层缺失时由 ``raw_row`` 补全不算冲突。
+    """
+    raw = record.raw_row
+    if raw is None:
+        return ()
     reasons: list[str] = []
+    for attr, reason in (
+        ("source_ref", REASON_SOURCE_REF_MISMATCH),
+        ("record_ref", REASON_RECORD_REF_MISMATCH),
+        ("structure_version", REASON_STRUCTURE_VERSION_MISMATCH),
+        ("identity_rule_version", REASON_IDENTITY_RULE_VERSION_MISMATCH),
+    ):
+        top_value = getattr(record, attr)
+        raw_value = getattr(raw, attr)
+        if top_value and raw_value and top_value != raw_value:
+            if reason not in reasons:
+                reasons.append(reason)
+    if record.partition and raw.partition and record.partition != raw.partition:
+        reasons.append(REASON_RAW_ROW_LOCATION_MISMATCH)
+    if record.row_key and raw.row_key and record.row_key != raw.row_key:
+        if REASON_RAW_ROW_LOCATION_MISMATCH not in reasons:
+            reasons.append(REASON_RAW_ROW_LOCATION_MISMATCH)
+    if record.metric_code and raw.metric_name:
+        if _normalize_metric_token(record.metric_code) != _normalize_metric_token(raw.metric_name):
+            if REASON_METRIC_MISMATCH not in reasons:
+                reasons.append(REASON_METRIC_MISMATCH)
+    return tuple(reasons)
+
+
+def _record_conflict_reasons(record: RowEvidenceRecord, expected: RawRowRef) -> tuple[str, ...]:
+    """核对单条观测自身一致性，及其与预期行来源/原始记录/版本/指标是否一致。"""
+    effective = _effective_record_raw(record)
+    reasons: list[str] = list(_record_internal_conflict_reasons(record))
+
+    def add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
     for attr, reason in (
         ("source_ref", REASON_SOURCE_REF_MISMATCH),
         ("record_ref", REASON_RECORD_REF_MISMATCH),
@@ -424,14 +511,14 @@ def _record_conflict_reasons(record: RowEvidenceRecord, expected: RawRowRef) -> 
         record_value = getattr(effective, attr)
         expected_value = getattr(expected, attr)
         if record_value is not None and expected_value is not None and record_value != expected_value:
-            reasons.append(reason)
+            add(reason)
     record_metric = record.metric_code or (
         record.raw_row.metric_name if record.raw_row is not None else None
     )
     expected_tokens = _expected_metric_tokens(expected)
     if record_metric and expected_tokens:
         if _normalize_metric_token(record_metric) not in expected_tokens:
-            reasons.append(REASON_METRIC_MISMATCH)
+            add(REASON_METRIC_MISMATCH)
     return tuple(reasons)
 
 
@@ -439,8 +526,11 @@ def _record_matches_expected(record: RowEvidenceRecord, expected: RawRowRef) -> 
     """按记录自身可用的 record_ref/source_ref/版本精确匹配预期行。
 
     记录必须至少提供 ``record_ref`` 或 ``source_ref`` 之一作为定位标识；
-    任一已提供字段与预期行不等即视为不匹配。
+    任一已提供字段与预期行不等即视为不匹配；记录自身顶层与 ``raw_row``
+    自相矛盾时不归属到任何预期行。
     """
+    if _record_internal_conflict_reasons(record):
+        return False
     effective = _effective_record_raw(record)
     identified = False
     for attr in ("record_ref", "source_ref"):
@@ -611,6 +701,18 @@ def reconcile_row_mapping(
             )
         )
 
+    unattributed_by_key: dict[tuple[str, str], int] = {}
+    for record in unattributed_records:
+        key = (record.partition, record.row_key)
+        unattributed_by_key[key] = unattributed_by_key.get(key, 0) + 1
+    unattributed_duplicate_keys = tuple(
+        sorted(key for key, count in unattributed_by_key.items() if count > 1)
+    )
+    unattributed_duplicate_rows = len(unattributed_duplicate_keys)
+    unattributed_duplicate_extra_records = sum(
+        unattributed_by_key[key] - 1 for key in unattributed_duplicate_keys
+    )
+
     entries.sort(
         key=lambda entry: (
             _raw_row_sort_key(entry.raw_row),
@@ -663,6 +765,10 @@ def reconcile_row_mapping(
         reasons.append(REASON_DUPLICATE_OBSERVATIONS)
     if unattributed_records:
         reasons.append(REASON_UNATTRIBUTED_OBSERVATIONS)
+    if unattributed_duplicate_rows:
+        if GAP_DUPLICATE_ROWS not in reasons:
+            reasons.append(GAP_DUPLICATE_ROWS)
+        reasons.append(REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS)
     if missing_partitions:
         reasons.append(GAP_MISSING_PARTITION)
     if unexpected_partitions or partition_set_mismatch:
@@ -714,6 +820,9 @@ def reconcile_row_mapping(
         expected_duplicate_rows=expected_duplicate_rows,
         expected_duplicate_extra_records=expected_duplicate_extra_records,
         unattributed_observations=len(unattributed_records),
+        unattributed_duplicate_rows=unattributed_duplicate_rows,
+        unattributed_duplicate_extra_records=unattributed_duplicate_extra_records,
+        unattributed_duplicate_keys=unattributed_duplicate_keys,
         unmapped_rows=unmapped_rows,
         missing_partitions=missing_partitions,
         unexpected_partitions=unexpected_partitions,
@@ -734,33 +843,66 @@ def reconcile_row_mapping(
     )
 
 
+def _record_field_values(record: RowEvidenceRecord, field: str) -> tuple[str, ...]:
+    """返回记录顶层字段与 ``record.raw_row`` 同名字段的非空候选值集合。"""
+    values: list[str] = []
+    top_value = getattr(record, field, None)
+    if top_value:
+        values.append(top_value)
+    if record.raw_row is not None:
+        raw_value = getattr(record.raw_row, field, None)
+        if raw_value and raw_value not in values:
+            values.append(raw_value)
+    return tuple(values)
+
+
+def _record_location_conflicts(record: RowEvidenceRecord) -> tuple[str, ...]:
+    """记录顶层定位字段与其 ``raw_row`` 冲突的字段名。"""
+    raw = record.raw_row
+    if raw is None:
+        return ()
+    conflicts: list[str] = []
+    for field_name in ("partition", "row_key", "record_ref", "source_ref"):
+        top_value = getattr(record, field_name, None)
+        raw_value = getattr(raw, field_name, None)
+        if top_value and raw_value and top_value != raw_value:
+            conflicts.append(field_name)
+    return tuple(conflicts)
+
+
 def trace_unmapped_record(
     result: RowMappingResult,
     *,
     record_ref: str | None = None,
     row_key: str | None = None,
     partition: str | None = None,
+    source_ref: str | None = None,
 ) -> UnmappedTrace:
     """给定未映射/异常记录，追回其完整 ``RawRowRef``。
 
     优先匹配未映射记录；未命中时再在所有观测记录中查找（用于映射失败的
-    预期行）。仅按 ``row_key`` 查询时不会在多条匹配中任选第一条：一旦命中
-    多条（例如跨分区同 ``row_key``），返回明确歧义失败结果（``found=False``、
+    预期行）。查询条件（``partition`` / ``row_key`` / ``record_ref`` /
+    ``source_ref``）同时匹配记录顶层字段与 ``record.raw_row`` 内同名字段；
+    记录顶层与 ``raw_row`` 定位冲突时按歧义处理，不在两者间任取。仅按
+    ``row_key`` 查询时不会在多条匹配中任选第一条：一旦命中多条（例如跨
+    分区同 ``row_key``），返回明确歧义失败结果（``found=False``、
     ``reason``、``matched_count`` 与 ``candidates``），不给出确定单条结果；
     提供 ``partition`` 可精确限定查询范围。记录自身缺少完整定位
     （至少 ``source_ref`` 与 ``record_ref`` 或等价 ``raw_row``）时返回
     ``TRACE_INCOMPLETE_LOCATION``。预期键重复时仅能按记录定位唯一匹配到
     对应预期行后才补全，否则不拼接他人版本并返回歧义结果。
     """
-    if record_ref is None and row_key is None:
+    if record_ref is None and source_ref is None and row_key is None:
         return UnmappedTrace(reason=REASON_TRACE_QUERY_REQUIRED)
 
     def matches(record: RowEvidenceRecord) -> bool:
-        if partition is not None and record.partition != partition:
+        if partition is not None and partition not in _record_field_values(record, "partition"):
             return False
-        if record_ref is not None and record.record_ref != record_ref:
+        if record_ref is not None and record_ref not in _record_field_values(record, "record_ref"):
             return False
-        if row_key is not None and record.row_key != row_key:
+        if source_ref is not None and source_ref not in _record_field_values(record, "source_ref"):
+            return False
+        if row_key is not None and row_key not in _record_field_values(record, "row_key"):
             return False
         return True
 
@@ -785,6 +927,12 @@ def trace_unmapped_record(
         )
 
     record = candidates[0]
+    if _record_location_conflicts(record):
+        return UnmappedTrace(
+            reason=REASON_TRACE_AMBIGUOUS,
+            matched_count=len(candidates),
+            candidates=tuple(candidates),
+        )
     own_raw_row = _raw_ref_from_record(record, None)
     if not own_raw_row.source_ref or not own_raw_row.record_ref:
         return UnmappedTrace(
@@ -801,7 +949,9 @@ def trace_unmapped_record(
         if entry.raw_row not in bucket:
             bucket.append(entry.raw_row)
 
-    expected_candidates = expected_by_key.get((record.partition, record.row_key), [])
+    effective_partition = record.partition or own_raw_row.partition
+    effective_row_key = record.row_key or own_raw_row.row_key
+    expected_candidates = expected_by_key.get((effective_partition, effective_row_key), [])
     expected_row: RawRowRef | None = None
     if len(expected_candidates) == 1:
         expected_row = expected_candidates[0]
@@ -869,6 +1019,40 @@ def _is_structured_metadata(metadata: Any) -> bool:
     return True
 
 
+def _metadata_versions(metadata: Any, *names: str) -> list[Any]:
+    """读取元数据中所有已声明的版本值（按字段名顺序，忽略缺失）。"""
+    versions: list[Any] = []
+    if not _is_structured_metadata(metadata):
+        return versions
+    for name in names:
+        value = _metadata_value(metadata, name)
+        if value is not None:
+            versions.append(value)
+    return versions
+
+
+def _ownership_basis_values(
+    reference: Any,
+    known_row: RawRowRef | None,
+    peer_metadata: Any,
+    field: str,
+) -> list[Any]:
+    """收集可核验元数据归属声明的依据值（引用 / 已知原始行 / 对端元数据）。"""
+    values: list[Any] = []
+    reference_value = getattr(reference, field, None)
+    if reference_value is not None:
+        values.append(reference_value)
+    if known_row is not None:
+        known_value = getattr(known_row, field, None)
+        if known_value is not None:
+            values.append(known_value)
+    if _is_structured_metadata(peer_metadata):
+        peer_value = _metadata_value(peer_metadata, field)
+        if peer_value is not None:
+            values.append(peer_value)
+    return values
+
+
 def _check_ref_metadata(
     *,
     kind: str,
@@ -876,8 +1060,13 @@ def _check_ref_metadata(
     metadata: Any,
     known_row: RawRowRef | None,
     reasons: list[str],
+    peer_metadata: Any = None,
 ) -> None:
-    """核对 Artifact/Task 元数据声明的版本与归属一致性。"""
+    """核对 Artifact/Task 元数据声明的版本与归属一致性。
+
+    元数据声明的每个归属/关联字段都必须有可核验的匹配依据（引用或
+    known_row 或对端元数据），无依据或与任一依据不符均拒绝。
+    """
     if not _is_structured_metadata(metadata):
         return
     mismatch_reason = (
@@ -891,41 +1080,86 @@ def _check_ref_metadata(
     version_names = (
         ("version", "artifact_version") if kind == "artifact" else ("version", "task_version")
     )
-    metadata_version = _metadata_value(metadata, *version_names)
-    if metadata_version is not None:
+    metadata_versions = _metadata_versions(metadata, *version_names)
+    if metadata_versions:
         reference_version = getattr(reference, f"{kind}_version", None)
-        if reference_version is None or str(reference_version) != str(metadata_version):
+        if reference_version is None or any(
+            str(reference_version) != str(value) for value in metadata_versions
+        ):
             _add_reason(reasons, version_mismatch_reason)
+    # 元数据若声明了对端版本，也须与引用上的对端版本一致。
+    peer_kind = "task" if kind == "artifact" else "artifact"
+    peer_version_fields = ("task_version",) if peer_kind == "task" else ("artifact_version",)
+    for peer_version_value in _metadata_versions(metadata, *peer_version_fields):
+        reference_peer_version = getattr(reference, f"{peer_kind}_version", None)
+        if reference_peer_version is not None and str(reference_peer_version) != str(
+            peer_version_value
+        ):
+            _add_reason(
+                reasons,
+                REASON_TASK_VERSION_MISMATCH
+                if peer_kind == "task"
+                else REASON_ARTIFACT_VERSION_MISMATCH,
+            )
     for field in _OWNERSHIP_FIELDS:
         metadata_field_value = _metadata_value(metadata, field)
         if metadata_field_value is None:
             continue
-        reference_value = getattr(reference, field, None)
-        if reference_value is not None and reference_value != metadata_field_value:
+        basis_values = _ownership_basis_values(reference, known_row, peer_metadata, field)
+        if not basis_values or any(value != metadata_field_value for value in basis_values):
             _add_reason(reasons, mismatch_reason)
-            continue
-        if known_row is not None:
-            known_value = getattr(known_row, field, None)
-            if known_value is not None and known_value != metadata_field_value:
-                _add_reason(reasons, mismatch_reason)
+            if field == "task_ref" and kind != "task":
+                _add_reason(reasons, REASON_TASK_REF_MISMATCH)
+            elif field == "artifact_ref" and kind != "artifact":
+                _add_reason(reasons, REASON_ARTIFACT_REF_MISMATCH)
 
 
 def _check_cross_metadata(
     artifact_meta: Any,
     task_meta: Any,
+    reference: Any,
     reasons: list[str],
 ) -> None:
-    """核对 Artifact 与 Task 元数据彼此声明的归属字段一致性。"""
-    if not (_is_structured_metadata(artifact_meta) and _is_structured_metadata(task_meta)):
+    """核对 Artifact 与 Task 元数据彼此声明的归属字段与交叉版本一致性。"""
+    if not (
+        _is_structured_metadata(artifact_meta) or _is_structured_metadata(task_meta)
+    ):
         return
-    for field in _OWNERSHIP_FIELDS:
-        artifact_value = _metadata_value(artifact_meta, field)
-        task_value = _metadata_value(task_meta, field)
-        if artifact_value is None or task_value is None:
-            continue
-        if artifact_value != task_value:
-            _add_reason(reasons, REASON_ARTIFACT_REF_MISMATCH)
-            _add_reason(reasons, REASON_TASK_REF_MISMATCH)
+    if _is_structured_metadata(artifact_meta) and _is_structured_metadata(task_meta):
+        for field in _OWNERSHIP_FIELDS:
+            artifact_value = _metadata_value(artifact_meta, field)
+            task_value = _metadata_value(task_meta, field)
+            if artifact_value is None or task_value is None:
+                continue
+            if artifact_value != task_value:
+                _add_reason(reasons, REASON_ARTIFACT_REF_MISMATCH)
+                _add_reason(reasons, REASON_TASK_REF_MISMATCH)
+
+    artifact_task_versions = _metadata_versions(artifact_meta, "task_version")
+    if artifact_task_versions:
+        task_basis = _metadata_versions(task_meta, "version", "task_version")
+        reference_task_version = getattr(reference, "task_version", None)
+        if reference_task_version is not None:
+            task_basis.append(reference_task_version)
+        if not task_basis or any(
+            str(declared) != str(basis)
+            for declared in artifact_task_versions
+            for basis in task_basis
+        ) or len({str(value) for value in artifact_task_versions}) > 1:
+            _add_reason(reasons, REASON_TASK_VERSION_MISMATCH)
+
+    task_artifact_versions = _metadata_versions(task_meta, "artifact_version")
+    if task_artifact_versions:
+        artifact_basis = _metadata_versions(artifact_meta, "version", "artifact_version")
+        reference_artifact_version = getattr(reference, "artifact_version", None)
+        if reference_artifact_version is not None:
+            artifact_basis.append(reference_artifact_version)
+        if not artifact_basis or any(
+            str(declared) != str(basis)
+            for declared in task_artifact_versions
+            for basis in artifact_basis
+        ) or len({str(value) for value in task_artifact_versions}) > 1:
+            _add_reason(reasons, REASON_ARTIFACT_VERSION_MISMATCH)
 
 
 def _resolve_ref_metadata(
@@ -1032,6 +1266,7 @@ def validate_external_row_reference(
                 _add_reason(reasons, REASON_IDENTITY_RULE_VERSION_MISMATCH)
 
     artifact_found, artifact_meta = _resolve_ref_metadata(artifact_refs, artifact_ref)
+    task_found, task_meta = _resolve_ref_metadata(task_refs, task_ref)
     if not artifact_ref:
         _add_reason(reasons, REASON_ARTIFACT_REF_MISSING)
     elif not artifact_found:
@@ -1043,9 +1278,9 @@ def validate_external_row_reference(
             metadata=artifact_meta,
             known_row=known_row,
             reasons=reasons,
+            peer_metadata=task_meta if task_found else None,
         )
 
-    task_found, task_meta = _resolve_ref_metadata(task_refs, task_ref)
     if task_ref:
         if not task_found:
             _add_reason(reasons, REASON_TASK_REF_NOT_FOUND)
@@ -1056,12 +1291,18 @@ def validate_external_row_reference(
                 metadata=task_meta,
                 known_row=known_row,
                 reasons=reasons,
+                peer_metadata=artifact_meta if artifact_found else None,
             )
     elif not external:
         _add_reason(reasons, REASON_TASK_REF_MISSING)
 
-    if artifact_found and task_found:
-        _check_cross_metadata(artifact_meta, task_meta, reasons)
+    if artifact_found or task_found:
+        _check_cross_metadata(
+            artifact_meta if artifact_found else None,
+            task_meta if task_found else None,
+            reference,
+            reasons,
+        )
 
     if external:
         if not batch_ref:

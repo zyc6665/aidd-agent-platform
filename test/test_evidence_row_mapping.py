@@ -23,6 +23,7 @@ from app.services.evidence.row_mapping import (
     REASON_METRIC_MISMATCH,
     REASON_PARTITION_SET_MISMATCH,
     REASON_RAW_ROW_AMBIGUOUS,
+    REASON_RAW_ROW_LOCATION_MISMATCH,
     REASON_RAW_ROW_NOT_FOUND,
     REASON_RECORD_REF_MISMATCH,
     REASON_SOURCE_REF_MISMATCH,
@@ -37,6 +38,7 @@ from app.services.evidence.row_mapping import (
     REASON_TRACE_INCOMPLETE_LOCATION,
     REASON_TRACE_QUERY_REQUIRED,
     REASON_TRACE_RECORD_NOT_FOUND,
+    REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS,
     REASON_UNATTRIBUTED_OBSERVATIONS,
     REASON_UNMAPPED_ROWS,
     ROW_EVIDENCE_CONFLICT,
@@ -1402,3 +1404,445 @@ def test_sort_keys_are_total_order_and_input_order_independent():
     assert forward == reversed_result
     assert forward.expected_duplicate_row_refs == (row_b, row_a)
     assert forward.unattributed_observations == 1
+
+
+def test_record_top_level_matching_raw_row_conflict_blocks_processed_and_full_scan():
+    expected = [_raw("a1", 1)]
+    raw_conflicts = (
+        (
+            RawRowRef(
+                partition="a1",
+                row_key="L1",
+                source_ref="src-other",
+                record_ref="a1:r1",
+                structure_version="sv-1",
+                identity_rule_version="ir-1",
+                metric_name="IC50",
+            ),
+            REASON_SOURCE_REF_MISMATCH,
+        ),
+        (
+            RawRowRef(
+                partition="a1",
+                row_key="L1",
+                source_ref="src-a1",
+                record_ref="a1:rX",
+                structure_version="sv-1",
+                identity_rule_version="ir-1",
+                metric_name="IC50",
+            ),
+            REASON_RECORD_REF_MISMATCH,
+        ),
+        (
+            RawRowRef(
+                partition="a1",
+                row_key="L1",
+                source_ref="src-a1",
+                record_ref="a1:r1",
+                structure_version="sv-2",
+                identity_rule_version="ir-1",
+                metric_name="IC50",
+            ),
+            REASON_STRUCTURE_VERSION_MISMATCH,
+        ),
+        (
+            RawRowRef(
+                partition="a1",
+                row_key="L1",
+                source_ref="src-a1",
+                record_ref="a1:r1",
+                structure_version="sv-1",
+                identity_rule_version="ir-9",
+                metric_name="IC50",
+            ),
+            REASON_IDENTITY_RULE_VERSION_MISMATCH,
+        ),
+        (
+            RawRowRef(
+                partition="a1",
+                row_key="L1",
+                source_ref="src-a1",
+                record_ref="a1:r1",
+                structure_version="sv-1",
+                identity_rule_version="ir-1",
+                metric_name="Ki",
+            ),
+            REASON_METRIC_MISMATCH,
+        ),
+        (
+            RawRowRef(
+                partition="a2",
+                row_key="L2",
+                source_ref="src-a2",
+                record_ref="a2:r2",
+                structure_version="sv-1",
+                identity_rule_version="ir-1",
+                metric_name="IC50",
+            ),
+            REASON_RAW_ROW_LOCATION_MISMATCH,
+        ),
+    )
+    for raw_row, expected_reason in raw_conflicts:
+        record = _obs(expected[0], raw_row=raw_row)
+        result = reconcile_row_mapping(
+            expected,
+            [record],
+            expected_partitions=("a1",),
+            expected_total=1,
+        )
+        assert result.conflict_rows == 1
+        assert result.processed_rows == 0
+        assert result.partial is True
+        assert result.can_claim_full_scan is False
+        assert REASON_EVIDENCE_CONFLICT in result.reasons
+        entry = result.rows[0]
+        assert entry.status == ROW_EVIDENCE_CONFLICT
+        assert expected_reason in entry.conflict_reasons
+
+    # 顶层与 raw_row 仅写法等价的指标不视为冲突。
+    equivalent = _obs(
+        expected[0],
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-a1",
+            record_ref="a1:r1",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+            metric_name="ic-50",
+        ),
+    )
+    equivalent_result = reconcile_row_mapping(
+        expected,
+        [equivalent],
+        expected_partitions=("a1",),
+        expected_total=1,
+    )
+    assert equivalent_result.conflict_rows == 0
+    assert equivalent_result.processed_rows == 1
+    assert equivalent_result.can_claim_full_scan is True
+
+
+def test_validate_external_reference_metadata_basis_and_cross_versions():
+    known = [
+        RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-1",
+            record_ref="a1:r1",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+        )
+    ]
+    base_kwargs = {
+        "partition": "a1",
+        "row_key": "L1",
+        "source_ref": "src-1",
+        "record_ref": "a1:r1",
+        "structure_version": "sv-1",
+        "identity_rule_version": "ir-1",
+    }
+
+    # 现象 A：artifact 元数据声明 task_ref，但引用 task_ref=None 且无其它依据。
+    undeclared_task = ExternalRowReference(
+        artifact_ref="art-1",
+        artifact_version="av-1",
+        task_ref=None,
+        batch_ref="batch-7",
+        external=True,
+        **base_kwargs,
+    )
+    unverified = validate_external_row_reference(
+        undeclared_task,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1", "task_ref": "task-other"}},
+        task_refs={},
+    )
+    assert unverified.valid is False
+    assert REASON_ARTIFACT_REF_MISMATCH in unverified.reasons
+    assert REASON_TASK_REF_MISMATCH in unverified.reasons
+
+    # 外部导入未声明 task_ref 时仍合法。
+    external_ok = validate_external_row_reference(
+        undeclared_task,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1"}},
+        task_refs={},
+    )
+    assert external_ok.valid is True
+    assert external_ok.reasons == ()
+
+    # 现象 B：artifact 元数据 task_version 与 task 元数据 version 交叉冲突。
+    ref = ExternalRowReference(
+        artifact_ref="art-1",
+        artifact_version="av-1",
+        task_ref="task-1",
+        task_version="tv-1",
+        external=False,
+        **base_kwargs,
+    )
+    artifact_task_version_conflict = validate_external_row_reference(
+        ref,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1", "task_version": "tv-2"}},
+        task_refs={"task-1": {"version": "tv-1"}},
+    )
+    assert artifact_task_version_conflict.valid is False
+    assert REASON_TASK_VERSION_MISMATCH in artifact_task_version_conflict.reasons
+
+    # 现象 B：task 元数据 artifact_version 与 artifact 元数据 version 交叉冲突。
+    task_artifact_version_conflict = validate_external_row_reference(
+        ref,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1"}},
+        task_refs={"task-1": {"version": "tv-1", "artifact_version": "av-2"}},
+    )
+    assert task_artifact_version_conflict.valid is False
+    assert REASON_ARTIFACT_VERSION_MISMATCH in task_artifact_version_conflict.reasons
+
+    # artifact 元数据声明 task_version 而无任何可核验依据也应拒绝。
+    no_task_basis = ExternalRowReference(
+        artifact_ref="art-1",
+        artifact_version="av-1",
+        task_ref=None,
+        batch_ref="batch-7",
+        external=True,
+        **base_kwargs,
+    )
+    unverifiable_version = validate_external_row_reference(
+        no_task_basis,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1", "task_version": "tv-1"}},
+        task_refs={},
+    )
+    assert unverifiable_version.valid is False
+    assert REASON_TASK_VERSION_MISMATCH in unverifiable_version.reasons
+
+    # 交叉版本一致时通过。
+    matching = validate_external_row_reference(
+        ref,
+        known_raw_rows=known,
+        artifact_refs={"art-1": {"version": "av-1", "task_version": "tv-1"}},
+        task_refs={"task-1": {"version": "tv-1", "artifact_version": "av-1"}},
+    )
+    assert matching.valid is True
+    assert matching.reasons == ()
+
+
+def test_unattributed_duplicate_observations_are_explicit_and_not_double_counted():
+    row_a = _raw("a1", 1, source_ref="src-a", record_ref="a1:r1-a")
+    row_b = _raw("a1", 1, source_ref="src-b", record_ref="a1:r1-b")
+    unmatched = RowEvidenceRecord(
+        partition="a1",
+        row_key="L1",
+        candidate_ref="cand-x",
+        source_ref="src-x",
+        record_ref="a1:rX",
+        status=ROW_PROCESSED,
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+    )
+    first = reconcile_row_mapping(
+        [row_a, row_b],
+        [unmatched, unmatched],
+        expected_partitions=("a1",),
+        expected_total=2,
+    )
+    assert first.unattributed_observations == 2
+    assert first.unattributed_duplicate_rows == 1
+    assert first.unattributed_duplicate_keys == (("a1", "L1"),)
+    assert first.unattributed_duplicate_extra_records == 1
+    assert REASON_UNATTRIBUTED_OBSERVATIONS in first.reasons
+    assert REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS in first.reasons
+    assert GAP_DUPLICATE_ROWS in first.reasons
+    assert first.duplicate_rows == 0
+    assert first.duplicate_extra_records == 0
+    assert first.expected_duplicate_extra_records == 0
+    assert first.can_claim_full_scan is False
+
+    identical_row = _raw("a1", 1, source_ref="src-a", record_ref="a1:r1-a")
+    identical_obs = _obs(identical_row)
+    second = reconcile_row_mapping(
+        [identical_row, identical_row],
+        [identical_obs, identical_obs, identical_obs],
+        expected_partitions=("a1",),
+        expected_total=2,
+    )
+    assert second.expected_duplicate_rows == 2
+    assert second.expected_duplicate_extra_records == 0
+    assert second.unattributed_observations == 3
+    assert second.unattributed_duplicate_rows == 1
+    assert second.unattributed_duplicate_keys == (("a1", "L1"),)
+    assert second.unattributed_duplicate_extra_records == 2
+    assert REASON_UNATTRIBUTED_DUPLICATE_OBSERVATIONS in second.reasons
+    assert GAP_DUPLICATE_ROWS in second.reasons
+    assert second.duplicate_extra_records == 0
+
+    # 已归属重复与未归属重复各自独立统计，不双计数。
+    third = reconcile_row_mapping(
+        [row_a, row_b],
+        [_obs(row_a), _obs(row_a, candidate_ref="cand-a-extra"), unmatched, unmatched],
+        expected_partitions=("a1",),
+        expected_total=2,
+    )
+    assert third.expected_duplicate_extra_records == 1
+    assert third.duplicate_extra_records == 1
+    assert third.unattributed_duplicate_rows == 1
+    assert third.unattributed_duplicate_extra_records == 1
+    assert third.unattributed_observations == 2
+
+
+def test_trace_matches_raw_row_location_and_rejects_top_level_conflict():
+    expected = [_raw("a1", 1), _raw("a2", 1)]
+    raw_only = RowEvidenceRecord(
+        partition="a1",
+        row_key="X1",
+        candidate_ref="cand-raw",
+        status=ROW_FAILED,
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="X1",
+            source_ref="src-raw",
+            record_ref="rec-raw",
+            structure_version="sv-raw",
+            identity_rule_version="ir-raw",
+        ),
+    )
+    shared_a1 = RowEvidenceRecord(
+        partition="a1",
+        row_key="X2",
+        candidate_ref="cand-a1",
+        status=ROW_FAILED,
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="X2",
+            source_ref="src-a1",
+            record_ref="rec-shared",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+        ),
+    )
+    shared_a2 = RowEvidenceRecord(
+        partition="a2",
+        row_key="X2",
+        candidate_ref="cand-a2",
+        status=ROW_FAILED,
+        raw_row=RawRowRef(
+            partition="a2",
+            row_key="X2",
+            source_ref="src-a2",
+            record_ref="rec-shared",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+        ),
+    )
+    result = reconcile_row_mapping(
+        expected,
+        [_obs(expected[0]), _obs(expected[1]), raw_only, shared_a1, shared_a2],
+        expected_partitions=("a1", "a2"),
+        expected_total=2,
+    )
+
+    by_record_ref = trace_unmapped_record(result, record_ref="rec-raw")
+    assert by_record_ref.found is True
+    assert by_record_ref.reason is None
+    assert by_record_ref.raw_row is not None
+    assert by_record_ref.raw_row.partition == "a1"
+    assert by_record_ref.raw_row.row_key == "X1"
+    assert by_record_ref.raw_row.source_ref == "src-raw"
+    assert by_record_ref.raw_row.record_ref == "rec-raw"
+    assert by_record_ref.raw_row.structure_version == "sv-raw"
+    assert by_record_ref.raw_row.identity_rule_version == "ir-raw"
+
+    by_source_ref = trace_unmapped_record(result, source_ref="src-raw")
+    assert by_source_ref.found is True
+    assert by_source_ref.raw_row == by_record_ref.raw_row
+
+    cross_partition = trace_unmapped_record(result, record_ref="rec-shared")
+    assert cross_partition.found is False
+    assert cross_partition.raw_row is None
+    assert cross_partition.reason == REASON_TRACE_AMBIGUOUS
+    assert cross_partition.matched_count == 2
+
+    # 记录顶层与 raw_row 定位冲突：不任取一方。
+    conflicting = RowEvidenceRecord(
+        partition="a1",
+        row_key="L1",
+        candidate_ref="cand-conflict",
+        source_ref="src-top",
+        record_ref="rec-top",
+        status=ROW_PROCESSED,
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+        raw_row=RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-raw",
+            record_ref="rec-raw",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+        ),
+    )
+    conflict_result = reconcile_row_mapping(
+        expected,
+        [_obs(expected[0]), _obs(expected[1]), conflicting],
+        expected_partitions=("a1", "a2"),
+        expected_total=2,
+    )
+    for query in ("rec-top", "rec-raw"):
+        conflict_trace = trace_unmapped_record(conflict_result, record_ref=query)
+        assert conflict_trace.found is False
+        assert conflict_trace.raw_row is None
+        assert conflict_trace.reason == REASON_TRACE_AMBIGUOUS
+
+
+def test_sort_keys_distinguish_types_for_input_order_independence():
+    row_none = _raw(
+        "a1",
+        1,
+        source_ref="src-same",
+        record_ref="a1:r1-same",
+        metric_name=None,
+        metadata={"v": [1, 2]},
+    )
+    row_empty = _raw(
+        "a1",
+        1,
+        source_ref="src-same",
+        record_ref="a1:r1-same",
+        metric_name="",
+        metadata={"v": (1, 2)},
+    )
+    forward = reconcile_row_mapping(
+        [row_none, row_empty],
+        [],
+        expected_partitions=("a1",),
+        expected_total=2,
+    )
+    reversed_result = reconcile_row_mapping(
+        [row_empty, row_none],
+        [],
+        expected_partitions=("a1",),
+        expected_total=2,
+    )
+    assert forward == reversed_result
+    assert forward.expected_duplicate_row_refs == reversed_result.expected_duplicate_row_refs
+
+    expected = [_raw("a1", 1)]
+    record_list = _obs(expected[0], metric_value=None, metadata={"v": [1, 2]})
+    record_tuple = _obs(expected[0], metric_value="", metadata={"v": (1, 2)})
+    first = reconcile_row_mapping(
+        expected,
+        [record_list, record_tuple],
+        expected_partitions=("a1",),
+        expected_total=1,
+    )
+    second = reconcile_row_mapping(
+        expected,
+        [record_tuple, record_list],
+        expected_partitions=("a1",),
+        expected_total=1,
+    )
+    assert first == second
+    assert first.rows[0].status == ROW_DUPLICATE
+    assert first.observed_records == (record_list, record_tuple)
