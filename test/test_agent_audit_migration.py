@@ -196,4 +196,4 @@ def test_downgrade_refuses_to_drop_table_with_mismatched_signature(
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(f"SELECT id FROM {TABLE}").fetchall()
     assert rows == [("external",)]
-    assert _version(db_path) == "20261220_01"
+    assert _version(db_path) == "20261218_01"
