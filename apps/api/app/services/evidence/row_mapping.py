@@ -43,9 +43,13 @@ REASON_FAILED_ROWS = "FAILED_ROWS"
 REASON_INCOMPARABLE_ROWS = "INCOMPARABLE_ROWS"
 REASON_UNPROCESSED_ROWS = "UNPROCESSED_ROWS"
 
+#: 预期输入行本身重复（同一 ``(partition, row_key)`` 出现多次）时的行状态。
+ROW_EXPECTED_DUPLICATE = "expected_duplicate"
+
 #: 追溯失败原因码。
 REASON_TRACE_QUERY_REQUIRED = "TRACE_QUERY_REQUIRED"
 REASON_TRACE_RECORD_NOT_FOUND = "TRACE_RECORD_NOT_FOUND"
+REASON_TRACE_AMBIGUOUS = "TRACE_AMBIGUOUS_MATCH"
 
 #: 外部引用校验原因码。
 REASON_RAW_ROW_KEY_MISSING = "RAW_ROW_KEY_MISSING"
@@ -127,9 +131,12 @@ class RowMappingResult:
     incomparable_rows: int = 0
     missing_rows: int = 0
     duplicate_rows: int = 0
+    expected_duplicate_rows: int = 0
     unmapped_rows: int = 0
     missing_partitions: tuple[str, ...] = ()
     missing_row_refs: tuple[RawRowRef, ...] = ()
+    expected_duplicate_keys: tuple[tuple[str, str], ...] = ()
+    expected_duplicate_row_refs: tuple[RawRowRef, ...] = ()
     rows: tuple[RowMappingEntry, ...] = ()
     unmapped_records: tuple[RowEvidenceRecord, ...] = ()
     observed_records: tuple[RowEvidenceRecord, ...] = ()
@@ -149,6 +156,7 @@ class UnmappedTrace:
     record: RowEvidenceRecord | None = None
     reason: str | None = None
     matched_count: int = 0
+    candidates: tuple[RowEvidenceRecord, ...] = ()
 
     @property
     def found(self) -> bool:
@@ -199,6 +207,20 @@ def _record_sort_key(record: RowEvidenceRecord) -> tuple[str, str, str, str, str
         record.source_ref or "",
         record.candidate_ref or "",
         record.status,
+    )
+
+
+def _raw_row_sort_key(row: RawRowRef) -> tuple[str, ...]:
+    """预期输入行稳定排序键（确定性输出，含重复输入项）。"""
+    return (
+        row.partition,
+        row.row_key,
+        row.source_ref or "",
+        row.record_ref or "",
+        row.structure_version or "",
+        row.identity_rule_version or "",
+        row.expected_metric or "",
+        row.metric_name or "",
     )
 
 
@@ -261,6 +283,9 @@ def reconcile_row_mapping(
     - 每条预期输入行恰好一个处理状态：无观测为 ``missing``，多条观测为
       ``duplicate``，单条观测沿用其状态（``processed`` / ``identity_pending``
       / ``failed`` / ``incomparable`` 等）；
+    - 同一 ``(partition, row_key)`` 在预期输入中出现多次时，**不静默折叠**：
+      每个重复输入项各保留一条独立结果并标记为 ``expected_duplicate``，
+      同时列出重复键与涉及输入项，整体标记为不可完成的对账；
     - 漏行与重复独立计数，绝不互抵；
     - 预期外行键记为未映射记录，保留原始定位；
     - ``expected_total is None`` 时 ``total_unknown=True``，不得宣称完整；
@@ -268,14 +293,20 @@ def reconcile_row_mapping(
     """
     reasons: list[str] = []
 
-    expected_by_key: dict[tuple[str, str], RawRowRef] = {}
-    expected_duplicate_keys = 0
+    expected_by_key: dict[tuple[str, str], list[RawRowRef]] = {}
     for row in expected_rows:
-        key = (row.partition, row.row_key)
-        if key in expected_by_key:
-            expected_duplicate_keys += 1
-            continue
-        expected_by_key[key] = row
+        expected_by_key.setdefault((row.partition, row.row_key), []).append(row)
+
+    expected_duplicate_keys = tuple(
+        sorted(key for key, rows in expected_by_key.items() if len(rows) > 1)
+    )
+    expected_duplicate_row_refs = tuple(
+        sorted(
+            (row for key in expected_duplicate_keys for row in expected_by_key[key]),
+            key=_raw_row_sort_key,
+        )
+    )
+    expected_duplicate_rows = len(expected_duplicate_row_refs)
     if expected_duplicate_keys:
         reasons.append(REASON_EXPECTED_DUPLICATE_ROWS)
 
@@ -299,9 +330,26 @@ def reconcile_row_mapping(
     unprocessed_rows = 0
 
     for key in sorted_expected_keys:
-        expected_row = expected_by_key[key]
+        expected_group = expected_by_key[key]
         records = sorted(observed_by_key.get(key, ()), key=_record_sort_key)
 
+        if len(expected_group) > 1:
+            # 预期输入行重复：每个输入项各生成一条独立的 expected_duplicate 结果，
+            # 不折叠、不参与缺失/重复观测计数，也不宣称完整。
+            for expected_row in sorted(expected_group, key=_raw_row_sort_key):
+                entries.append(
+                    RowMappingEntry(
+                        raw_row=expected_row,
+                        status=ROW_EXPECTED_DUPLICATE,
+                        observed_count=len(records),
+                        candidate_refs=_distinct_sorted([record.candidate_ref for record in records]),
+                        source_refs=_distinct_sorted([record.source_ref for record in records]),
+                        record_refs=_distinct_sorted([record.record_ref for record in records]),
+                    )
+                )
+            continue
+
+        expected_row = expected_group[0]
         if not records:
             status = ROW_MISSING
             missing_rows += 1
@@ -337,6 +385,8 @@ def reconcile_row_mapping(
                 record_refs=_distinct_sorted([record.record_ref for record in records]),
             )
         )
+
+    entries.sort(key=lambda entry: _raw_row_sort_key(entry.raw_row))
 
     unmapped_records = tuple(
         sorted(
@@ -384,6 +434,7 @@ def reconcile_row_mapping(
         not partial
         and not total_unknown
         and expected_total == len(expected_rows)
+        and expected_duplicate_rows == 0
         and missing_rows == 0
         and duplicate_rows == 0
         and unmapped_rows == 0
@@ -403,9 +454,12 @@ def reconcile_row_mapping(
         incomparable_rows=incomparable_rows,
         missing_rows=missing_rows,
         duplicate_rows=duplicate_rows,
+        expected_duplicate_rows=expected_duplicate_rows,
         unmapped_rows=unmapped_rows,
         missing_partitions=missing_partitions,
         missing_row_refs=tuple(sorted(missing_row_refs, key=lambda row: (row.partition, row.row_key))),
+        expected_duplicate_keys=expected_duplicate_keys,
+        expected_duplicate_row_refs=expected_duplicate_row_refs,
         rows=tuple(entries),
         unmapped_records=unmapped_records,
         observed_records=tuple(sorted(observed_records, key=_record_sort_key)),
@@ -423,16 +477,23 @@ def trace_unmapped_record(
     *,
     record_ref: str | None = None,
     row_key: str | None = None,
+    partition: str | None = None,
 ) -> UnmappedTrace:
     """给定未映射/异常记录，追回其完整 ``RawRowRef``。
 
     优先匹配未映射记录；未命中时再在所有观测记录中查找（用于映射失败的
-    预期行）。找不到时返回空 ``raw_row`` 并给出原因码。
+    预期行）。仅按 ``row_key`` 查询时不会在多条匹配中任选第一条：一旦命中
+    多条（例如跨分区同 ``row_key``），返回明确歧义失败结果（``found=False``、
+    ``reason``、``matched_count`` 与 ``candidates``），不给出确定单条结果；
+    提供 ``partition`` 可精确限定查询范围。找不到时返回空 ``raw_row`` 并给出
+    原因码。
     """
     if record_ref is None and row_key is None:
         return UnmappedTrace(reason=REASON_TRACE_QUERY_REQUIRED)
 
     def matches(record: RowEvidenceRecord) -> bool:
+        if partition is not None and record.partition != partition:
+            return False
         if record_ref is not None and record.record_ref != record_ref:
             return False
         if row_key is not None and record.row_key != row_key:
@@ -450,6 +511,14 @@ def trace_unmapped_record(
     candidates = unmatched_matches or all_matches
     if not candidates:
         return UnmappedTrace(reason=REASON_TRACE_RECORD_NOT_FOUND)
+
+    ambiguous_matches = unmatched_matches if len(unmatched_matches) > 1 else all_matches
+    if len(unmatched_matches) > 1 or len(all_matches) > 1:
+        return UnmappedTrace(
+            reason=REASON_TRACE_AMBIGUOUS,
+            matched_count=len(ambiguous_matches),
+            candidates=tuple(ambiguous_matches),
+        )
 
     record = candidates[0]
     expected_lookup = {(entry.raw_row.partition, entry.raw_row.row_key): entry.raw_row for entry in result.rows}
@@ -471,8 +540,8 @@ def validate_external_row_reference(
     """校验外部已回填数据的行/Artifact/Task 引用。
 
     只校验引用存在与版本、身份一致，**不虚构 Task**：外部导入允许
-    ``task_ref is None``，但必须保留 ``batch_ref`` 与 ``source_ref``；
-    非外部来源缺少 ``task_ref`` 直接拒绝。
+    ``task_ref is None``，但无论是否提供 ``task_ref``，都必须保留
+    ``batch_ref`` 与 ``source_ref``；非外部来源缺少 ``task_ref`` 直接拒绝。
     """
     reasons: list[str] = []
 
@@ -519,13 +588,13 @@ def validate_external_row_reference(
     if task_ref:
         if task_ref not in task_set:
             reasons.append(REASON_TASK_REF_NOT_FOUND)
-    elif external:
+    elif not external:
+        reasons.append(REASON_TASK_REF_MISSING)
+    if external:
         if not batch_ref:
             reasons.append(REASON_BATCH_REF_MISSING)
         if not source_ref:
             reasons.append(REASON_SOURCE_REF_MISSING)
-    else:
-        reasons.append(REASON_TASK_REF_MISSING)
 
     return ExternalReferenceValidation(
         valid=not reasons,

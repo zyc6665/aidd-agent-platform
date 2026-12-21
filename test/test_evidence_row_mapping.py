@@ -12,6 +12,7 @@ from app.services.evidence.row_mapping import (
     REASON_ARTIFACT_REF_MISSING,
     REASON_ARTIFACT_REF_NOT_FOUND,
     REASON_BATCH_REF_MISSING,
+    REASON_EXPECTED_DUPLICATE_ROWS,
     REASON_FAILED_ROWS,
     REASON_IDENTITY_PENDING_ROWS,
     REASON_IDENTITY_RULE_VERSION_MISMATCH,
@@ -23,9 +24,11 @@ from app.services.evidence.row_mapping import (
     REASON_TASK_REF_MISSING,
     REASON_TASK_REF_NOT_FOUND,
     REASON_TOTAL_MISMATCH,
+    REASON_TRACE_AMBIGUOUS,
     REASON_TRACE_QUERY_REQUIRED,
     REASON_TRACE_RECORD_NOT_FOUND,
     REASON_UNMAPPED_ROWS,
+    ROW_EXPECTED_DUPLICATE,
     ExternalRowReference,
     RawRowRef,
     RowEvidenceRecord,
@@ -595,6 +598,227 @@ def test_reconcile_is_deterministic():
     keys = [(entry.raw_row.partition, entry.raw_row.row_key) for entry in first.rows]
     assert keys == sorted(keys)
     assert keys == [("a1", "L1"), ("a2", "L1"), ("a2", "L2")]
+
+
+def test_expected_duplicate_rows_keep_independent_entries_and_block_full_scan():
+    row_a = _raw("a1", 1, source_ref="src-a", record_ref="a1:r1-a")
+    row_b = _raw("a1", 1, source_ref="src-b", record_ref="a1:r1-b")
+    row_c = _raw("a1", 2)
+    expected = [row_a, row_b, row_c]
+    observed = [_obs(row_a), _obs(row_c)]
+
+    result = reconcile_row_mapping(
+        expected,
+        observed,
+        expected_partitions=("a1",),
+        expected_total=3,
+    )
+
+    assert result.input_rows == 3
+    assert len(result.rows) == 3
+    assert result.expected_duplicate_rows == 2
+    assert result.expected_duplicate_keys == (("a1", "L1"),)
+    assert {ref.record_ref for ref in result.expected_duplicate_row_refs} == {
+        "a1:r1-a",
+        "a1:r1-b",
+    }
+    duplicate_entries = [entry for entry in result.rows if entry.raw_row.row_key == "L1"]
+    assert len(duplicate_entries) == 2
+    assert all(entry.status == ROW_EXPECTED_DUPLICATE for entry in duplicate_entries)
+    assert {entry.raw_row.record_ref for entry in duplicate_entries} == {
+        "a1:r1-a",
+        "a1:r1-b",
+    }
+    assert all(entry.observed_count == 1 for entry in duplicate_entries)
+    assert all(entry.record_refs == ("a1:r1-a",) for entry in duplicate_entries)
+
+    unique_entry = next(entry for entry in result.rows if entry.raw_row.row_key == "L2")
+    assert unique_entry.status == ROW_PROCESSED
+    assert result.processed_rows == 1
+    assert result.missing_rows == 0
+    assert result.duplicate_rows == 0
+    assert result.partial is True
+    assert result.can_claim_full_scan is False
+    assert REASON_EXPECTED_DUPLICATE_ROWS in result.reasons
+    # 每条预期输入行恰好一个处理状态，摘要与行清单自洽。
+    assert (
+        result.processed_rows
+        + result.failed_rows
+        + result.incomparable_rows
+        + result.identity_pending_rows
+        + result.missing_rows
+        + result.duplicate_rows
+        + result.expected_duplicate_rows
+    ) == result.input_rows == len(result.rows)
+
+
+def test_trace_row_key_across_partitions_reports_ambiguity():
+    row_a1 = _raw("a1", 1)
+    row_a2 = _raw("a2", 1)
+    expected = [row_a1, row_a2]
+    observed = [
+        _obs(row_a1),
+        _obs(row_a2),
+        RowEvidenceRecord(
+            partition="a1",
+            row_key="X1",
+            candidate_ref="cand-a1",
+            source_ref="src-a1",
+            record_ref="rec-a1",
+            status=ROW_FAILED,
+        ),
+        RowEvidenceRecord(
+            partition="a2",
+            row_key="X1",
+            candidate_ref="cand-a2",
+            source_ref="src-a2",
+            record_ref="rec-a2",
+            status=ROW_FAILED,
+        ),
+    ]
+
+    result = reconcile_row_mapping(
+        expected,
+        observed,
+        expected_partitions=("a1", "a2"),
+        expected_total=2,
+    )
+
+    ambiguous = trace_unmapped_record(result, row_key="X1")
+    assert ambiguous.found is False
+    assert ambiguous.raw_row is None
+    assert ambiguous.record is None
+    assert ambiguous.reason == REASON_TRACE_AMBIGUOUS
+    assert ambiguous.matched_count == 2
+    assert {record.partition for record in ambiguous.candidates} == {"a1", "a2"}
+
+    ambiguous_expected = trace_unmapped_record(result, row_key="L1")
+    assert ambiguous_expected.found is False
+    assert ambiguous_expected.raw_row is None
+    assert ambiguous_expected.reason == REASON_TRACE_AMBIGUOUS
+    assert ambiguous_expected.matched_count == 2
+
+    scoped_a1 = trace_unmapped_record(result, row_key="X1", partition="a1")
+    assert scoped_a1.found is True
+    assert scoped_a1.reason is None
+    assert scoped_a1.raw_row is not None
+    assert scoped_a1.raw_row.partition == "a1"
+    assert scoped_a1.raw_row.record_ref == "rec-a1"
+
+    scoped_l1_a2 = trace_unmapped_record(result, row_key="L1", partition="a2")
+    assert scoped_l1_a2.found is True
+    assert scoped_l1_a2.raw_row is not None
+    assert scoped_l1_a2.raw_row.partition == "a2"
+    assert scoped_l1_a2.raw_row.record_ref == "a2:r1"
+
+    by_ref = trace_unmapped_record(result, record_ref="rec-a2")
+    assert by_ref.found is True
+    assert by_ref.raw_row is not None
+    assert by_ref.raw_row.partition == "a2"
+    assert by_ref.raw_row.record_ref == "rec-a2"
+
+
+def test_external_reference_requires_batch_and_source_even_with_task_ref():
+    known = [
+        RawRowRef(
+            partition="a1",
+            row_key="L1",
+            source_ref="src-1",
+            record_ref="a1:r1",
+            structure_version="sv-1",
+            identity_rule_version="ir-1",
+        )
+    ]
+    artifact_refs = ("art-1",)
+    task_refs = ("task-1",)
+
+    missing_batch = ExternalRowReference(
+        partition="a1",
+        row_key="L1",
+        source_ref="src-1",
+        record_ref="a1:r1",
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+        artifact_ref="art-1",
+        task_ref="task-1",
+        batch_ref=None,
+        external=True,
+    )
+    missing_batch_result = validate_external_row_reference(
+        missing_batch,
+        known_raw_rows=known,
+        artifact_refs=artifact_refs,
+        task_refs=task_refs,
+    )
+    assert missing_batch_result.valid is False
+    assert REASON_BATCH_REF_MISSING in missing_batch_result.reasons
+
+    missing_source = ExternalRowReference(
+        partition="a1",
+        row_key="L1",
+        source_ref=None,
+        record_ref="a1:r1",
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+        artifact_ref="art-1",
+        task_ref="task-1",
+        batch_ref="batch-7",
+        external=True,
+    )
+    missing_source_result = validate_external_row_reference(
+        missing_source,
+        known_raw_rows=known,
+        artifact_refs=artifact_refs,
+        task_refs=task_refs,
+    )
+    assert missing_source_result.valid is False
+    assert REASON_SOURCE_REF_MISSING in missing_source_result.reasons
+
+    complete = ExternalRowReference(
+        partition="a1",
+        row_key="L1",
+        source_ref="src-1",
+        record_ref="a1:r1",
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+        artifact_ref="art-1",
+        task_ref="task-1",
+        batch_ref="batch-7",
+        external=True,
+    )
+    complete_result = validate_external_row_reference(
+        complete,
+        known_raw_rows=known,
+        artifact_refs=artifact_refs,
+        task_refs=task_refs,
+    )
+    assert complete_result.valid is True
+    assert complete_result.reasons == ()
+    assert complete_result.external is True
+    assert complete_result.batch_ref == "batch-7"
+    assert complete_result.task_ref == "task-1"
+    assert complete_result.raw_row == known[0]
+
+    unknown_task = ExternalRowReference(
+        partition="a1",
+        row_key="L1",
+        source_ref="src-1",
+        record_ref="a1:r1",
+        structure_version="sv-1",
+        identity_rule_version="ir-1",
+        artifact_ref="art-1",
+        task_ref="task-404",
+        batch_ref="batch-7",
+        external=True,
+    )
+    unknown_task_result = validate_external_row_reference(
+        unknown_task,
+        known_raw_rows=known,
+        artifact_refs=artifact_refs,
+        task_refs=task_refs,
+    )
+    assert unknown_task_result.valid is False
+    assert REASON_TASK_REF_NOT_FOUND in unknown_task_result.reasons
 
 
 def test_full_scan_supports_5001_rows_without_truncation():
