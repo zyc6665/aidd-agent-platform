@@ -1,0 +1,290 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "const": "Delegation@2"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "campaign_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "cycle": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "branch_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "control_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "parent_turn": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "target_thread": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "role": {
+      "enum": [
+        "reviewer",
+        "analyst",
+        "context",
+        "designer",
+        "route.screen",
+        "route.denovo",
+        "route.optimize"
+      ]
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "input_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "allowed_actions": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "read",
+          "report",
+          "inspect",
+          "propose"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "grant_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "scope_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "role_version": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "deadline": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "deliverable": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    }
+  },
+  "required": [
+    "kind",
+    "task_id",
+    "campaign_id",
+    "revision",
+    "cycle",
+    "branch_id",
+    "control_epoch",
+    "parent_turn",
+    "target_thread",
+    "role",
+    "question",
+    "input_refs",
+    "allowed_actions",
+    "grant_ref",
+    "scope_ref",
+    "role_version",
+    "deadline",
+    "deliverable"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "role": {
+          "const": "reviewer"
+        },
+        "deliverable": {
+          "const": "ReviewReport@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "analyst"
+        },
+        "deliverable": {
+          "const": "AnalysisReport@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "context"
+        },
+        "deliverable": {
+          "const": "FactSet@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "designer"
+        },
+        "deliverable": {
+          "const": "ExperimentProposal@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "route.screen"
+        },
+        "deliverable": {
+          "const": "ExperimentProposal@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "route.denovo"
+        },
+        "deliverable": {
+          "const": "ExperimentProposal@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    {
+      "properties": {
+        "role": {
+          "const": "route.optimize"
+        },
+        "deliverable": {
+          "const": "ExperimentProposal@1"
+        },
+        "allowed_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "report",
+              "inspect",
+              "propose"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    }
+  ]
+}

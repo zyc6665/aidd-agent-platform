@@ -1,0 +1,237 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "const": "FeedbackEnvelope@1"
+    },
+    "op": {
+      "enum": [
+        "record",
+        "correct",
+        "withdraw"
+      ]
+    },
+    "source_system": {
+      "const": "SIMULATOR"
+    },
+    "project_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "record_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "previous_event_id": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "measurement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "const": "MeasurementReturned@1"
+            },
+            "source_system": {
+              "type": "string",
+              "minLength": 1
+            },
+            "event_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "project_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "handoff_line_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sample_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "batch_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "structure_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target_context": {
+              "type": "string",
+              "minLength": 1
+            },
+            "endpoint": {
+              "type": "string",
+              "minLength": 1
+            },
+            "protocol_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "number"
+            },
+            "unit": {
+              "type": "string",
+              "minLength": 1
+            },
+            "relation": {
+              "enum": [
+                "=",
+                "<",
+                ">",
+                "<=",
+                ">="
+              ]
+            },
+            "replicate": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "qc": {
+              "enum": [
+                "PASS",
+                "FAIL",
+                "PENDING"
+              ]
+            },
+            "measured_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "source_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "schema",
+            "source_system",
+            "event_id",
+            "revision",
+            "project_id",
+            "handoff_line_id",
+            "sample_id",
+            "batch_id",
+            "structure_version",
+            "target_context",
+            "endpoint",
+            "protocol_version",
+            "value",
+            "unit",
+            "relation",
+            "replicate",
+            "qc",
+            "measured_at",
+            "source_sha256"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "kind",
+    "op",
+    "source_system",
+    "project_id",
+    "record_id",
+    "event_id",
+    "revision",
+    "previous_event_id",
+    "reason",
+    "measurement"
+  ],
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "op": {
+          "const": "record"
+        },
+        "revision": {
+          "const": 1
+        },
+        "previous_event_id": {
+          "type": "null"
+        },
+        "measurement": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {
+          "const": "correct"
+        },
+        "revision": {
+          "minimum": 2
+        },
+        "previous_event_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "measurement": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "properties": {
+        "op": {
+          "const": "withdraw"
+        },
+        "revision": {
+          "minimum": 2
+        },
+        "previous_event_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "measurement": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}

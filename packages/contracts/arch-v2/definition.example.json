@@ -1,0 +1,10 @@
+{
+  "definition_ref": "history-review@1",
+  "name": "历史证据核查专家",
+  "instructions": "仅核查获准来源的版本、可比性和缺口，保留引用，不调整原始记录。",
+  "base_role": "reviewer",
+  "output": "ReviewReport@1",
+  "skills": [
+    "evidence-compare@1"
+  ]
+}

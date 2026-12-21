@@ -1,5 +1,4 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:aidd:pocket2mol-pocket-ligand-generation:parameters:v2",
   "title": "Pocket2Mol standard adapter parameters",
   "type": "object",

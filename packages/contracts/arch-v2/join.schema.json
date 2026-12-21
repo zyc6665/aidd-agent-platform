@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "definition_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "branch_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "mode": {
+      "enum": [
+        "consult",
+        "contribute",
+        "required_review"
+      ]
+    },
+    "input_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "expected_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expected_roster_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "units": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "definition_ref",
+    "question",
+    "branch_id",
+    "mode",
+    "input_refs",
+    "expected_revision",
+    "expected_roster_version",
+    "units"
+  ],
+  "additionalProperties": false
+}

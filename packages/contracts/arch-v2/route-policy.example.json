@@ -1,0 +1,12 @@
+{
+  "mode": "internal_only",
+  "external": false,
+  "allowed": [
+    "Local1"
+  ],
+  "preferred": "Local1",
+  "outbound_classes": [],
+  "currency": "CNY",
+  "limit_minor": 5000,
+  "grant_ref": "grant1"
+}

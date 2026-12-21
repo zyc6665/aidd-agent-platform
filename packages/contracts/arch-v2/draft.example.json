@@ -1,0 +1,68 @@
+{
+  "schema": "CandidateHandoffDraft@1",
+  "state": "DRAFT",
+  "project_id": "DEMO",
+  "project_map_ref": "local:DEMO",
+  "campaign_id": "C1",
+  "cycle": 1,
+  "recommendation_revision": 3,
+  "created_at": "2026-12-17T10:00:00+08:00",
+  "items": [
+    {
+      "line_id": "demo.C1.v3.01",
+      "candidate_id": "L5001",
+      "structure_version": "L5001.form1",
+      "routes": [
+        "screen"
+      ],
+      "group": "core",
+      "rank": 1,
+      "evidence_refs": [
+        "a1:r5001"
+      ],
+      "rationale": "X 优先，已有参照系列。",
+      "question": "是否支持当前基线判断？",
+      "limitations": "虚构指标，仅用于接口演示。"
+    },
+    {
+      "line_id": "demo.C1.v3.02",
+      "candidate_id": "D1",
+      "structure_version": "D1.form1",
+      "routes": [
+        "denovo"
+      ],
+      "group": "explore",
+      "rank": 2,
+      "evidence_refs": [
+        "a3:r1"
+      ],
+      "rationale": "覆盖系列 B。",
+      "question": "是否值得保留独立系列？",
+      "limitations": "X 靠近虚构门槛。"
+    },
+    {
+      "line_id": "demo.C1.v3.03",
+      "candidate_id": "O1",
+      "structure_version": "O1.form1",
+      "routes": [
+        "optimize"
+      ],
+      "parent_ids": [
+        "L5001"
+      ],
+      "group": "alternate",
+      "rank": 3,
+      "evidence_refs": [
+        "a2:r1",
+        "a1:r5001"
+      ],
+      "rationale": "若 Y 优先，替代母体。",
+      "question": "Y 的增益能否抵消 X 的下降？",
+      "limitations": "同一系列名额有限。",
+      "replaces": [
+        "L5001"
+      ]
+    }
+  ],
+  "payload_sha256": "e415aca5c4f76269b3d504e4052ee38ccba63b4d2b536b7c1185b953c45558d2"
+}

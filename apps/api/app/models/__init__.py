@@ -37,6 +37,7 @@ from app.models.compounds import (
 )
 from app.models.traceability import AuditLog, TaskInputSnapshot
 from app.models.decisions import DecisionItem, DecisionRecord
+from app.models.campaigns import Campaign, CampaignGrant, CampaignRevision, ResearchBranch
 from app.models.uploads import DataFile, Dataset, UploadPart, UploadSession
 from app.models.idempotency import IdempotencyKey
 from app.models.versions import DataVersion
@@ -78,4 +79,5 @@ __all__ = [
     "ProjectDataGrant", "CompoundProjectRef",
     "PredictionResult",
     "ActivityRecord", "ImportBatch", "ImportError",
+    "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
 ]

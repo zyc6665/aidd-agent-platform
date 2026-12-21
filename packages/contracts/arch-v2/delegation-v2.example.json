@@ -1,0 +1,26 @@
+{
+  "kind": "Delegation@2",
+  "task_id": "D-review",
+  "campaign_id": "C1",
+  "revision": 2,
+  "cycle": 1,
+  "branch_id": "review",
+  "control_epoch": 4,
+  "parent_turn": "T1",
+  "target_thread": "TH-R",
+  "role": "reviewer",
+  "question": "哪些入选理由无法回到本轮证据？",
+  "input_refs": [
+    "evidence:E1",
+    "policy:P2"
+  ],
+  "allowed_actions": [
+    "read",
+    "report"
+  ],
+  "grant_ref": "G1",
+  "scope_ref": "scope:review",
+  "role_version": "r3",
+  "deadline": "2027-01-20T08:00:00Z",
+  "deliverable": "ReviewReport@1"
+}

@@ -1,0 +1,13 @@
+{
+  "definition_ref": "history-review@1",
+  "question": "核对证据版本和可比性，不提交计算",
+  "branch_id": "screen",
+  "mode": "consult",
+  "input_refs": [
+    "evidence:E1",
+    "policy:P2"
+  ],
+  "expected_revision": 2,
+  "expected_roster_version": 0,
+  "units": 2
+}

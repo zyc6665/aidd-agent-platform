@@ -1,0 +1,102 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "const": "ReviewReport@1"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "control_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "recommendation_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "evidence_snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "subject_ref": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "category": {
+            "enum": [
+              "missing",
+              "incomparable",
+              "conflict",
+              "hard_rule"
+            ]
+          },
+          "blocking_scope": {
+            "enum": [
+              "item",
+              "branch",
+              "campaign"
+            ]
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "resolve_by": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "required": [
+          "subject_ref",
+          "category",
+          "blocking_scope",
+          "evidence_refs",
+          "resolve_by"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "checked_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "kind",
+    "task_id",
+    "revision",
+    "control_epoch",
+    "recommendation_version",
+    "evidence_snapshot_id",
+    "issues",
+    "checked_refs"
+  ],
+  "additionalProperties": false
+}

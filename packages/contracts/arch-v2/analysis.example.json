@@ -1,0 +1,30 @@
+{
+  "kind": "AnalysisSpec@1",
+  "campaign_id": "C1",
+  "revision": 2,
+  "branch_id": "analysis",
+  "grant_ref": "G1",
+  "input_refs": [
+    "evidence:E1"
+  ],
+  "code_ref": "demo:code1",
+  "code_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+  "image_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+  "entrypoint_id": "sensitivity-demo",
+  "cpu_seconds": 30,
+  "memory_mib": 512,
+  "wall_seconds": 60,
+  "output_mib": 5,
+  "pids": 16,
+  "network": "none",
+  "input_mode": "read_only",
+  "output_slot": "summary",
+  "output_schema_ref": "demo:summary",
+  "checks": [
+    "at-0.7",
+    "at-0.8",
+    "at-0.9"
+  ],
+  "purpose": "只解释偏好敏感性，禁止修改原建议",
+  "parent_analysis_ref": null
+}

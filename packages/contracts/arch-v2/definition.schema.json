@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "properties": {
+    "definition_ref": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "instructions": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "base_role": {
+      "const": "reviewer"
+    },
+    "output": {
+      "const": "ReviewReport@1"
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "definition_ref",
+    "name",
+    "instructions",
+    "base_role",
+    "output",
+    "skills"
+  ],
+  "additionalProperties": false
+}

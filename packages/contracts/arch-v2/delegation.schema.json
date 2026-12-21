@@ -1,0 +1,91 @@
+{
+  "type": "object",
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "campaign_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "role": {
+      "enum": [
+        "route.optimize",
+        "route.screen",
+        "route.denovo"
+      ]
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "allowed_actions": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "read_evidence",
+          "inspect_tool_schema",
+          "propose_experiment"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "tool_calls",
+        "seconds"
+      ],
+      "additionalProperties": false
+    },
+    "deliverable": {
+      "const": "ExperimentProposal@1"
+    },
+    "stop_if": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "task_id",
+    "campaign_revision",
+    "role",
+    "question",
+    "inputs",
+    "allowed_actions",
+    "limits",
+    "deliverable",
+    "stop_if"
+  ],
+  "additionalProperties": false
+}
