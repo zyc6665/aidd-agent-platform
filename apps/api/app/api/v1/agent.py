@@ -271,6 +271,20 @@ def _serialize_session(
     return data
 
 
+def _is_research_session(session_row: AgentSession | None) -> bool:
+    """判断会话是否为研究任务模式（Campaign）主线程。
+
+    研究线程复用 ``agent_sessions`` 表，但属于 Campaign 域；旧快捷会话接口
+    必须把它视为不存在，避免两个入口互相读写同一线程。
+    """
+    if session_row is None:
+        return False
+    if str(session_row.status) == "research":
+        return True
+    state = session_row.state or {}
+    return bool(state.get("research_mode"))
+
+
 async def _load_session(
     db: AsyncSession,
     session_id: str,
@@ -279,7 +293,7 @@ async def _load_session(
     allowed_roles: set[str] | None = None,
 ) -> AgentSession:
     session_row = await db.get(AgentSession, session_id)
-    if session_row is None:
+    if session_row is None or _is_research_session(session_row):
         raise HTTPException(status_code=404, detail="会话不存在")
     await require_project_role(
         db,
@@ -313,7 +327,7 @@ async def _load_session_locked(
 ) -> AgentSession:
     """行锁加载会话，并完成项目角色校验；所有写路径都必须走这里。"""
     session_row = await _lock_session_row(db, session_id)
-    if session_row is None:
+    if session_row is None or _is_research_session(session_row):
         raise HTTPException(status_code=404, detail="会话不存在")
     await require_project_role(
         db,
@@ -858,10 +872,16 @@ async def list_sessions(
             )
         )
         query = select(AgentSession).where(AgentSession.project_id.in_(member_projects))
-    query = query.order_by(AgentSession.updated_at.desc()).limit(max(1, min(page_size, 50)))
+    query = (
+        query.where(AgentSession.status != "research")
+        .order_by(AgentSession.updated_at.desc())
+        .limit(max(1, min(page_size, 50)))
+    )
     rows = (await db.execute(query)).scalars().all()
     items = []
     for row in rows:
+        if _is_research_session(row):
+            continue
         normalized = plan_mod.normalize_session_state(row.state or {}, row.status)
         steps = normalized.get("steps") or []
         done = sum(1 for step in steps if step.get("status") == "success")

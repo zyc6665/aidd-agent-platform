@@ -1,7 +1,7 @@
 # apps/api/app/api/v1/__init__.py
 """API v1模块"""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from app.api.v1 import (
     activities,
     admin_audit,
@@ -36,7 +36,10 @@ from app.api.v1 import (
     project_data_grants,
     project_quotas,
     uploads,
+    campaigns,
 )
+
+from app.feature_flags import require_feature_flag
 
 api_router = APIRouter()
 
@@ -110,3 +113,10 @@ api_router.include_router(
 )
 # 智能体工作台：编排层，仅复用既有工具任务，不新增执行器。
 api_router.include_router(agent.router, prefix="/agent", tags=["智能体"])
+# 研究任务模式（Campaign，DEV01）：独立开关控制整组路由，关闭时 404；
+# 路由自身已写全路径（无额外 prefix），不影响既有快捷会话接口。
+api_router.include_router(
+    campaigns.router,
+    tags=["研究任务"],
+    dependencies=[Depends(require_feature_flag("AIDD_RESEARCH_MODE_ENABLED"))],
+)

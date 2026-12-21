@@ -126,7 +126,14 @@ class TestAiddFeatureFlags:
         assert flags["TOOL_PACKAGE_V1_ENABLED"]["enabled"] is True
         assert flags["LEGACY_AIDD_API_ENABLED"]["enabled"] is False
         assert flags["LEGACY_AIDD_API_ENABLED"]["rollout"]["scope"] == "closed"
-        assert {item["source"] for item in flags.values()} == {"default"}
+        # 研究模式独立开关默认关闭（开发环境也不自动开启），且以显式默认值配置。
+        assert flags["AIDD_RESEARCH_MODE_ENABLED"]["enabled"] is False
+        assert flags["AIDD_RESEARCH_MODE_ENABLED"]["source"] == "configured"
+        assert {
+            item["source"]
+            for key, item in flags.items()
+            if key != "AIDD_RESEARCH_MODE_ENABLED"
+        } == {"default"}
 
     def test_production_feature_flags_default_closed_until_release_enablement(self):
         """生产环境默认关闭新入口，发布时必须显式打开。"""

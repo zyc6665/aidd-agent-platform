@@ -1,32 +1,50 @@
-"""Research Campaign v2.0 HTTP 接口骨架（Wave 1）。
+"""Research Campaign v2.0 HTTP 接口（Wave 1 + DEV01）。
 
-对齐设计 §7.2 的 A 阶段接口主干。当前全部端点仅返回 501 占位，真实实现与
-鉴权/项目成员校验/信封封装在后续 Wave 补齐；路由**不在** ``api/v1/__init__.py``
-中注册，接入需单独变更。
+对齐设计 §7.2 的 A 阶段接口主干：``POST /projects/{p}/campaigns`` 与
+``GET /projects/{p}/agent-definitions`` 已按契约实现（DEV01），其余端点仍返回
+501 占位，真实实现与鉴权/项目成员校验在后续 Wave 补齐。路由**不在**
+``api/v1/campaigns.py`` 内挂 feature flag，而是在 ``api/v1/__init__.py`` 注册时
+统一用 ``AIDD_RESEARCH_MODE_ENABLED`` 包裹（关闭时整组研究路由 404）。
 
-约定：所有 POST 携带 ``X-Idempotency-Key`` 请求头（由中间件/服务层处理），
-写请求体携带 ``expected_revision``；路径参数 ``p/c/t/b/j/v`` 分别为项目、
-Campaign、线程、分支、作业与建议版本引用。
+约定：所有 POST 携带 ``X-Idempotency-Key`` 请求头（创建端点强制必填并由
+``idempotent_route`` 提供请求级幂等）；写请求体携带 ``expected_revision``；
+路径参数 ``p/c/t/b/j/v`` 分别为项目、Campaign、线程、分支、作业与建议版本引用。
 """
 
 from __future__ import annotations
 
 from typing import NoReturn
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.dependencies import get_current_user
+from app.common.responses import success_response
+from app.database.session import get_db
+from app.middleware.idempotency import idempotent_route
+from app.models.users import User
 from app.schemas.campaigns import (
+    AgentDefinitionsResponse,
     AuthorizeRequest,
     BranchCommandRequest,
     CampaignCreateRequest,
+    CampaignCreateResponse,
     CancelJobRequest,
     HandoffDraftRequest,
     PreviewRequest,
     RevisionRequest,
     ThreadInputRequest,
 )
+from app.schemas.collaboration import ApiEnvelope
+from app.services.campaigns.creation import create_campaign as create_campaign_record
+from app.services.campaigns.definitions import list_agent_definitions
+from app.services.project_access import require_project_role
 
 router = APIRouter()
+
+READ_ROLES = {"viewer", "runner", "editor", "owner"}
+WRITE_ROLES = {"runner", "editor", "owner"}
 
 _SKELETON_DETAIL = "Wave 1 skeleton"
 
@@ -36,13 +54,66 @@ def _not_implemented() -> NoReturn:
     raise HTTPException(status_code=501, detail=_SKELETON_DETAIL)
 
 
-@router.post("/projects/{p}/campaigns", status_code=201)
+@router.post(
+    "/projects/{p}/campaigns",
+    status_code=201,
+    response_model=ApiEnvelope[CampaignCreateResponse],
+)
+@idempotent_route(path_template="/api/v1/projects/{p}/campaigns", resource_type="campaign")
 async def create_campaign(
     p: str,
     payload: CampaignCreateRequest,
+    request: Request,
+    idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """在项目下创建 Campaign、初始 Revision 与主线程。
+
+    ``X-Idempotency-Key`` 必填；同键同文重放返回首响 201 快照，同键异文 409。
+    成功固定返回 HTTP 201 与统一信封（data 含 campaign_id/thread_id/revision）。
+    """
+    await require_project_role(
+        db, project_id=p, user=current_user, allowed_roles=WRITE_ROLES
+    )
+    created = await create_campaign_record(
+        db,
+        project_id=p,
+        actor_id=str(current_user.id),
+        goal=payload.goal,
+        snapshot_ref=payload.snapshot_ref,
+    )
+    # 首响用 JSONResponse 显式带 201：幂等装饰器的快照会记录真实状态码，
+    # 重放时才能还原同一个 201 而不是 200。
+    return JSONResponse(
+        status_code=201,
+        content=success_response(
+            data={
+                "campaign_id": created.campaign_id,
+                "thread_id": created.thread_id,
+                "revision": created.revision,
+            },
+            code=201,
+        ),
+    )
+
+
+@router.get(
+    "/projects/{p}/agent-definitions",
+    response_model=ApiEnvelope[AgentDefinitionsResponse],
+)
+async def get_agent_definitions(
+    p: str,
+    cursor: str = Query(default=None, min_length=1),
+    q: str = Query(default=None, min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
-    """在项目下创建 Campaign、初始 Revision 与主线程。"""
-    _not_implemented()
+    """读取 Phase A 获准的专家目录（支持 ``q`` 过滤与 offset ``cursor`` 分页）。"""
+    await require_project_role(
+        db, project_id=p, user=current_user, allowed_roles=READ_ROLES
+    )
+    return success_response(data=list_agent_definitions(q=q, cursor=cursor))
 
 
 @router.get("/campaigns/{c}")
