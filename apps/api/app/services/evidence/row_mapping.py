@@ -916,7 +916,9 @@ def trace_unmapped_record(
     提供 ``partition`` 可精确限定查询范围。记录自身缺少完整定位
     （至少 ``source_ref`` 与 ``record_ref`` 或等价 ``raw_row``）时返回
     ``TRACE_INCOMPLETE_LOCATION``。预期键重复时仅能按记录定位唯一匹配到
-    对应预期行后才补全，否则不拼接他人版本并返回歧义结果。
+    对应预期行后才补全，否则不拼接他人版本并返回歧义结果；预期键唯一时
+    同样先校验记录与预期行的来源/记录引用/版本定位兼容，兼容才补全缺失
+    字段，不兼容时仅返回观测记录自身定位，不拼接异源版本。
     """
     if record_ref is None and source_ref is None and row_key is None:
         return UnmappedTrace(reason=REASON_TRACE_QUERY_REQUIRED)
@@ -980,7 +982,12 @@ def trace_unmapped_record(
     expected_candidates = expected_by_key.get((effective_partition, effective_row_key), [])
     expected_row: RawRowRef | None = None
     if len(expected_candidates) == 1:
-        expected_row = expected_candidates[0]
+        candidate = expected_candidates[0]
+        # 唯一预期行也必须先验证定位兼容：观测记录的来源/记录引用/版本
+        # 与预期行不一致时，不得把预期行身份/版本拼接到异源观测上，只保留
+        # 观测记录自身定位（expected_row 保持 None）。
+        if _record_matches_expected(record, candidate):
+            expected_row = candidate
     elif len(expected_candidates) > 1:
         matched_expected = [
             candidate

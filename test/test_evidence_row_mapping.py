@@ -1165,6 +1165,103 @@ def test_trace_duplicate_expected_rows_disambiguates_or_reports_ambiguity():
     assert ambiguous.reason == REASON_TRACE_AMBIGUOUS
 
 
+def test_trace_single_expected_row_requires_compatible_location():
+    expected = [_raw("a1", 1, structure_version="sv-exp", identity_rule_version="ir-exp")]
+
+    # 兼容：记录自身定位与预期行一致，但缺版本字段 -> 用预期行补全。
+    compatible = RowEvidenceRecord(
+        partition="a1",
+        row_key="L1",
+        candidate_ref="cand-compat",
+        source_ref="src-a1",
+        record_ref="a1:r1",
+        status=ROW_FAILED,
+    )
+    compatible_result = reconcile_row_mapping(
+        expected,
+        [compatible],
+        expected_partitions=("a1",),
+        expected_total=1,
+    )
+    compatible_trace = trace_unmapped_record(compatible_result, row_key="L1")
+    assert compatible_trace.found is True
+    assert compatible_trace.reason is None
+    assert compatible_trace.raw_row is not None
+    assert compatible_trace.raw_row.source_ref == "src-a1"
+    assert compatible_trace.raw_row.record_ref == "a1:r1"
+    assert compatible_trace.raw_row.structure_version == "sv-exp"
+    assert compatible_trace.raw_row.identity_rule_version == "ir-exp"
+
+    # 不兼容：同 (partition,row_key) 仅一条预期行，但观测来源/记录/版本不一致。
+    for overrides in (
+        {
+            "source_ref": "src-other",
+            "record_ref": "a1:r1",
+            "structure_version": "sv-own",
+            "identity_rule_version": "ir-own",
+        },
+        {
+            "source_ref": "src-a1",
+            "record_ref": "a1:rX",
+            "structure_version": "sv-own",
+            "identity_rule_version": "ir-own",
+        },
+        {
+            "source_ref": "src-a1",
+            "record_ref": "a1:r1",
+            "structure_version": "sv-other",
+            "identity_rule_version": "ir-own",
+        },
+        {
+            "source_ref": "src-a1",
+            "record_ref": "a1:r1",
+            "structure_version": "sv-own",
+            "identity_rule_version": "ir-other",
+        },
+    ):
+        foreign = _obs(expected[0], status=ROW_FAILED, **overrides)
+        result = reconcile_row_mapping(
+            expected,
+            [foreign],
+            expected_partitions=("a1",),
+            expected_total=1,
+        )
+        trace = trace_unmapped_record(result, row_key="L1")
+        assert trace.found is True
+        assert trace.reason is None
+        assert trace.raw_row is not None
+        # 只保留观测记录自身定位，不拼接预期行身份/版本。
+        assert trace.raw_row.source_ref == overrides["source_ref"]
+        assert trace.raw_row.record_ref == overrides["record_ref"]
+        assert trace.raw_row.structure_version == overrides["structure_version"]
+        assert trace.raw_row.identity_rule_version == overrides["identity_rule_version"]
+        assert trace.raw_row.expected_metric is None
+
+    # 不兼容且观测自身缺版本：不得用预期行版本补齐，保持缺失。
+    bare_foreign = RowEvidenceRecord(
+        partition="a1",
+        row_key="L1",
+        candidate_ref="cand-foreign",
+        source_ref="src-other",
+        record_ref="a1:rX",
+        status=ROW_FAILED,
+    )
+    bare_result = reconcile_row_mapping(
+        expected,
+        [bare_foreign],
+        expected_partitions=("a1",),
+        expected_total=1,
+    )
+    bare_trace = trace_unmapped_record(bare_result, row_key="L1")
+    assert bare_trace.found is True
+    assert bare_trace.raw_row is not None
+    assert bare_trace.raw_row.source_ref == "src-other"
+    assert bare_trace.raw_row.record_ref == "a1:rX"
+    assert bare_trace.raw_row.structure_version is None
+    assert bare_trace.raw_row.identity_rule_version is None
+    assert bare_trace.raw_row.expected_metric is None
+
+
 def test_trace_requires_complete_record_location_or_raw_row():
     expected = [_raw("a1", 1)]
     incomplete = RowEvidenceRecord(
