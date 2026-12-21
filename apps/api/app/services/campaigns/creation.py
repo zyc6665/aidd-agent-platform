@@ -50,48 +50,59 @@ async def create_campaign(
 ) -> CreatedCampaign:
     """在同一事务内创建 Campaign、初始 Revision 与主线程并返回引用。
 
-    调用方负责项目成员权限校验与请求级幂等；本函数只做数据写入与提交，
-    任一步失败都会让整个事务回滚（不会留下半个 Campaign）。
+    调用方负责项目成员权限校验与请求级幂等；本函数**只 flush 不 commit**：
+    业务三件套必须与路由层幂等快照（``complete_request``）在同一次提交中落库，
+    避免出现「业务已持久化但幂等键仍 IN_PROGRESS」的半成品状态。请求结束时
+    ``get_db`` 的收尾 commit 也会兜底持久化（幂等关闭或未走装饰器时）。
+
+    写入序列任一步失败都会先 ``rollback`` 再抛出，丢弃本次未提交的全部业务写入；
+    随后由外层幂等装饰器释放预占的 IN_PROGRESS 键，同一个键可以安全重试。
     """
-    campaign = Campaign(
-        project_id=project_id,
-        owner_id=actor_id,
-        status=INITIAL_CAMPAIGN_STATUS,
-        current_revision=1,
-        event_seq=0,
-    )
-    db.add(campaign)
-    # 主键由列默认值在 flush 时生成，子记录与线程状态需要引用它。
-    await db.flush()
+    try:
+        campaign = Campaign(
+            project_id=project_id,
+            owner_id=actor_id,
+            status=INITIAL_CAMPAIGN_STATUS,
+            current_revision=1,
+            event_seq=0,
+        )
+        db.add(campaign)
+        # 主键由列默认值在 flush 时生成，子记录与线程状态需要引用它。
+        await db.flush()
 
-    revision = CampaignRevision(
-        campaign_id=str(campaign.id),
-        revision=1,
-        goal=goal,
-        snapshot_ref=snapshot_ref,
-        digest=campaign_revision_digest(goal=goal, snapshot_ref=snapshot_ref),
-        actor_id=actor_id,
-        hard={},
-        preferences={},
-    )
-    db.add(revision)
+        revision = CampaignRevision(
+            campaign_id=str(campaign.id),
+            revision=1,
+            goal=goal,
+            snapshot_ref=snapshot_ref,
+            digest=campaign_revision_digest(goal=goal, snapshot_ref=snapshot_ref),
+            actor_id=actor_id,
+            hard={},
+            preferences={},
+        )
+        db.add(revision)
 
-    thread = AgentSession(
-        project_id=project_id,
-        user_id=actor_id,
-        title=goal[:200],
-        status=RESEARCH_SESSION_STATUS,
-        state={
-            "research_mode": True,
-            "campaign_id": str(campaign.id),
-            "revision": 1,
-            "thread_role": "lead",
-        },
-    )
-    db.add(thread)
-    await db.commit()
-    await db.refresh(campaign)
-    await db.refresh(thread)
+        thread = AgentSession(
+            project_id=project_id,
+            user_id=actor_id,
+            title=goal[:200],
+            status=RESEARCH_SESSION_STATUS,
+            state={
+                "research_mode": True,
+                "campaign_id": str(campaign.id),
+                "revision": 1,
+                "thread_role": "lead",
+            },
+        )
+        db.add(thread)
+        await db.flush()
+        await db.refresh(campaign)
+        await db.refresh(thread)
+    except BaseException:
+        # 失败路径必须回滚：既防止外层 ``release_request`` 的 commit 顺手把
+        # 半成品业务写入一起提交，也让会话回到可复用状态以释放幂等键。
+        await db.rollback()
+        raise
 
     return CreatedCampaign(
         campaign_id=str(campaign.id),

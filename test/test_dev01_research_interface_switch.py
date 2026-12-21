@@ -28,6 +28,7 @@ from app.database.base import Base
 from app.database.session import get_db
 from app.main import app
 from app.models.campaigns import Campaign, CampaignRevision
+from app.models.idempotency import IdempotencyKey
 from app.models.projects import Organization, Project, ProjectMember
 from app.models.users import User, UserRole, UserStatus
 from app.services.campaigns.creation import campaign_revision_digest
@@ -483,6 +484,108 @@ async def test_idempotency_replay_conflict_and_user_isolation(
 # ---------------------------------------------------------------------------
 # 权限
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_campaign_service_failure_rolls_back_and_allows_retry(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    research_mode_enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """写入过程失败：业务三件套不落库，幂等键被释放，同键可重试成功。"""
+    project_id = project_env.project_id
+    key = "retry-after-service-failure"
+
+    def _explode(*args, **kwargs):
+        raise RuntimeError("injected failure while creating research thread")
+
+    failing_transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=failing_transport, base_url="http://testserver"
+    ) as failing_client:
+        with monkeypatch.context() as patch:
+            # 在 Campaign 已 flush、Revision 已 add 之后失败，验证部分写入会被回滚。
+            patch.setattr("app.services.campaigns.creation.AgentSession", _explode)
+            failed = await _post_campaign(failing_client, project_id, key=key)
+
+    assert failed.status_code == 500, failed.text
+    assert await _count(db_session, Campaign) == 0
+    assert await _count(db_session, CampaignRevision) == 0
+    assert await _count(db_session, AgentSession) == 0
+    remaining_keys = (
+        await db_session.execute(
+            select(IdempotencyKey).where(IdempotencyKey.key == key)
+        )
+    ).scalars().all()
+    assert remaining_keys == []
+
+    # 失败路径的 rollback 会让共享测试会话里的对象过期，异步环境需显式刷新，
+    # 避免后续请求访问 current_user.id 时触发同步懒加载。
+    await db_session.refresh(project_env.users["owner"])
+    retried = await _post_campaign(api_client, project_id, key=key)
+    assert retried.status_code == 201, retried.text
+    assert await _count(db_session, Campaign) == 1
+    assert await _count(db_session, CampaignRevision) == 1
+    assert await _count(db_session, AgentSession) == 1
+
+    replay = await _post_campaign(api_client, project_id, key=key)
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["data"] == retried.json()["data"]
+    assert await _count(db_session, Campaign) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_campaign_complete_request_failure_is_atomic_and_retryable(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    research_mode_enabled: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """幂等快照提交失败：业务写入随同回滚、不留半成品，键释放后可重试。"""
+    project_id = project_env.project_id
+    key = "retry-after-complete-failure"
+
+    async def _explode_complete(*args, **kwargs):
+        raise RuntimeError("injected idempotency snapshot failure")
+
+    failing_transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=failing_transport, base_url="http://testserver"
+    ) as failing_client:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "app.middleware.idempotency.complete_request", _explode_complete
+            )
+            failed = await _post_campaign(failing_client, project_id, key=key)
+
+    assert failed.status_code == 500, failed.text
+    assert await _count(db_session, Campaign) == 0
+    assert await _count(db_session, CampaignRevision) == 0
+    assert await _count(db_session, AgentSession) == 0
+    remaining_keys = (
+        await db_session.execute(
+            select(IdempotencyKey).where(IdempotencyKey.key == key)
+        )
+    ).scalars().all()
+    assert remaining_keys == []
+
+    await db_session.refresh(project_env.users["owner"])
+    retried = await _post_campaign(api_client, project_id, key=key)
+    assert retried.status_code == 201, retried.text
+    assert await _count(db_session, Campaign) == 1
+    assert await _count(db_session, CampaignRevision) == 1
+    assert await _count(db_session, AgentSession) == 1
+    completed = (
+        await db_session.execute(
+            select(IdempotencyKey)
+            .where(IdempotencyKey.key == key)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert completed.state == "COMPLETED"
 
 
 @pytest.mark.asyncio

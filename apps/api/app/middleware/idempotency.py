@@ -42,7 +42,9 @@
   ``main.py`` 的 ``AppException`` / 兜底 handler 生成；
 * 路由返回非 2xx → 同样删行，让客户端能用同一个键重试；
 * 快照落不下去（返回值不是可 JSON 化的形态）→ 删行，退化回「没有幂等」，绝不返回
-  一个伪造的重放。
+  一个伪造的重放；
+* ``complete_request`` 提交失败 → 先回滚未提交的业务写入与幂等状态，再删行并原样
+  抛出，避免键卡在 ``IN_PROGRESS`` 让重试永远撞 40904。
 """
 
 from __future__ import annotations
@@ -276,15 +278,31 @@ def idempotent_route(
                 await _release_quietly(db, scope=scope, key=key)
                 return result
 
-            await complete_request(
-                db,
-                scope=scope,
-                key=key,
-                status_code=status_code,
-                body=body,
-                resource_type=resource_type,
-                resource_id=_resource_id_from_body(body),
-            )
+            try:
+                await complete_request(
+                    db,
+                    scope=scope,
+                    key=key,
+                    status_code=status_code,
+                    body=body,
+                    resource_type=resource_type,
+                    resource_id=_resource_id_from_body(body),
+                )
+            except BaseException:
+                # 业务写入与幂等快照本应同一次 commit：提交失败时先回滚，避免
+                # 未提交的业务数据在释放键的 commit 里被顺手落下；再删掉
+                # IN_PROGRESS 行把键还给客户端，而不是让它卡到 TTL 过期。
+                try:
+                    await db.rollback()
+                except Exception:  # noqa: BLE001 - 清理失败不应掩盖原始错误
+                    logger.warning(
+                        "幂等完成失败后回滚失败 scope=%s key=%s",
+                        scope,
+                        key,
+                        exc_info=True,
+                    )
+                await _release_quietly(db, scope=scope, key=key)
+                raise
             return result
 
         # 把「已解析注解的签名」挂到 wrapper 上：``functools.wraps`` 只复制
