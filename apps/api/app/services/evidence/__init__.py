@@ -4,6 +4,7 @@
 模块划分对齐设计 §2.3：
 - ``snapshot``：冻结证据快照与行级清单。
 - ``coverage``：覆盖对账与可比性前置检查。
+- ``row_mapping``：行级证据映射对账、未映射追溯与外部引用校验。
 - ``compare``：协议/条件比较与差异计算。
 - ``recommend``：五组建议（稳妥/探索/替补/待补证/淘汰）。
 
@@ -16,5 +17,6 @@ __all__ = [
     "compare",
     "coverage",
     "recommend",
+    "row_mapping",
     "snapshot",
 ]
