@@ -252,7 +252,7 @@ def test_baseline_path_accepts_and_cleans_phase_c(
     for table_name in C_TABLES:
         assert re_objects[("table", table_name)] == "migration"
     assert re_objects[("table", OWNERSHIP_TABLE)] == "baseline"
-    assert _alembic_version(head_like) == REVISION
+    assert _alembic_version(head_like) == "20261220_04"
 
 
 def test_clean_migration_path_records_migration_and_downgrades(
@@ -271,7 +271,7 @@ def test_clean_migration_path_records_migration_and_downgrades(
     assert c_rows is not None
     assert len(c_rows) == len(C_TABLES) + 1
     assert {row[3] for row in c_rows} == {"migration"}
-    assert _alembic_version(db_path) == REVISION
+    assert _alembic_version(db_path) == "20261220_04"
 
     downgrade = _run_alembic("downgrade", PREVIOUS_REVISION, db_path=db_path)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
@@ -396,7 +396,7 @@ def test_sqlite_foreign_keys_on_full_chain(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "PHASE_C_FK_ON_OK" in result.stdout
-    assert _alembic_version(db_path) == REVISION
+    assert _alembic_version(db_path) == "20261220_04"
 
 
 def test_minimal_history_schema_without_users_upgrade_downgrade(
@@ -421,7 +421,7 @@ def test_minimal_history_schema_without_users_upgrade_downgrade(
     upgrade = _run_alembic("upgrade", "head", db_path=db_path)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
     assert set(C_TABLES) <= _table_names(db_path)
-    assert _alembic_version(db_path) == REVISION
+    assert _alembic_version(db_path) == "20261220_04"
 
     downgrade = _run_alembic("downgrade", "20261207_03", db_path=db_path)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout

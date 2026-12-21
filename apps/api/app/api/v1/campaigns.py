@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
@@ -24,12 +24,18 @@ from app.common.responses import success_response
 from app.database.session import get_db
 from app.middleware.idempotency import idempotent_route
 from app.models.users import User
+from app.schemas.campaign_runtime import (
+    AuthorizeResponse,
+    RevokeGrantRequest,
+    RevokeGrantResponse,
+)
 from app.schemas.campaigns import (
     AgentDefinitionsResponse,
     AuthorizeRequest,
     BranchCommandRequest,
     CampaignCreateRequest,
     CampaignCreateResponse,
+    CampaignStateResponse,
     CancelJobRequest,
     HandoffDraftRequest,
     PreviewRequest,
@@ -52,6 +58,23 @@ _SKELETON_DETAIL = "Wave 1 skeleton"
 def _not_implemented() -> NoReturn:
     """统一抛出 501 占位响应。"""
     raise HTTPException(status_code=501, detail=_SKELETON_DETAIL)
+
+
+def _parse_cursor_value(raw: str, field: str) -> int:
+    """解析事件游标（非负整数）；非法值统一 400。"""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail={"reason": "INVALID_CURSOR", "fields": [field]},
+        )
+    if value < 0:
+        raise HTTPException(
+            status_code=400,
+            detail={"reason": "INVALID_CURSOR", "fields": [field]},
+        )
+    return value
 
 
 @router.post(
@@ -116,10 +139,27 @@ async def get_agent_definitions(
     return success_response(data=list_agent_definitions(q=q, cursor=cursor))
 
 
-@router.get("/campaigns/{c}")
-async def get_campaign(c: str) -> dict[str, object]:
+@router.get(
+    "/campaigns/{c}",
+    response_model=ApiEnvelope[CampaignStateResponse],
+)
+async def get_campaign(
+    c: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
     """读取 Campaign 可见状态、版本、事件序号、预算与当前建议版本。"""
-    _not_implemented()
+    from app.services.campaigns import runtime as runtime_service
+
+    campaign = await runtime_service.load_campaign(db, c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=READ_ROLES,
+    )
+    data = await runtime_service.get_campaign_state(db, campaign)
+    return success_response(data=data)
 
 
 @router.post("/campaigns/{c}/preview")
@@ -131,13 +171,55 @@ async def preview_campaign(
     _not_implemented()
 
 
-@router.post("/campaigns/{c}/authorize", status_code=202)
+@router.post(
+    "/campaigns/{c}/authorize",
+    status_code=202,
+    response_model=ApiEnvelope[AuthorizeResponse],
+)
+@idempotent_route(
+    path_template="/api/v1/campaigns/{c}/authorize",
+    resource_type="campaign_grant",
+)
 async def authorize_campaign(
     c: str,
     payload: AuthorizeRequest,
-) -> dict[str, object]:
+    request: Request,
+    idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
     """一次授权并确认计划摘要；已授权后续任务沿用授权。"""
-    _not_implemented()
+    from app.common.trace import get_trace_id
+    from app.services.campaigns import runtime as runtime_service
+
+    campaign = await runtime_service.load_campaign(db, c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=WRITE_ROLES,
+    )
+    result = await runtime_service.authorize_campaign(
+        db,
+        campaign_id=str(campaign.id),
+        actor_id=str(current_user.id),
+        expected_revision=payload.expected_revision,
+        plan_digest=payload.plan_digest,
+        scope_ref=payload.scope_ref,
+        budget_limit=payload.budget_limit,
+        correlation_id=get_trace_id() or "",
+    )
+    return JSONResponse(
+        status_code=202,
+        content=success_response(
+            data={
+                "grant_id": result.grant_id,
+                "intent_id": result.intent_id,
+                "state": result.state,
+            },
+            code=202,
+        ),
+    )
 
 
 @router.post("/campaigns/{c}/threads/{t}/inputs", status_code=202)
@@ -182,10 +264,116 @@ async def create_revision(
 @router.get("/campaigns/{c}/events")
 async def read_campaign_events(
     c: str,
-    after: int = Query(default=0, ge=0),
-) -> dict[str, object]:
+    after: str | None = Query(default=None),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
     """按授权可见范围续读有序事件（支持 ``after`` / Last-Event-ID）。"""
-    _not_implemented()
+    from app.services.campaigns import runtime as runtime_service
+
+    cursor_after = (
+        _parse_cursor_value(after, "after") if after is not None else None
+    )
+    cursor_header = (
+        _parse_cursor_value(last_event_id, "Last-Event-ID")
+        if last_event_id is not None and last_event_id.strip() != ""
+        else None
+    )
+    if (
+        cursor_after is not None
+        and cursor_header is not None
+        and cursor_after != cursor_header
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "reason": "CURSOR_CONFLICT",
+                "fields": ["after", "Last-Event-ID"],
+            },
+        )
+    cursor = (
+        cursor_after
+        if cursor_after is not None
+        else (cursor_header if cursor_header is not None else 0)
+    )
+
+    campaign = await runtime_service.load_campaign(db, c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=READ_ROLES,
+    )
+    events = await runtime_service.load_campaign_events(
+        db, campaign_id=str(campaign.id), after=cursor
+    )
+    frames = [
+        runtime_service.format_sse_event(
+            runtime_service.build_event_envelope(event)
+        )
+        for event in events
+    ]
+
+    async def event_stream():
+        for frame in frames:
+            yield frame
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post(
+    "/campaigns/{c}/grants/{g}/revoke",
+    status_code=202,
+    response_model=ApiEnvelope[RevokeGrantResponse],
+)
+@idempotent_route(
+    path_template="/api/v1/campaigns/{c}/grants/{g}/revoke",
+    resource_type="campaign_grant",
+)
+async def revoke_grant(
+    c: str,
+    g: str,
+    payload: RevokeGrantRequest,
+    request: Request,
+    idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """撤销授权并阻止新派发；保留在途预留并返回未结作业列表。"""
+    from app.common.trace import get_trace_id
+    from app.services.campaigns import runtime as runtime_service
+
+    campaign = await runtime_service.load_campaign(db, c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=WRITE_ROLES,
+    )
+    result = await runtime_service.revoke_campaign_grant(
+        db,
+        campaign_id=str(campaign.id),
+        grant_id=g,
+        expected_revision=payload.expected_revision,
+        reason=payload.reason,
+        actor_id=str(current_user.id),
+        correlation_id=get_trace_id() or "",
+    )
+    return JSONResponse(
+        status_code=202,
+        content=success_response(
+            data={
+                "status": result.status,
+                "unsettled_jobs": list(result.unsettled_jobs),
+            },
+            code=202,
+        ),
+    )
 
 
 @router.get("/campaigns/{c}/recommendations/{v}")

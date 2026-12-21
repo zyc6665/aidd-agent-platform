@@ -107,7 +107,7 @@ def test_upgrade_downgrade_upgrade_roundtrip_is_idempotent(tmp_path: Path) -> No
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
     assert TABLE in _tables(db_path)
     assert _columns(db_path) == EXPECTED_COLUMNS
-    assert _version(db_path) == "20261220_03"
+    assert _version(db_path) == "20261220_04"
 
     downgrade = _run_alembic("downgrade", "20261210_01", env=env)
     assert downgrade.returncode == 0, downgrade.stderr or downgrade.stdout
@@ -118,7 +118,7 @@ def test_upgrade_downgrade_upgrade_roundtrip_is_idempotent(tmp_path: Path) -> No
     assert upgrade_again.returncode == 0, upgrade_again.stderr or upgrade_again.stdout
     assert TABLE in _tables(db_path)
     assert _columns(db_path) == EXPECTED_COLUMNS
-    assert _version(db_path) == "20261220_03"
+    assert _version(db_path) == "20261220_04"
 
 
 def test_matching_existing_table_is_skipped_on_upgrade_and_dropped_on_downgrade(
@@ -135,7 +135,7 @@ def test_matching_existing_table_is_skipped_on_upgrade_and_dropped_on_downgrade(
 
     upgrade = _run_alembic("upgrade", "head", env=env)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
-    assert _version(db_path) == "20261220_03"
+    assert _version(db_path) == "20261220_04"
     assert _columns(db_path) == EXPECTED_COLUMNS
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(f"SELECT id FROM {TABLE}").fetchall()
