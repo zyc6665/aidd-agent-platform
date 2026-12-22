@@ -16,6 +16,7 @@ external / hybrid 等外部驻留。
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -28,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import llm
+from app.database.errors import is_unique_violation_error
 from app.models.platform import ModelDeployment
 from app.services.inference.deployments import DEPLOYMENT_ACTIVE
 
@@ -112,6 +114,15 @@ class InvalidDeploymentSpecError(InferenceBoundaryError):
 
 class InvalidInferenceConfigError(InferenceBoundaryError):
     """推理适配器配置缺失或非法。"""
+
+
+class ConfigurationMismatch(InferenceBoundaryError):
+    """适配器配置与底层兼容客户端实际生效配置不一致，拒绝发起调用。"""
+
+
+def _credential_digest(value: str) -> str:
+    """凭据摘要：只用于与全局生效凭据比对，不保留可逆明文。"""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class DeploymentConflictError(RuntimeError):
@@ -407,12 +418,57 @@ def _validate_spec(spec: InternalDeploymentSpec) -> dict[str, Any]:
     }
 
 
+_INTERFACES_META_KEY = "interfaces_meta"
+_INTERFACES_META_VERSION = 1
+
+
+def _encode_interfaces(
+    capabilities: tuple[str, ...], context_limit: int | None
+) -> dict[str, Any]:
+    """把能力集合与 ``context_limit`` 编成 ``interfaces`` 列的可持久化结构。
+
+    ``ModelDeployment.interfaces`` 是 ``PortableJSON``。为在不改表结构的前提下
+    持久化并校验 ``context_limit``，本模块写入带版本标记的对象：
+
+    ``{"interfaces_meta": 1, "capabilities": [...], "context_limit": int|null}``
+
+    旧行可能直接是能力字符串列表，读取时由 :func:`_decode_interfaces` 兼容。
+    """
+    return {
+        _INTERFACES_META_KEY: _INTERFACES_META_VERSION,
+        "capabilities": list(capabilities),
+        "context_limit": context_limit,
+    }
+
+
+def _decode_interfaces(raw: Any) -> tuple[tuple[str, ...], int | None, bool]:
+    """解码 ``interfaces`` 列。
+
+    返回 ``(capabilities, context_limit, has_context_limit)``：
+    - 新格式对象：``has_context_limit`` 为 True（``context_limit`` 可为 None）；
+    - 旧格式字符串列表：``context_limit`` 为 None 且 ``has_context_limit=False``，
+      即旧行无法证明其 context_limit。
+    """
+    if isinstance(raw, Mapping) and raw.get(_INTERFACES_META_KEY) == _INTERFACES_META_VERSION:
+        capabilities_raw = raw.get("capabilities")
+        capabilities = tuple(sorted(capabilities_raw or ()))
+        context_limit = raw.get("context_limit")
+        return capabilities, context_limit, True
+    if isinstance(raw, (list, tuple)):
+        return tuple(sorted(str(item) for item in raw)), None, False
+    return (), None, False
+
+
 def _view_from_row(
     row: ModelDeployment,
     *,
     context_limit: int | None = None,
 ) -> InternalDeploymentView:
-    interfaces = tuple(sorted(row.interfaces or ()))
+    interfaces, stored_context_limit, _has_context_limit = _decode_interfaces(
+        row.interfaces
+    )
+    if context_limit is None and _has_context_limit:
+        context_limit = stored_context_limit
     return InternalDeploymentView(
         deployment_id=row.deployment_id,
         provider_ref=row.provider_ref,
@@ -438,6 +494,17 @@ def _row_matches(
     *,
     project_id: str | None,
 ) -> bool:
+    capabilities, stored_context_limit, has_context_limit = _decode_interfaces(
+        row.interfaces
+    )
+    requested_context_limit = normalized["context_limit"]
+    if has_context_limit:
+        # 新格式行：直接比较已持久化的 context_limit。
+        context_limit_matches = stored_context_limit == requested_context_limit
+    else:
+        # 旧格式行（纯能力列表）无法证明 context_limit；仅当本次请求也未指定
+        # context_limit 时视为兼容匹配，否则判为冲突，避免把未持久化的值当成功。
+        context_limit_matches = requested_context_limit is None
     return (
         row.provider_ref == normalized["provider_ref"]
         and row.model_id == normalized["model_id"]
@@ -445,11 +512,12 @@ def _row_matches(
         and row.quantization == normalized["quantization"]
         and row.endpoint_ref == normalized["base_url"]
         and row.residency == normalized["residency"]
-        and tuple(sorted(row.interfaces or ())) == normalized["capabilities"]
+        and capabilities == normalized["capabilities"]
         and int(row.concurrency or 1) == normalized["max_parallel"]
         and row.credentials_ref == normalized["credential_ref"]
         and row.status == DEPLOYMENT_ACTIVE
         and row.project_id == project_id
+        and context_limit_matches
     )
 
 
@@ -463,8 +531,13 @@ async def register_internal_deployment(
 
     按 ``deployment_id`` 幂等：相同规格返回既有视图，不同规格抛
     :class:`DeploymentConflictError`。``endpoint_ref`` 存规范化内网地址，
-    ``interfaces`` 存能力集合，``concurrency`` 存 ``max_parallel``，
+    ``interfaces`` 存能力集合与 ``context_limit`` 的兼容对象（见
+    :func:`_encode_interfaces`），``concurrency`` 存 ``max_parallel``，
     ``credentials_ref`` 仅存逻辑引用，状态置为 ``active``。
+
+    事务边界归调用方：本函数只 ``flush``，不 ``commit`` 也不 ``rollback``。
+    插入放在 SAVEPOINT 中，只有唯一约束竞争才按并发重复复核既有行；其他
+    数据库错误原样上抛。
     """
     normalized = _validate_spec(spec)
     deployment_id = normalized["deployment_id"]
@@ -478,7 +551,7 @@ async def register_internal_deployment(
             raise DeploymentConflictError(
                 f"deployment_id 已登记且规格不一致: {deployment_id}"
             )
-        return _view_from_row(existing, context_limit=normalized["context_limit"])
+        return _view_from_row(existing)
 
     row = ModelDeployment(
         deployment_id=deployment_id,
@@ -489,18 +562,24 @@ async def register_internal_deployment(
         quantization=normalized["quantization"],
         endpoint_ref=normalized["base_url"],
         residency=normalized["residency"],
-        interfaces=list(normalized["capabilities"]),
+        interfaces=_encode_interfaces(
+            normalized["capabilities"], normalized["context_limit"]
+        ),
         concurrency=normalized["max_parallel"],
         queue_limit=0,
         status=DEPLOYMENT_ACTIVE,
         credentials_ref=normalized["credential_ref"],
         policy_version=1,
     )
-    db.add(row)
     try:
-        await db.commit()
+        async with db.begin_nested():
+            db.add(row)
+            await db.flush()
     except IntegrityError as exc:
-        await db.rollback()
+        if row in db:
+            db.expunge(row)
+        if not is_unique_violation_error(exc):
+            raise
         result = await db.execute(
             select(ModelDeployment).where(ModelDeployment.deployment_id == deployment_id)
         )
@@ -508,12 +587,11 @@ async def register_internal_deployment(
         if existing is not None and _row_matches(
             existing, normalized, project_id=project_id
         ):
-            return _view_from_row(existing, context_limit=normalized["context_limit"])
+            return _view_from_row(existing)
         raise DeploymentConflictError(
             f"deployment_id 已登记且规格不一致: {deployment_id}"
         ) from exc
-    await db.refresh(row)
-    return _view_from_row(row, context_limit=normalized["context_limit"])
+    return _view_from_row(row)
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,9 +628,21 @@ class InternalAdapterView:
 class InternalInferenceAdapter:
     """内网推理适配器：校验配置边界并复用 OpenAI 兼容客户端。
 
-    配置默认来自 :func:`app.agent.llm.llm_settings`，也可注入映射。适配器只
-    保存是否配置凭据的布尔值，不保存、不暴露、不记录 ``api_key``。任何公网
-    端点配置都会在 :meth:`validate_config` 以及调用前被拒绝，不发起请求。
+    底层 :func:`app.agent.llm.chat` / :func:`app.agent.llm.chat_stream_events`
+    始终读取全局 :func:`app.agent.llm.llm_settings`，因此本适配器以全局配置
+    为**唯一调用目标**：
+
+    - 未注入配置时，构造时快照全局 ``llm_settings()`` 用于展示与校验；
+    - 注入映射时，``base_url`` / ``api_key`` 等必须与全局解析值一致，缺失
+      字段沿用全局值；任一不一致立即抛 :class:`ConfigurationMismatch`，
+      绝不向与校验不同的目标发起调用；
+    - 每次 ``validate_config`` / ``view`` / ``chat`` / ``stream`` 都会重新
+      读取全局配置并核对，环境配置漂移同样以 :class:`ConfigurationMismatch`
+      拒绝。
+
+    适配器只保存凭据是否存在的布尔值与声明凭据的不可逆摘要，不保存、不暴露、
+    不记录明文 ``api_key``。任何公网端点配置都会在 :meth:`validate_config`
+    以及调用前被拒绝，不发起请求。
     """
 
     def __init__(
@@ -561,11 +651,27 @@ class InternalInferenceAdapter:
         *,
         capabilities: Sequence[str] | None = None,
     ) -> None:
-        raw: dict[str, Any] = dict(config) if config is not None else dict(llm.llm_settings())
-        self._endpoint_input = str(raw.get("base_url") or "").strip()
-        self._model = str(raw.get("model") or "").strip() or llm.DEFAULT_MODEL
-        api_key = raw.get("api_key")
-        self._credential_present = bool(str(api_key).strip()) if api_key is not None else False
+        effective = llm.llm_settings()
+        raw: dict[str, Any] = dict(config) if config is not None else {}
+        declared_base_url = raw.get("base_url")
+        if declared_base_url is None:
+            declared_base_url = effective.get("base_url")
+        self._endpoint_input = str(declared_base_url or "").strip()
+        declared_model = str(raw.get("model") or "").strip()
+        self._model = (
+            declared_model
+            or str(effective.get("model") or "").strip()
+            or llm.DEFAULT_MODEL
+        )
+        if "api_key" in raw:
+            declared_api_key = raw.get("api_key")
+        else:
+            declared_api_key = effective.get("api_key")
+        normalized_api_key = (
+            str(declared_api_key).strip() if declared_api_key is not None else ""
+        )
+        self._declared_api_key_digest = _credential_digest(normalized_api_key)
+        self._credential_present = bool(normalized_api_key)
 
         raw_capabilities = capabilities if capabilities is not None else raw.get("capabilities")
         if raw_capabilities is None:
@@ -573,18 +679,38 @@ class InternalInferenceAdapter:
         else:
             self._capabilities = _normalize_capabilities(raw_capabilities)
 
+    def _resolve_effective_endpoint(self) -> str:
+        """核对注入/快照配置与全局 ``llm_settings`` 一致，返回生效端点。
+
+        底层客户端只认全局配置；只要本适配器声明的端点或凭据与全局不一致，
+        就抛 :class:`ConfigurationMismatch`，保证校验目标与实际调用目标相同。
+        """
+        effective = llm.llm_settings()
+        effective_endpoint = validate_internal_endpoint(
+            str(effective.get("base_url") or "")
+        )
+        declared_endpoint = validate_internal_endpoint(self._endpoint_input)
+        if declared_endpoint != effective_endpoint:
+            raise ConfigurationMismatch(
+                "适配器端点配置与底层客户端生效配置不一致，拒绝调用"
+            )
+        effective_api_key = str(effective.get("api_key") or "").strip()
+        if self._declared_api_key_digest != _credential_digest(effective_api_key):
+            raise ConfigurationMismatch(
+                "适配器凭据配置与底层客户端生效配置不一致，拒绝调用"
+            )
+        return effective_endpoint
+
     def validate_config(self) -> str:
-        """校验配置端点必须为内网地址，返回规范化 endpoint。"""
-        endpoint = validate_internal_endpoint(self._endpoint_input)
+        """校验配置与底层客户端生效配置一致且为内网地址，返回规范化 endpoint。"""
         if not self._model:
             raise InvalidInferenceConfigError("model 不能为空")
         _normalize_capabilities(self._capabilities)
-        return endpoint
+        return self._resolve_effective_endpoint()
 
     def _validate_effective_endpoint(self) -> None:
-        """防御性校验底层兼容客户端当前生效的网关地址也必须是内网。"""
-        effective = llm.llm_settings()
-        validate_internal_endpoint(str(effective.get("base_url") or ""))
+        """防御性校验底层兼容客户端当前生效的网关地址也必须是内网且与声明一致。"""
+        self._resolve_effective_endpoint()
 
     def view(self) -> InternalAdapterView:
         endpoint = self.validate_config()
@@ -608,7 +734,6 @@ class InternalInferenceAdapter:
     ) -> str:
         """复用 :func:`app.agent.llm.chat` 发起内网对话补全。"""
         self.validate_config()
-        self._validate_effective_endpoint()
         kwargs: dict[str, Any] = {
             "model": model or self._model,
             "temperature": temperature,
@@ -630,7 +755,6 @@ class InternalInferenceAdapter:
     ) -> AsyncIterator[dict[str, Any]]:
         """复用 :func:`app.agent.llm.chat_stream_events` 发起内网流式补全。"""
         self.validate_config()
-        self._validate_effective_endpoint()
         kwargs: dict[str, Any] = {
             "model": model or self._model,
             "temperature": temperature,
@@ -650,6 +774,7 @@ class InternalInferenceAdapter:
 __all__ = [
     "INTERNAL_CAPABILITIES",
     "INTERNAL_RESIDENCIES",
+    "ConfigurationMismatch",
     "DeploymentConflictError",
     "ExternalEndpointRejected",
     "InferenceBoundaryError",

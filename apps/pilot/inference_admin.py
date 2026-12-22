@@ -19,11 +19,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -31,6 +32,7 @@ from pydantic import (
     Field,
     StrictInt,
     StrictStr,
+    ValidationError,
     field_validator,
 )
 
@@ -96,10 +98,25 @@ PROBE_STATE_FAILED = "failed"
 # ---------------------------------------------------------------------------
 # 请求/响应契约模型（严格对齐 08_pilot/openapi.json，additionalProperties=false）
 # ---------------------------------------------------------------------------
-class ProviderRegisterRequest(BaseModel):
-    """POST /api/v1/admin/model-providers 请求体。"""
+class _StrictRequestModel(BaseModel):
+    """请求模型基类。
 
-    model_config = ConfigDict(extra="forbid")
+    - ``extra="forbid"``：拒绝未知字段；
+    - ``validate_assignment=True``：构造后赋值篡改（例如把 ``credential_ref``
+      改成明文密钥）立即校验失败；
+    - ``revalidate_instances="always"``：即使调用方传入已构造实例，注册入口
+      也会重新执行全部字段校验，绕过不了边界。
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        validate_assignment=True,
+        revalidate_instances="always",
+    )
+
+
+class ProviderRegisterRequest(_StrictRequestModel):
+    """POST /api/v1/admin/model-providers 请求体。"""
 
     provider_id: StrictStr = Field(pattern=IDENTIFIER_PATTERN)
     adapter: ProviderAdapterKind
@@ -131,10 +148,8 @@ class ProviderRegisterResponse(BaseModel):
     timestamp: StrictStr = Field(min_length=1)
 
 
-class DeploymentCreateRequest(BaseModel):
+class DeploymentCreateRequest(_StrictRequestModel):
     """POST /api/v1/admin/model-providers/{provider}/deployments 请求体。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     deployment_id: StrictStr = Field(pattern=IDENTIFIER_PATTERN)
     provider_version: StrictInt = Field(ge=1)
@@ -174,10 +189,8 @@ class DeploymentCreateResponse(BaseModel):
     timestamp: StrictStr = Field(min_length=1)
 
 
-class DeploymentProbeRequest(BaseModel):
+class DeploymentProbeRequest(_StrictRequestModel):
     """POST /api/v1/admin/model-deployments/{d}/probes 请求体。"""
-
-    model_config = ConfigDict(extra="forbid")
 
     version: StrictInt = Field(ge=1)
     fixture: ProbeFixture
@@ -262,6 +275,17 @@ class PilotNotFoundError(PilotAdminError):
 class PilotConflictError(PilotAdminError):
     status_code = 409
     reason = "STALE_REVISION"
+
+
+class PilotIdempotencyConflictError(PilotConflictError):
+    """同一 ``X-Idempotency-Key`` 被复用于不同请求内容。"""
+
+    reason = "IDEMPOTENCY_KEY_CONFLICT"
+
+
+#: 三写操作必填的幂等请求头（08_pilot 契约）。
+IDEMPOTENCY_HEADER = "X-Idempotency-Key"
+MAX_IDEMPOTENCY_KEY_LENGTH = 128
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +380,14 @@ class ProbeRecord:
     verified: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _IdempotencyEntry:
+    """幂等键记录：请求摘要 + 首次成功响应快照。"""
+
+    digest: str
+    response: BaseModel
+
+
 ProbeTransport = Callable[[ProbeCall], Iterable[str] | Mapping[str, Any] | None]
 
 
@@ -393,6 +425,68 @@ def _probe_id(
     return f"probe-{digest}"
 
 
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _parse_request(model: type[_ModelT], request: Any) -> _ModelT:
+    """无条件重验请求并转成安全错误。
+
+    - 原始 mapping 直接校验；已构造实例先 ``model_dump()`` 回原始 mapping 再
+      无条件重验（模型配置亦开启 ``revalidate_instances="always"`` 与
+      ``validate_assignment=True``），实例字段赋值篡改（例如明文
+      ``credential_ref``）同样会被拒绝；
+    - 校验失败抛 :class:`PilotValidationError`，只带字段名，不回显输入值或
+      Pydantic 原始错误文本，避免明文凭据进入错误信封或日志。
+    """
+    try:
+        if isinstance(request, BaseModel):
+            # 已构造实例一律转回原始 mapping 后重验，绕过不了字段名校验。
+            payload = request.model_dump()
+        elif isinstance(request, Mapping):
+            payload = request
+        else:
+            raise PilotValidationError("请求体必须为对象", field="body")
+        return model.model_validate(payload)
+    except ValidationError as exc:
+        field: str | None = None
+        errors = exc.errors()
+        if errors:
+            loc = errors[0].get("loc") or ()
+            if loc:
+                field = str(loc[0])
+    # 在 except 块之外抛出：避免原始 ValidationError（含 input 值）留在
+    # __context__ 链上被日志或诊断代码读出。
+    raise PilotValidationError("请求参数校验失败", field=field)
+
+
+def _require_idempotency_key(idempotency_key: Any) -> str:
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise PilotValidationError(
+            f"{IDEMPOTENCY_HEADER} 必填且不能为空", field="idempotency_key"
+        )
+    key = idempotency_key.strip()
+    if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise PilotValidationError(
+            f"{IDEMPOTENCY_HEADER} 长度超过 {MAX_IDEMPOTENCY_KEY_LENGTH}",
+            field="idempotency_key",
+        )
+    return key
+
+
+def _request_digest(operation: str, target: str, request: BaseModel) -> str:
+    material = json.dumps(
+        {
+            "operation": operation,
+            "target": target,
+            "request": request.model_dump(mode="json"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def error_envelope(
     error: PilotAdminError,
     *,
@@ -423,26 +517,76 @@ class PilotInferenceAdmin:
         self._providers: dict[str, list[ProviderVersionRecord]] = {}
         self._deployments: dict[str, DeploymentVersionRecord] = {}
         self._probes: dict[str, ProbeRecord] = {}
+        self._idempotency: dict[tuple[str, str], _IdempotencyEntry] = {}
         self._transport = transport
+
+    def _idempotent(
+        self,
+        operation: str,
+        idempotency_key: Any,
+        target: str,
+        request: BaseModel,
+        produce: Callable[[], _ModelT],
+    ) -> _ModelT:
+        """执行写操作并按 ``X-Idempotency-Key`` 保存请求摘要与首响快照。
+
+        - 缺键/空键/超长：校验失败（不执行写操作）；
+        - 同键同文：返回首次成功响应快照（含原 ``requestId``/``timestamp``）；
+        - 同键异文：抛 :class:`PilotIdempotencyConflictError`；
+        - 不同键：正常独立执行。
+        """
+        key = _require_idempotency_key(idempotency_key)
+        digest = _request_digest(operation, target, request)
+        slot = (operation, key)
+        existing = self._idempotency.get(slot)
+        if existing is not None:
+            if existing.digest != digest:
+                raise PilotIdempotencyConflictError(
+                    f"{IDEMPOTENCY_HEADER} 已用于不同请求内容",
+                    reason="IDEMPOTENCY_KEY_CONFLICT",
+                    field="idempotency_key",
+                )
+            return existing.response.model_copy(deep=True)  # type: ignore[return-value]
+        response = produce()
+        self._idempotency[slot] = _IdempotencyEntry(
+            digest=digest, response=response.model_copy(deep=True)
+        )
+        return response
 
     # -- providerRegister --------------------------------------------------
     def provider_register(
         self,
         request: ProviderRegisterRequest | Mapping[str, Any],
         *,
+        idempotency_key: str,
         request_id: str | None = None,
         timestamp: str | None = None,
     ) -> ProviderRegisterResponse:
-        req = ProviderRegisterRequest.model_validate(request)
-        versions = self._providers.setdefault(req.provider_id, [])
-        if versions:
-            latest = versions[-1]
-            if latest.matches(req):
-                record = latest
+        _require_idempotency_key(idempotency_key)
+        req = _parse_request(ProviderRegisterRequest, request)
+
+        def _produce() -> ProviderRegisterResponse:
+            versions = self._providers.setdefault(req.provider_id, [])
+            if versions:
+                latest = versions[-1]
+                if latest.matches(req):
+                    record = latest
+                else:
+                    record = ProviderVersionRecord(
+                        provider_id=req.provider_id,
+                        version=latest.version + 1,
+                        adapter=req.adapter,
+                        base_url=req.base_url,
+                        credential_ref=req.credential_ref,
+                        region_ref=req.region_ref,
+                        terms_ref=req.terms_ref,
+                        status=PROVIDER_STATUS_PENDING_PROBE,
+                    )
+                    versions.append(record)
             else:
                 record = ProviderVersionRecord(
                     provider_id=req.provider_id,
-                    version=latest.version + 1,
+                    version=1,
                     adapter=req.adapter,
                     base_url=req.base_url,
                     credential_ref=req.credential_ref,
@@ -451,24 +595,20 @@ class PilotInferenceAdmin:
                     status=PROVIDER_STATUS_PENDING_PROBE,
                 )
                 versions.append(record)
-        else:
-            record = ProviderVersionRecord(
-                provider_id=req.provider_id,
-                version=1,
-                adapter=req.adapter,
-                base_url=req.base_url,
-                credential_ref=req.credential_ref,
-                region_ref=req.region_ref,
-                terms_ref=req.terms_ref,
-                status=PROVIDER_STATUS_PENDING_PROBE,
+            return ProviderRegisterResponse(
+                code=201,
+                message="success",
+                data=record.to_data(),
+                requestId=request_id or _new_request_id(),
+                timestamp=_utc_timestamp(timestamp),
             )
-            versions.append(record)
-        return ProviderRegisterResponse(
-            code=201,
-            message="success",
-            data=record.to_data(),
-            requestId=request_id or _new_request_id(),
-            timestamp=_utc_timestamp(timestamp),
+
+        return self._idempotent(
+            PROVIDER_REGISTER_OPERATION,
+            idempotency_key,
+            req.provider_id,
+            req,
+            _produce,
         )
 
     register_provider = provider_register
@@ -479,54 +619,65 @@ class PilotInferenceAdmin:
         provider_id: str,
         request: DeploymentCreateRequest | Mapping[str, Any],
         *,
+        idempotency_key: str,
         request_id: str | None = None,
         timestamp: str | None = None,
     ) -> DeploymentCreateResponse:
+        _require_idempotency_key(idempotency_key)
         if not isinstance(provider_id, str) or not provider_id:
             raise PilotValidationError("provider 路径参数不能为空", field="provider")
-        req = DeploymentCreateRequest.model_validate(request)
+        req = _parse_request(DeploymentCreateRequest, request)
 
-        versions = self._providers.get(provider_id)
-        if not versions:
-            raise PilotNotFoundError(
-                f"供应商未登记: {provider_id}", field="provider"
-            )
-        if not any(item.version == req.provider_version for item in versions):
-            raise PilotConflictError(
-                f"供应商版本不可用: {req.provider_version}",
-                reason="PROVIDER_VERSION_UNAVAILABLE",
-                field="provider_version",
-            )
-
-        existing = self._deployments.get(req.deployment_id)
-        if existing is not None:
-            if not existing.matches(provider_id, req):
-                raise PilotConflictError(
-                    f"部署已登记且内容不一致: {req.deployment_id}",
-                    reason="VERSION_CONFLICT",
-                    field="deployment_id",
+        def _produce() -> DeploymentCreateResponse:
+            versions = self._providers.get(provider_id)
+            if not versions:
+                raise PilotNotFoundError(
+                    f"供应商未登记: {provider_id}", field="provider"
                 )
-            record = existing
-        else:
-            record = DeploymentVersionRecord(
-                deployment_id=req.deployment_id,
-                provider_id=provider_id,
-                provider_version=req.provider_version,
-                version=1,
-                model_ref=req.model_ref,
-                capabilities=tuple(req.capabilities),
-                price_ref=req.price_ref,
-                max_parallel=req.max_parallel,
-                context_limit=req.context_limit,
-                state=DEPLOYMENT_STATE_REGISTERED,
+            if not any(item.version == req.provider_version for item in versions):
+                raise PilotConflictError(
+                    f"供应商版本不可用: {req.provider_version}",
+                    reason="PROVIDER_VERSION_UNAVAILABLE",
+                    field="provider_version",
+                )
+
+            existing = self._deployments.get(req.deployment_id)
+            if existing is not None:
+                if not existing.matches(provider_id, req):
+                    raise PilotConflictError(
+                        f"部署已登记且内容不一致: {req.deployment_id}",
+                        reason="VERSION_CONFLICT",
+                        field="deployment_id",
+                    )
+                record = existing
+            else:
+                record = DeploymentVersionRecord(
+                    deployment_id=req.deployment_id,
+                    provider_id=provider_id,
+                    provider_version=req.provider_version,
+                    version=1,
+                    model_ref=req.model_ref,
+                    capabilities=tuple(req.capabilities),
+                    price_ref=req.price_ref,
+                    max_parallel=req.max_parallel,
+                    context_limit=req.context_limit,
+                    state=DEPLOYMENT_STATE_REGISTERED,
+                )
+                self._deployments[req.deployment_id] = record
+            return DeploymentCreateResponse(
+                code=201,
+                message="success",
+                data=record.to_data(),
+                requestId=request_id or _new_request_id(),
+                timestamp=_utc_timestamp(timestamp),
             )
-            self._deployments[req.deployment_id] = record
-        return DeploymentCreateResponse(
-            code=201,
-            message="success",
-            data=record.to_data(),
-            requestId=request_id or _new_request_id(),
-            timestamp=_utc_timestamp(timestamp),
+
+        return self._idempotent(
+            DEPLOYMENT_CREATE_OPERATION,
+            idempotency_key,
+            f"{provider_id}:{req.deployment_id}",
+            req,
+            _produce,
         )
 
     create_deployment = deployment_create
@@ -537,44 +688,55 @@ class PilotInferenceAdmin:
         deployment_id: str,
         request: DeploymentProbeRequest | Mapping[str, Any],
         *,
+        idempotency_key: str,
         request_id: str | None = None,
         timestamp: str | None = None,
     ) -> DeploymentProbeResponse:
+        _require_idempotency_key(idempotency_key)
         if not isinstance(deployment_id, str) or not deployment_id:
             raise PilotValidationError("部署路径参数不能为空", field="d")
-        req = DeploymentProbeRequest.model_validate(request)
+        req = _parse_request(DeploymentProbeRequest, request)
 
-        record = self._deployments.get(deployment_id)
-        if record is None:
-            raise PilotNotFoundError(f"部署未登记: {deployment_id}", field="d")
-        if req.version != record.version:
-            raise PilotConflictError(
-                f"部署版本不一致: 期望 {record.version}，收到 {req.version}",
-                reason="STALE_REVISION",
-                field="version",
+        def _produce() -> DeploymentProbeResponse:
+            record = self._deployments.get(deployment_id)
+            if record is None:
+                raise PilotNotFoundError(f"部署未登记: {deployment_id}", field="d")
+            if req.version != record.version:
+                raise PilotConflictError(
+                    f"部署版本不一致: 期望 {record.version}，收到 {req.version}",
+                    reason="STALE_REVISION",
+                    field="version",
+                )
+
+            verified = self._probe_capabilities(record, req.fixture)
+            state = PROBE_STATE_VERIFIED if verified else PROBE_STATE_FAILED
+            probe_id = _probe_id(record, req.fixture, verified)
+            self._probes[probe_id] = ProbeRecord(
+                probe_id=probe_id,
+                deployment_id=record.deployment_id,
+                version=record.version,
+                fixture=req.fixture,
+                state=state,
+                verified=verified,
+            )
+            return DeploymentProbeResponse(
+                code=200,
+                message="success",
+                data=DeploymentProbeData(
+                    probe_id=probe_id,
+                    state=state,
+                    verified=list(verified),
+                ),
+                requestId=request_id or _new_request_id(),
+                timestamp=_utc_timestamp(timestamp),
             )
 
-        verified = self._probe_capabilities(record, req.fixture)
-        state = PROBE_STATE_VERIFIED if verified else PROBE_STATE_FAILED
-        probe_id = _probe_id(record, req.fixture, verified)
-        self._probes[probe_id] = ProbeRecord(
-            probe_id=probe_id,
-            deployment_id=record.deployment_id,
-            version=record.version,
-            fixture=req.fixture,
-            state=state,
-            verified=verified,
-        )
-        return DeploymentProbeResponse(
-            code=200,
-            message="success",
-            data=DeploymentProbeData(
-                probe_id=probe_id,
-                state=state,
-                verified=list(verified),
-            ),
-            requestId=request_id or _new_request_id(),
-            timestamp=_utc_timestamp(timestamp),
+        return self._idempotent(
+            DEPLOYMENT_PROBE_OPERATION,
+            idempotency_key,
+            deployment_id,
+            req,
+            _produce,
         )
 
     probe_deployment = deployment_probe
@@ -626,11 +788,15 @@ def provider_register(
     admin: PilotInferenceAdmin,
     request: ProviderRegisterRequest | Mapping[str, Any],
     *,
+    idempotency_key: str,
     request_id: str | None = None,
     timestamp: str | None = None,
 ) -> ProviderRegisterResponse:
     return admin.provider_register(
-        request, request_id=request_id, timestamp=timestamp
+        request,
+        idempotency_key=idempotency_key,
+        request_id=request_id,
+        timestamp=timestamp,
     )
 
 
@@ -639,11 +805,16 @@ def deployment_create(
     provider: str,
     request: DeploymentCreateRequest | Mapping[str, Any],
     *,
+    idempotency_key: str,
     request_id: str | None = None,
     timestamp: str | None = None,
 ) -> DeploymentCreateResponse:
     return admin.deployment_create(
-        provider, request, request_id=request_id, timestamp=timestamp
+        provider,
+        request,
+        idempotency_key=idempotency_key,
+        request_id=request_id,
+        timestamp=timestamp,
     )
 
 
@@ -652,11 +823,16 @@ def deployment_probe(
     deployment_id: str,
     request: DeploymentProbeRequest | Mapping[str, Any],
     *,
+    idempotency_key: str,
     request_id: str | None = None,
     timestamp: str | None = None,
 ) -> DeploymentProbeResponse:
     return admin.deployment_probe(
-        deployment_id, request, request_id=request_id, timestamp=timestamp
+        deployment_id,
+        request,
+        idempotency_key=idempotency_key,
+        request_id=request_id,
+        timestamp=timestamp,
     )
 
 
@@ -672,6 +848,8 @@ __all__ = [
     "DEPLOYMENT_STATE_REGISTERED",
     "HTTPS_BASE_URL_PATTERN",
     "IDENTIFIER_PATTERN",
+    "IDEMPOTENCY_HEADER",
+    "MAX_IDEMPOTENCY_KEY_LENGTH",
     "PILOT_CAPABILITIES",
     "PILOT_OPERATIONS",
     "PROBE_FIXTURES",
@@ -693,6 +871,7 @@ __all__ = [
     "ErrorResponse",
     "PilotAdminError",
     "PilotConflictError",
+    "PilotIdempotencyConflictError",
     "PilotInferenceAdmin",
     "PilotNotFoundError",
     "PilotValidationError",
