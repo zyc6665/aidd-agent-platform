@@ -37,6 +37,7 @@ from app.api.v1 import (
     project_quotas,
     uploads,
     campaigns,
+    research_inference,
 )
 
 from app.feature_flags import require_feature_flag
@@ -118,5 +119,12 @@ api_router.include_router(agent.router, prefix="/agent", tags=["智能体"])
 api_router.include_router(
     campaigns.router,
     tags=["研究任务"],
+    dependencies=[Depends(require_feature_flag("AIDD_RESEARCH_MODE_ENABLED"))],
+)
+# 项目推理策略与路由预览（DEV12）：与研究任务共用研究模式开关，关闭时 404；
+# 路由自身已写全路径（无额外 prefix）。
+api_router.include_router(
+    research_inference.router,
+    tags=["推理策略"],
     dependencies=[Depends(require_feature_flag("AIDD_RESEARCH_MODE_ENABLED"))],
 )

@@ -61,6 +61,8 @@ MIGRATION_FILE = (
     BACKEND_ROOT / "alembic" / "versions" / "20261220_04_research_runtime.py"
 )
 HEAD_REVISION = "20261220_04"
+#: 全局迁移链当前 head（DEV12 起为 20261220_05）；本文件迁移断言仍按 04 语义。
+CURRENT_HEAD_REVISION = "20261220_05"
 PREVIOUS_REVISION = "20261220_03"
 BASELINE_REVISION = "20260624_01"
 OWNERSHIP_TABLE = "arch_v2_table_ownership"
@@ -2171,7 +2173,7 @@ def test_migration_module_matches_models_and_constraints() -> None:
 
 def test_fresh_head_accepts_baseline_prebuilt_tables(fresh_head_db: Path) -> None:
     module = _load_migration_module()
-    assert _alembic_version(fresh_head_db) == HEAD_REVISION
+    assert _alembic_version(fresh_head_db) == CURRENT_HEAD_REVISION
     tables = _table_names(fresh_head_db)
     for table_name in module.TABLE_NAMES:
         assert table_name in tables
@@ -2222,7 +2224,7 @@ def test_downgrade_cleans_ownership_and_reupgrade_creates_as_migration(
 
     reupgrade = _run_alembic("upgrade", "head", db_path=db_path)
     assert reupgrade.returncode == 0, reupgrade.stderr or reupgrade.stdout
-    assert _alembic_version(db_path) == HEAD_REVISION
+    assert _alembic_version(db_path) == CURRENT_HEAD_REVISION
     assert set(module.TABLE_NAMES) <= _table_names(db_path)
     revision_rows = _ledger_rows(db_path, HEAD_REVISION)
     assert revision_rows is not None
@@ -2266,7 +2268,7 @@ def test_prebuilt_tables_without_ledger_rows_accepted_and_idempotent(
 
     upgrade = _run_alembic("upgrade", "head", db_path=db_path)
     assert upgrade.returncode == 0, upgrade.stderr or upgrade.stdout
-    assert _alembic_version(db_path) == HEAD_REVISION
+    assert _alembic_version(db_path) == CURRENT_HEAD_REVISION
     assert set(module.TABLE_NAMES) <= _table_names(db_path)
     revision_rows = _ledger_rows(db_path, HEAD_REVISION)
     assert revision_rows is not None
