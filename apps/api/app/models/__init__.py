@@ -38,6 +38,12 @@ from app.models.compounds import (
 from app.models.traceability import AuditLog, TaskInputSnapshot
 from app.models.decisions import DecisionItem, DecisionRecord
 from app.models.campaigns import Campaign, CampaignGrant, CampaignRevision, ResearchBranch
+from app.models.research_runtime import (
+    BudgetAccount,
+    BudgetEntry,
+    CampaignEvent,
+    ExecutionIntent,
+)
 from app.models.collaboration import (
     AgentDelegation,
     AgentDelivery,
@@ -103,6 +109,7 @@ __all__ = [
     "PredictionResult",
     "ActivityRecord", "ImportBatch", "ImportError",
     "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
+    "CampaignEvent", "ExecutionIntent", "BudgetAccount", "BudgetEntry",
     "BranchDependency", "AgentDelegation", "AgentDelivery", "AgentWaitpoint",
     "WaitMember", "ReviewIssue", "PlanDelta", "ArchV2TableOwnership",
     "AnalysisSpec", "AnalysisAttempt", "MethodVersion", "ReleaseManifest",
