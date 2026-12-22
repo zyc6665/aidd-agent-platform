@@ -1,0 +1,59 @@
+version: '1.0'
+skills:
+- skill_ref: evidence-check@1.0.0
+  name: 证据核查
+  summary: 核对研究结论所引证据的完整性与一致性
+  allowed_roles:
+  - '*'
+  requirements:
+  - capability:builtin-sdf-to-smiles-csv@virtual
+  state: active
+  signature: sha256:7c5e05d9a7f2242b9d5d0e1f534850458d02c8f7fc8c563a67b6c6d9622f2f1e
+- skill_ref: candidate-compare@1.0.0
+  name: 候选比较
+  summary: 按统一口径比较候选分子与预测结果
+  allowed_roles:
+  - editor
+  - owner
+  requirements:
+  - capability:builtin-rdkit-properties@virtual
+  state: active
+  signature: sha256:6e44c19b9a81f790db17d67d507ceb0de560a1c20f78b2d64a41a832a6b0f00e
+- skill_ref: result-summary@1.0.0
+  name: 结果汇总
+  summary: 汇总计算与预测结果并标注来源
+  allowed_roles:
+  - '*'
+  requirements:
+  - capability:builtin-rdkit-properties@virtual
+  - capability:builtin-ligand-preparation@virtual
+  state: active
+  signature: sha256:9aa278838763bf4e11d8af74e78113eb154758cf605e6a19473268b5f22a9981
+- skill_ref: docking-review@1.0.0
+  name: 对接结果复核
+  summary: 复核对接构象与关键相互作用
+  allowed_roles:
+  - '*'
+  requirements:
+  - tool:autodock-vina-docking@2.1.0
+  state: active
+  signature: sha256:6e0983e28d19f04c688f86f48f90652837408cb9823a696b224eb9663ab57fad
+- skill_ref: review-checklist@1.0.0
+  name: 评审清单
+  summary: 按研究阶段输出评审检查项
+  allowed_roles:
+  - viewer
+  - runner
+  requirements:
+  - capability:builtin-rdkit-conformer@virtual
+  state: active
+  signature: sha256:2eacf85cd804c1f1b7cf819e3fdc54b41572d9964158c5ec00ca8599dcf1ad54
+- skill_ref: legacy-evidence-digest@0.8.0
+  name: 旧版证据摘要
+  summary: 已撤销的旧版证据摘要技能，仅供历史引用
+  allowed_roles:
+  - '*'
+  requirements:
+  - capability:builtin-sdf-to-smiles-csv@virtual
+  state: revoked
+  signature: sha256:396223e65352120860e61fc219b2e5deb56908832c225ad126608153159db752
