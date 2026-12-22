@@ -23,6 +23,7 @@ from app.auth.dependencies import get_current_user
 from app.common.responses import success_response
 from app.database.session import get_db
 from app.middleware.idempotency import idempotent_route
+from app.models.campaigns import Campaign
 from app.models.users import User
 from app.schemas.campaign_runtime import (
     AuthorizeResponse,
@@ -60,6 +61,44 @@ def _not_implemented() -> NoReturn:
     raise HTTPException(status_code=501, detail=_SKELETON_DETAIL)
 
 
+async def require_project_write_access(
+    p: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """FastAPI 依赖：创建类幂等端点在进入幂等装饰器前复验项目写权限。
+
+    FastAPI 先解析依赖再调用被 ``@idempotent_route`` 包装的端点函数，因此幂等
+    重放也会先经过当前权限复验，被移出项目的成员无法用旧幂等键拿到缓存回执。
+    """
+    await require_project_role(
+        db, project_id=p, user=current_user, allowed_roles=WRITE_ROLES
+    )
+
+
+async def require_campaign_write_access(
+    c: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Campaign:
+    """FastAPI 依赖：在进入幂等装饰器前加载 Campaign 并复验项目写权限。
+
+    FastAPI 先解析全部依赖再调用被 ``@idempotent_route`` 包装的端点函数，
+    因此 ``authorize`` / ``revoke`` 的幂等重放（缓存 202 快照短路）也会先经过
+    当前项目成员角色复验；成员被移除后同键重放不再返回旧回执。
+    """
+    from app.services.campaigns import runtime as runtime_service
+
+    campaign = await runtime_service.load_campaign(db, c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=WRITE_ROLES,
+    )
+    return campaign
+
+
 def _parse_cursor_value(raw: str, field: str) -> int:
     """解析事件游标（非负整数）；非法值统一 400。"""
     try:
@@ -81,6 +120,7 @@ def _parse_cursor_value(raw: str, field: str) -> int:
     "/projects/{p}/campaigns",
     status_code=201,
     response_model=ApiEnvelope[CampaignCreateResponse],
+    dependencies=[Depends(require_project_write_access)],
 )
 @idempotent_route(path_template="/api/v1/projects/{p}/campaigns", resource_type="campaign")
 async def create_campaign(
@@ -96,9 +136,6 @@ async def create_campaign(
     ``X-Idempotency-Key`` 必填；同键同文重放返回首响 201 快照，同键异文 409。
     成功固定返回 HTTP 201 与统一信封（data 含 campaign_id/thread_id/revision）。
     """
-    await require_project_role(
-        db, project_id=p, user=current_user, allowed_roles=WRITE_ROLES
-    )
     created = await create_campaign_record(
         db,
         project_id=p,
@@ -187,18 +224,12 @@ async def authorize_campaign(
     idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    campaign: Campaign = Depends(require_campaign_write_access),
 ) -> JSONResponse:
     """一次授权并确认计划摘要；已授权后续任务沿用授权。"""
     from app.common.trace import get_trace_id
     from app.services.campaigns import runtime as runtime_service
 
-    campaign = await runtime_service.load_campaign(db, c)
-    await require_project_role(
-        db,
-        project_id=str(campaign.project_id),
-        user=current_user,
-        allowed_roles=WRITE_ROLES,
-    )
     result = await runtime_service.authorize_campaign(
         db,
         campaign_id=str(campaign.id),
@@ -343,18 +374,12 @@ async def revoke_grant(
     idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    campaign: Campaign = Depends(require_campaign_write_access),
 ) -> JSONResponse:
     """撤销授权并阻止新派发；保留在途预留并返回未结作业列表。"""
     from app.common.trace import get_trace_id
     from app.services.campaigns import runtime as runtime_service
 
-    campaign = await runtime_service.load_campaign(db, c)
-    await require_project_role(
-        db,
-        project_id=str(campaign.project_id),
-        user=current_user,
-        allowed_roles=WRITE_ROLES,
-    )
     result = await runtime_service.revoke_campaign_grant(
         db,
         campaign_id=str(campaign.id),

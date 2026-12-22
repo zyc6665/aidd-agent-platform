@@ -45,6 +45,8 @@ RESOURCE_COMPUTE_UNITS = "compute_units"
 
 #: 执行意图初始/未结状态。
 INTENT_STATE_RESERVED = "reserved"
+#: 授权时写入的初始意图步骤键（不是实际作业）。
+INITIAL_AUTHORIZE_STEP_KEY = "authorize"
 UNSETTLED_INTENT_STATES: tuple[str, ...] = (
     "reserved",
     "bound",
@@ -201,7 +203,7 @@ def scope_sha256(scope: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json(dict(scope)).encode("utf-8")).hexdigest()
 
 
-def append_campaign_event(
+async def append_campaign_event(
     db: AsyncSession,
     campaign: Campaign,
     *,
@@ -211,8 +213,23 @@ def append_campaign_event(
     correlation_id: str | None = None,
     at=None,
 ) -> CampaignEvent:
-    """在同一事务内追加持久事件并推进 ``campaign.event_seq``。"""
-    seq = int(campaign.event_seq or 0) + 1
+    """在同一事务内锁定 Campaign 行后追加持久事件并推进 ``event_seq``。
+
+    先用 ``SELECT campaigns.event_seq ... FOR UPDATE`` 锁定 Campaign 行并读取
+    最新 ``event_seq``，再递增并插入事件。PostgreSQL 上同一 Campaign 的并发事件
+    写入会被行锁串行化，不会生成相同序号；SQLite 方言忽略 ``FOR UPDATE``，但
+    单事务内顺序写入同样成立，并由 ``uq_campaign_events_campaign_seq`` 唯一约束
+    兜底。``campaign.event_seq`` 可能落后于数据库已提交值，因此取两者较大者。
+    """
+    locked_seq = (
+        await db.execute(
+            select(Campaign.event_seq)
+            .where(Campaign.id == str(campaign.id))
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    base_seq = max(int(locked_seq or 0), int(campaign.event_seq or 0))
+    seq = base_seq + 1
     campaign.event_seq = seq
     event = CampaignEvent(
         campaign_id=str(campaign.id),
@@ -293,6 +310,57 @@ async def load_campaign(db: AsyncSession, campaign_id: str) -> Campaign:
     return campaign
 
 
+async def _lock_campaign_for_update(
+    db: AsyncSession, campaign_id: str
+) -> Campaign | None:
+    """按主键锁定 Campaign 行并刷新（含 ``event_seq``），不存在返回 ``None``。
+
+    统一锁顺序：先 Campaign，再 CampaignGrant，最后 BudgetAccount /
+    ExecutionIntent，所有事件写入路径都先取得 Campaign 行锁，避免并发写入生成
+    相同 ``event_seq``，也避免与撤销/预留路径交叉加锁造成死锁。SQLite 方言会
+    忽略 ``FOR UPDATE``，单事务串行路径由事务与唯一约束兜底；PostgreSQL 生效。
+    """
+    return (
+        await db.execute(
+            select(Campaign)
+            .where(Campaign.id == campaign_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+def _is_unsettled_job_intent(intent: ExecutionIntent) -> bool:
+    """判断执行意图是否属于需要返回的未结作业。
+
+    明确口径：仅返回处于非终态（``UNSETTLED_INTENT_STATES``）且实际预留了预算
+    （``reserved_units > 0``）、已绑定工作流运行（``workflow_run_id``）或已派发
+    到后端（``backend_ref``）的意图。授权时写入的 ``step_key="authorize"`` 初始
+    意图 ``reserved_units=0`` 且无作业引用，不属于在途作业。
+    """
+    if str(intent.state) not in UNSETTLED_INTENT_STATES:
+        return False
+    if (
+        str(intent.step_key or "") == INITIAL_AUTHORIZE_STEP_KEY
+        and int(intent.reserved_units or 0) <= 0
+        and not intent.workflow_run_id
+        and not intent.backend_ref
+    ):
+        return False
+    return (
+        int(intent.reserved_units or 0) > 0
+        or bool(intent.workflow_run_id)
+        or bool(intent.backend_ref)
+    )
+
+
+def _validate_reserve_units(units: Any) -> int:
+    """校验资源预留数量必须是正整数；否则抛 ``BUDGET_CONFLICT(units)``。"""
+    if isinstance(units, bool) or not isinstance(units, int) or units <= 0:
+        raise CampaignRuntimeConflict(REASON_BUDGET_CONFLICT, ("units",))
+    return int(units)
+
+
 async def get_campaign_state(db: AsyncSession, campaign: Campaign) -> dict[str, Any]:
     """读取一致性快照：状态、版本、事件序号、预算聚合与建议版本。"""
     rows = (
@@ -363,7 +431,9 @@ async def authorize_campaign(
     只 flush 不 commit：与路由层幂等快照（或 ``get_db`` 收尾提交）同事务落库。
     校验失败不产生任何写入。
     """
-    campaign = await load_campaign(db, campaign_id)
+    campaign = await _lock_campaign_for_update(db, campaign_id)
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaign 不存在")
     if int(expected_revision) != int(campaign.current_revision):
         raise HTTPException(
             status_code=409,
@@ -418,7 +488,7 @@ async def authorize_campaign(
             grant_id=str(grant.id),
             branch_id=None,
             plan_digest=plan_digest,
-            step_key="authorize",
+            step_key=INITIAL_AUTHORIZE_STEP_KEY,
             attempt=1,
             business_key=business_key,
             state=INTENT_STATE_RESERVED,
@@ -432,7 +502,7 @@ async def authorize_campaign(
         await db.flush()
 
         campaign.status = AUTHORIZED_CAMPAIGN_STATUS
-        append_campaign_event(
+        await append_campaign_event(
             db,
             campaign,
             event_type=EVENT_GRANT_ACCEPTED,
@@ -469,7 +539,9 @@ async def revoke_campaign_grant(
 
     已撤销的重放保持幂等：不改 ``revoked_at``、不重复追加事件。
     """
-    campaign = await load_campaign(db, campaign_id)
+    campaign = await _lock_campaign_for_update(db, campaign_id)
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaign 不存在")
     grant = (
         await db.execute(
             select(CampaignGrant)
@@ -477,6 +549,7 @@ async def revoke_campaign_grant(
                 CampaignGrant.id == grant_id,
                 CampaignGrant.campaign_id == str(campaign.id),
             )
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
@@ -505,12 +578,13 @@ async def revoke_campaign_grant(
     unsettled_jobs = sorted(
         str(intent.workflow_run_id or intent.backend_ref or intent.id)
         for intent in intents
+        if _is_unsettled_job_intent(intent)
     )
 
     if grant.revoked_at is None:
         try:
             grant.revoked_at = utcnow()
-            append_campaign_event(
+            await append_campaign_event(
                 db,
                 campaign,
                 event_type=EVENT_GRANT_REVOKED,
@@ -610,8 +684,7 @@ async def reserve_intent(
     任何半成品；写入意图、``reserve`` 流水、账户 ``reserved`` 与
     ``intent.reserved`` 事件后一并提交。异常路径回滚，保证无半成品。
     """
-    if int(units) < 0:
-        raise CampaignRuntimeConflict(REASON_BUDGET_CONFLICT, ("units",))
+    units = _validate_reserve_units(units)
 
     existing = await lookup_intent_by_business_key(db, business_key)
     if existing is not None:
@@ -632,10 +705,16 @@ async def reserve_intent(
             )
         raise CampaignRuntimeConflict(REASON_KEY_REUSED, ("business_key",))
 
+    # 固定锁顺序：Campaign -> CampaignGrant -> BudgetAccount。
+    campaign = await _lock_campaign_for_update(db, campaign_id)
+    if campaign is None:
+        raise CampaignRuntimeConflict(REASON_CAMPAIGN_NOT_FOUND, ("campaign_id",))
+
     grant = (
         await db.execute(
             select(CampaignGrant)
             .where(CampaignGrant.id == str(grant_id))
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
@@ -652,17 +731,6 @@ async def reserve_intent(
     available = int(account.limit) - int(account.reserved) - int(account.spent)
     if available < int(units):
         raise CampaignRuntimeConflict(REASON_BUDGET_CONFLICT, ("units",))
-
-    campaign = (
-        await db.execute(
-            select(Campaign)
-            .where(Campaign.id == str(campaign_id))
-            .execution_options(populate_existing=True)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if campaign is None:
-        raise CampaignRuntimeConflict(REASON_CAMPAIGN_NOT_FOUND, ("campaign_id",))
 
     try:
         intent = ExecutionIntent(
@@ -693,7 +761,7 @@ async def reserve_intent(
         )
         db.add(entry)
         account.reserved = int(account.reserved) + int(units)
-        append_campaign_event(
+        await append_campaign_event(
             db,
             campaign,
             event_type=EVENT_INTENT_RESERVED,
@@ -872,6 +940,7 @@ __all__ = [
     "EVENT_GRANT_ACCEPTED",
     "EVENT_GRANT_REVOKED",
     "EVENT_INTENT_RESERVED",
+    "INITIAL_AUTHORIZE_STEP_KEY",
     "INTENT_STATE_RESERVED",
     "REASON_BUDGET_ACCOUNT_NOT_FOUND",
     "REASON_BUDGET_CONFLICT",

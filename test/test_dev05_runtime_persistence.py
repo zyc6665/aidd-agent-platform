@@ -26,7 +26,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Header, HTTPException
-from sqlalchemy import CheckConstraint, func, select, text
+from sqlalchemy import CheckConstraint, delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -919,7 +919,8 @@ async def test_revoke_returns_unsettled_jobs_blocks_new_reservation_and_replays(
     assert revoked.status_code == 202, revoked.text
     payload = revoked.json()
     assert payload["code"] == 202
-    expected_unsettled = sorted([initial_intent_id, "job-b", "run-a"])
+    expected_unsettled = sorted(["job-b", "run-a"])
+    assert initial_intent_id not in expected_unsettled
     assert payload["data"] == {
         "status": "revoked",
         "unsettled_jobs": expected_unsettled,
@@ -957,6 +958,14 @@ async def test_revoke_returns_unsettled_jobs_blocks_new_reservation_and_replays(
     assert events[-1].type == "grant.revoked"
     assert events[-1].data["reason"] == "范围变化"
     assert events[-1].data["unsettled_jobs"] == expected_unsettled
+    refreshed = (
+        await db_session.execute(
+            select(Campaign)
+            .where(Campaign.id == campaign_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert refreshed.event_seq == 5
 
     # SSE 续读：after=3 只返回 4、5 且序号单调。
     tail = await api_client.get(
@@ -1215,6 +1224,23 @@ async def test_reserve_intent_interruption_rolls_back_and_retry_reserves_once(
     assert await _count(db_session, ExecutionIntent) == 1
     assert await _count(db_session, BudgetEntry) == 1
     assert await _count(db_session, CampaignEvent) == 1
+    campaign_after_retry = (
+        await db_session.execute(
+            select(Campaign)
+            .where(Campaign.id == seed.campaign_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert campaign_after_retry.event_seq == 1
+    retried_events = (
+        await db_session.execute(
+            select(CampaignEvent)
+            .where(CampaignEvent.campaign_id == seed.campaign_id)
+            .order_by(CampaignEvent.seq.asc())
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    assert [event.seq for event in retried_events] == [1]
 
     replay = await runtime_service.reserve_intent(
         db_session,
@@ -1472,6 +1498,489 @@ async def test_plan_digest_payload_references_and_sse_format(
         "id: 2\nevent: intent.reserved\n"
         f"data: {json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}\n\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# 评审回归：幂等重放权限复验 / unsettled_jobs 口径 / units 校验 / 事件序号锁
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_idempotent_replay_rechecks_project_permission_after_member_removed(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    research_mode_enabled: None,
+) -> None:
+    """成员被移出项目后，同幂等键重放 authorize/revoke 必须被实时权限拒绝。"""
+    campaign_id, digest = await _create_campaign(
+        api_client, db_session, project_env, key="replay-perm-create"
+    )
+    auth_body = _authorize_body(digest, budget_limit=10)
+    first_auth = await _post_authorize(
+        api_client, campaign_id, auth_body, key="replay-perm-auth"
+    )
+    assert first_auth.status_code == 202, first_auth.text
+    auth_payload = first_auth.json()
+    grant_id = auth_payload["data"]["grant_id"]
+
+    revoke_url = f"/api/v1/campaigns/{campaign_id}/grants/{grant_id}/revoke"
+    revoke_body = {"expected_revision": 1, "reason": "权限复验"}
+    first_revoke = await api_client.post(
+        revoke_url,
+        headers=_headers(OWNER_TOKEN, key="replay-perm-revoke"),
+        json=revoke_body,
+    )
+    assert first_revoke.status_code == 202, first_revoke.text
+    revoke_payload = first_revoke.json()
+    assert await _count(db_session, CampaignEvent) == 2
+
+    # 移除 owner 的项目成员资格：走真实 require_project_role 数据库校验。
+    await db_session.execute(
+        delete(ProjectMember).where(
+            ProjectMember.project_id == project_env.project_id,
+            ProjectMember.user_id == str(project_env.users["owner"].id),
+        )
+    )
+    await db_session.commit()
+
+    denied_auth = await _post_authorize(
+        api_client, campaign_id, auth_body, key="replay-perm-auth"
+    )
+    assert denied_auth.status_code in {403, 404}, denied_auth.text
+    assert denied_auth.status_code != 202
+    denied_revoke = await api_client.post(
+        revoke_url,
+        headers=_headers(OWNER_TOKEN, key="replay-perm-revoke"),
+        json=revoke_body,
+    )
+    assert denied_revoke.status_code in {403, 404}, denied_revoke.text
+    assert denied_revoke.status_code != 202
+    assert await _count(db_session, CampaignEvent) == 2
+
+    # 恢复成员资格后，原幂等键仍能重放首响快照（202 且 body 一致）。
+    db_session.add(
+        ProjectMember(
+            project_id=project_env.project_id,
+            user_id=str(project_env.users["owner"].id),
+            role="owner",
+        )
+    )
+    await db_session.commit()
+
+    restored_auth = await _post_authorize(
+        api_client, campaign_id, auth_body, key="replay-perm-auth"
+    )
+    assert restored_auth.status_code == 202, restored_auth.text
+    assert restored_auth.json() == auth_payload
+    restored_revoke = await api_client.post(
+        revoke_url,
+        headers=_headers(OWNER_TOKEN, key="replay-perm-revoke"),
+        json=revoke_body,
+    )
+    assert restored_revoke.status_code == 202, restored_revoke.text
+    assert restored_revoke.json() == revoke_payload
+    assert await _count(db_session, CampaignEvent) == 2
+
+
+@pytest.mark.asyncio
+async def test_idempotent_create_replay_rechecks_project_permission_after_removed(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    research_mode_enabled: None,
+) -> None:
+    """创建端点同样在幂等重放前复验项目写权限。"""
+    project_id = project_env.project_id
+    first = await _post_campaign(api_client, project_id, key="create-perm-key")
+    assert first.status_code == 201, first.text
+    first_payload = first.json()
+
+    await db_session.execute(
+        delete(ProjectMember).where(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == str(project_env.users["owner"].id),
+        )
+    )
+    await db_session.commit()
+
+    denied = await _post_campaign(api_client, project_id, key="create-perm-key")
+    assert denied.status_code in {403, 404}, denied.text
+    assert denied.status_code != 201
+    assert await _count(db_session, Campaign) == 1
+
+    db_session.add(
+        ProjectMember(
+            project_id=project_id,
+            user_id=str(project_env.users["owner"].id),
+            role="owner",
+        )
+    )
+    await db_session.commit()
+    restored = await _post_campaign(api_client, project_id, key="create-perm-key")
+    assert restored.status_code == 201, restored.text
+    assert restored.json() == first_payload
+    assert await _count(db_session, Campaign) == 1
+
+
+@pytest.mark.asyncio
+async def test_revoke_excludes_initial_authorize_intent_and_lists_only_real_jobs(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    research_mode_enabled: None,
+) -> None:
+    campaign_id, digest = await _create_campaign(
+        api_client, db_session, project_env, key="unsettled-create"
+    )
+    authorized = await _post_authorize(
+        api_client,
+        campaign_id,
+        _authorize_body(digest, budget_limit=10),
+        key="unsettled-auth",
+    )
+    assert authorized.status_code == 202, authorized.text
+    grant_id = authorized.json()["data"]["grant_id"]
+
+    # 授权后直接撤销：step_key=authorize 且无预留/无作业引用的初始意图不算未结作业。
+    direct_revoke = await api_client.post(
+        f"/api/v1/campaigns/{campaign_id}/grants/{grant_id}/revoke",
+        headers=_headers(OWNER_TOKEN, key="unsettled-revoke-direct"),
+        json={"expected_revision": 1, "reason": "直接撤销"},
+    )
+    assert direct_revoke.status_code == 202, direct_revoke.text
+    assert direct_revoke.json()["data"] == {
+        "status": "revoked",
+        "unsettled_jobs": [],
+    }
+
+    second_campaign_id, second_digest = await _create_campaign(
+        api_client, db_session, project_env, key="unsettled-create-2"
+    )
+    second_auth = await _post_authorize(
+        api_client,
+        second_campaign_id,
+        _authorize_body(second_digest, budget_limit=10),
+        key="unsettled-auth-2",
+    )
+    assert second_auth.status_code == 202, second_auth.text
+    second_grant_id = second_auth.json()["data"]["grant_id"]
+    reserved = await runtime_service.reserve_intent(
+        db_session,
+        campaign_id=second_campaign_id,
+        grant_id=second_grant_id,
+        business_key="unsettled-reserve-job",
+        plan_digest=second_digest,
+        step_key="screen",
+        units=2,
+    )
+    second_revoke = await api_client.post(
+        f"/api/v1/campaigns/{second_campaign_id}/grants/{second_grant_id}/revoke",
+        headers=_headers(OWNER_TOKEN, key="unsettled-revoke-2"),
+        json={"expected_revision": 1, "reason": "保留在途"},
+    )
+    assert second_revoke.status_code == 202, second_revoke.text
+    assert second_revoke.json()["data"]["unsettled_jobs"] == [reserved.intent_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_units", [0, -1, -5, 1.5, 3.0, "3", True, None])
+async def test_reserve_intent_rejects_non_positive_or_non_integer_units(
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    bad_units,
+) -> None:
+    seed = await _seed_grant(db_session, project_env, limit=10)
+    with pytest.raises(runtime_service.CampaignRuntimeConflict) as exc_info:
+        await runtime_service.reserve_intent(
+            db_session,
+            campaign_id=seed.campaign_id,
+            grant_id=seed.grant_id,
+            business_key=f"bk-bad-units-{bad_units!r}",
+            plan_digest=seed.plan_digest,
+            step_key="screen",
+            units=bad_units,
+        )
+    assert exc_info.value.reason == runtime_service.REASON_BUDGET_CONFLICT
+    assert exc_info.value.fields == ("units",)
+    assert await _count(db_session, ExecutionIntent) == 0
+    assert await _count(db_session, BudgetEntry) == 0
+    assert await _count(db_session, CampaignEvent) == 0
+    account = (
+        await db_session.execute(
+            select(BudgetAccount)
+            .where(BudgetAccount.id == seed.account_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert (account.limit, account.reserved, account.spent) == (10, 0, 0)
+    campaign = (
+        await db_session.execute(
+            select(Campaign)
+            .where(Campaign.id == seed.campaign_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert campaign.event_seq == 0
+
+
+@pytest.mark.asyncio
+async def test_event_writers_lock_campaign_row_for_update(
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = await _seed_grant(db_session, project_env, limit=10)
+    lock_statements: list[object] = []
+    original_execute = db_session.execute
+
+    async def spy_execute(statement, *args, **kwargs):
+        if getattr(statement, "_for_update_arg", None) is not None:
+            descriptions = getattr(statement, "column_descriptions", ())
+            if any(item.get("entity") is Campaign for item in descriptions):
+                lock_statements.append(statement)
+        return await original_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", spy_execute)
+
+    authorized = await runtime_service.authorize_campaign(
+        db_session,
+        campaign_id=seed.campaign_id,
+        actor_id=str(project_env.users["owner"].id),
+        expected_revision=1,
+        plan_digest=seed.plan_digest,
+        scope_ref="scope:lock:1",
+        budget_limit=10,
+    )
+    assert lock_statements, "authorize_campaign must lock Campaign FOR UPDATE"
+    lock_statements.clear()
+
+    await runtime_service.revoke_campaign_grant(
+        db_session,
+        campaign_id=seed.campaign_id,
+        grant_id=authorized.grant_id,
+        expected_revision=1,
+        reason="锁顺序校验",
+    )
+    assert lock_statements, "revoke_campaign_grant must lock Campaign FOR UPDATE"
+    lock_statements.clear()
+
+    # 另一个 grant 上做预留，避免已撤销授权被拒绝。
+    seed2 = await _seed_grant(db_session, project_env, limit=10)
+    await runtime_service.reserve_intent(
+        db_session,
+        campaign_id=seed2.campaign_id,
+        grant_id=seed2.grant_id,
+        business_key="bk-lock-order",
+        plan_digest=seed2.plan_digest,
+        step_key="screen",
+        units=2,
+    )
+    assert lock_statements, "reserve_intent must lock Campaign FOR UPDATE"
+
+
+async def _seed_file_runtime(factory) -> SimpleNamespace:
+    async with factory() as session:
+        user = User(
+            email="seq-owner@example.com",
+            username="seq-owner",
+            password_hash="test-hash",
+            display_name="seq-owner",
+            role=UserRole.USER.value,
+            status=UserStatus.ACTIVE.value,
+        )
+        organization = Organization(name="Seq Org", slug="seq-org")
+        session.add_all([user, organization])
+        await session.flush()
+        project = Project(
+            organization_id=str(organization.id),
+            created_by=str(user.id),
+            name="Seq Project",
+            goal="seq",
+        )
+        session.add(project)
+        await session.flush()
+        campaign = Campaign(
+            project_id=str(project.id),
+            owner_id=str(user.id),
+            status="draft",
+            current_revision=1,
+            event_seq=0,
+        )
+        session.add(campaign)
+        await session.flush()
+        revision = CampaignRevision(
+            campaign_id=str(campaign.id),
+            revision=1,
+            parent_rev=None,
+            goal="seq goal",
+            snapshot_ref="snap-seq",
+            hard={},
+            preferences={},
+            digest=campaign_revision_digest(goal="seq goal", snapshot_ref="snap-seq"),
+            actor_id=str(user.id),
+        )
+        session.add(revision)
+        await session.flush()
+        plan_digest = runtime_service.campaign_plan_digest(campaign, revision)
+        scope = runtime_service.build_scope(
+            scope_ref="scope:seq:1",
+            project_id=str(project.id),
+            campaign_id=str(campaign.id),
+            revision=1,
+            input_refs=["snap-seq"],
+        )
+        grant = CampaignGrant(
+            campaign_id=str(campaign.id),
+            base_revision=1,
+            actor_id=str(user.id),
+            scope=scope,
+            digest=runtime_service.scope_sha256(scope),
+            expires_at=None,
+            revoked_at=None,
+        )
+        session.add(grant)
+        await session.flush()
+        account = BudgetAccount(
+            grant_id=str(grant.id),
+            resource=runtime_service.RESOURCE_COMPUTE_UNITS,
+            unit=None,
+            limit=10,
+            reserved=0,
+            spent=0,
+        )
+        session.add(account)
+        await session.commit()
+        return SimpleNamespace(
+            campaign_id=str(campaign.id),
+            grant_id=str(grant.id),
+            plan_digest=plan_digest,
+        )
+
+
+@pytest.mark.asyncio
+async def test_event_seq_refreshes_stale_campaign_and_rollback_keeps_seq_contiguous(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'event_seq.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        seed = await _seed_file_runtime(factory)
+
+        async with factory() as session_a:
+            # session_a 拿到 event_seq=0 的对象后提交事务（对象仍在 identity map，
+            # expire_on_commit=False），随后另一个 session 写入 seq=1。
+            stale = (
+                await session_a.execute(
+                    select(Campaign)
+                    .where(Campaign.id == seed.campaign_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one()
+            assert stale.event_seq == 0
+            await session_a.commit()
+
+            async with factory() as session_b:
+                writer = (
+                    await session_b.execute(
+                        select(Campaign)
+                        .where(Campaign.id == seed.campaign_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one()
+                first = await runtime_service.append_campaign_event(
+                    session_b,
+                    writer,
+                    event_type="intent.reserved",
+                    data={"n": 1},
+                    correlation_id="c1",
+                )
+                await session_b.flush()
+                await session_b.commit()
+                assert first.seq == 1
+                assert writer.event_seq == 1
+
+            # 用过期对象追加事件：必须先锁行并读取 DB 最新 event_seq，生成 seq=2。
+            second = await runtime_service.append_campaign_event(
+                session_a,
+                stale,
+                event_type="intent.reserved",
+                data={"n": 2},
+                correlation_id="c2",
+            )
+            await session_a.flush()
+            assert second.seq == 2
+            assert stale.event_seq == 2
+            await session_a.commit()
+
+            # 失败回滚：已 flush 的 seq=3 不落库、不跳号；campaign.event_seq 同步回退。
+            third = await runtime_service.append_campaign_event(
+                session_a,
+                stale,
+                event_type="intent.reserved",
+                data={"n": 3},
+                correlation_id="c3",
+            )
+            await session_a.flush()
+            assert third.seq == 3
+            assert stale.event_seq == 3
+            await session_a.rollback()
+
+            async with factory() as verify:
+                events = (
+                    await verify.execute(
+                        select(CampaignEvent)
+                        .where(CampaignEvent.campaign_id == seed.campaign_id)
+                        .order_by(CampaignEvent.seq.asc())
+                    )
+                ).scalars().all()
+                campaign = (
+                    await verify.execute(
+                        select(Campaign)
+                        .where(Campaign.id == seed.campaign_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one()
+                assert [event.seq for event in events] == [1, 2]
+                assert campaign.event_seq == 2
+
+                retry_event = await runtime_service.append_campaign_event(
+                    verify,
+                    campaign,
+                    event_type="intent.reserved",
+                    data={"n": 4},
+                    correlation_id="c4",
+                )
+                await verify.flush()
+                await verify.commit()
+                assert retry_event.seq == 3
+                assert campaign.event_seq == 3
+
+            async with factory() as final:
+                final_events = (
+                    await final.execute(
+                        select(CampaignEvent)
+                        .where(CampaignEvent.campaign_id == seed.campaign_id)
+                        .order_by(CampaignEvent.seq.asc())
+                    )
+                ).scalars().all()
+                final_campaign = (
+                    await final.execute(
+                        select(Campaign)
+                        .where(Campaign.id == seed.campaign_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one()
+                assert [event.seq for event in final_events] == [1, 2, 3]
+                assert len({event.seq for event in final_events}) == 3
+                assert final_campaign.event_seq == 3
+    finally:
+        await engine.dispose()
 
 
 # ---------------------------------------------------------------------------
