@@ -472,6 +472,42 @@
         "title": "ApiEnvelope[AgentDefinitionsResponse]",
         "type": "object"
       },
+      "ApiEnvelope_AuthorizeResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AuthorizeResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[AuthorizeResponse]",
+        "type": "object"
+      },
       "ApiEnvelope_CampaignCreateResponse_": {
         "properties": {
           "code": {
@@ -506,6 +542,222 @@
           "timestamp"
         ],
         "title": "ApiEnvelope[CampaignCreateResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_CampaignListResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CampaignListResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CampaignListResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_CampaignMembersResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CampaignMembersResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CampaignMembersResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_CampaignStateResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CampaignStateResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CampaignStateResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_CapabilitiesResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CapabilitiesResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CapabilitiesResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_PreviewResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/PreviewResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[PreviewResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_RevokeGrantResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/RevokeGrantResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[RevokeGrantResponse]",
         "type": "object"
       },
       "ArtifactContract": {
@@ -781,6 +1033,33 @@
         "title": "AuthorizeRequest",
         "type": "object"
       },
+      "AuthorizeResponse": {
+        "description": "``POST /campaigns/{c}/authorize`` 的 202 数据体。",
+        "properties": {
+          "grant_id": {
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "intent_id": {
+            "minLength": 1,
+            "title": "Intent Id",
+            "type": "string"
+          },
+          "state": {
+            "minLength": 1,
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_id",
+          "intent_id",
+          "state"
+        ],
+        "title": "AuthorizeResponse",
+        "type": "object"
+      },
       "Body_convert_sdf_to_pdb_api_v1_files_convert_sdf_to_pdb_post": {
         "properties": {
           "file": {
@@ -980,6 +1259,33 @@
         "title": "BranchCommandRequest",
         "type": "object"
       },
+      "CampaignBudget": {
+        "description": "Campaign 预算快照（契约中 budget 为可空对象）。",
+        "properties": {
+          "limit": {
+            "minimum": 0.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "reserved": {
+            "minimum": 0.0,
+            "title": "Reserved",
+            "type": "integer"
+          },
+          "spent": {
+            "minimum": 0.0,
+            "title": "Spent",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit",
+          "reserved",
+          "spent"
+        ],
+        "title": "CampaignBudget",
+        "type": "object"
+      },
       "CampaignCreateRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1025,6 +1331,162 @@
           "revision"
         ],
         "title": "CampaignCreateResponse",
+        "type": "object"
+      },
+      "CampaignListItem": {
+        "additionalProperties": false,
+        "properties": {
+          "campaign_id": {
+            "minLength": 1,
+            "title": "Campaign Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "campaign_id",
+          "revision",
+          "status"
+        ],
+        "title": "CampaignListItem",
+        "type": "object"
+      },
+      "CampaignListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CampaignListItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CampaignListResponse",
+        "type": "object"
+      },
+      "CampaignMemberItem": {
+        "additionalProperties": false,
+        "properties": {
+          "instance_id": {
+            "minLength": 1,
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "member_epoch": {
+            "minimum": 0.0,
+            "title": "Member Epoch",
+            "type": "integer"
+          },
+          "mode": {
+            "minLength": 1,
+            "title": "Mode",
+            "type": "string"
+          },
+          "status": {
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          },
+          "thread_id": {
+            "minLength": 1,
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id",
+          "thread_id",
+          "mode",
+          "member_epoch",
+          "status"
+        ],
+        "title": "CampaignMemberItem",
+        "type": "object"
+      },
+      "CampaignMembersResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CampaignMemberItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "roster_version": {
+            "minimum": 0.0,
+            "title": "Roster Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "roster_version",
+          "items"
+        ],
+        "title": "CampaignMembersResponse",
+        "type": "object"
+      },
+      "CampaignStateResponse": {
+        "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CampaignBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_seq": {
+            "minimum": 0.0,
+            "title": "Last Seq",
+            "type": "integer"
+          },
+          "recommendation_version": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommendation Version"
+          },
+          "revision": {
+            "minimum": 0.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "revision",
+          "last_seq",
+          "budget",
+          "recommendation_version"
+        ],
+        "title": "CampaignStateResponse",
         "type": "object"
       },
       "CancelJobRequest": {
@@ -1344,6 +1806,46 @@
           }
         },
         "title": "CandidateUpdate",
+        "type": "object"
+      },
+      "CapabilitiesResponse": {
+        "additionalProperties": false,
+        "description": "能力目录响应数据。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CapabilityItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CapabilitiesResponse",
+        "type": "object"
+      },
+      "CapabilityItem": {
+        "additionalProperties": false,
+        "description": "能力目录条目：契约仅暴露 ``id`` / ``version`` 两字段。",
+        "properties": {
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "version": {
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "title": "CapabilityItem",
         "type": "object"
       },
       "CompoundCreate": {
@@ -3264,6 +3766,57 @@
         "title": "PreviewRequest",
         "type": "object"
       },
+      "PreviewResponse": {
+        "additionalProperties": false,
+        "description": "只读预演响应数据（不含内部执行字段，模型不得追加额外字段）。",
+        "properties": {
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blockers",
+            "type": "array"
+          },
+          "cost_bound": {
+            "minimum": 0.0,
+            "title": "Cost Bound",
+            "type": "integer"
+          },
+          "inputs": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Inputs",
+            "type": "array"
+          },
+          "plan_digest": {
+            "minLength": 1,
+            "title": "Plan Digest",
+            "type": "string"
+          },
+          "plan_ref": {
+            "minLength": 1,
+            "title": "Plan Ref",
+            "type": "string"
+          },
+          "scope_ref": {
+            "minLength": 1,
+            "title": "Scope Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_ref",
+          "plan_digest",
+          "scope_ref",
+          "cost_bound",
+          "blockers",
+          "inputs"
+        ],
+        "title": "PreviewResponse",
+        "type": "object"
+      },
       "ProjectCreate": {
         "additionalProperties": false,
         "properties": {
@@ -3862,6 +4415,51 @@
           "expected_revision"
         ],
         "title": "RevisionRequest",
+        "type": "object"
+      },
+      "RevokeGrantRequest": {
+        "additionalProperties": false,
+        "description": "``POST /campaigns/{c}/grants/{g}/revoke`` 请求体。",
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "reason": {
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "reason"
+        ],
+        "title": "RevokeGrantRequest",
+        "type": "object"
+      },
+      "RevokeGrantResponse": {
+        "description": "``POST /campaigns/{c}/grants/{g}/revoke`` 的 202 数据体。",
+        "properties": {
+          "status": {
+            "minLength": 1,
+            "title": "Status",
+            "type": "string"
+          },
+          "unsettled_jobs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsettled Jobs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "unsettled_jobs"
+        ],
+        "title": "RevokeGrantResponse",
         "type": "object"
       },
       "RuntimeArtifactManifest": {
@@ -8801,9 +9399,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Get Campaign Api V1 Campaigns  C  Get",
-                  "type": "object"
+                  "$ref": "#/components/schemas/ApiEnvelope_CampaignStateResponse_"
                 }
               }
             },
@@ -8844,6 +9440,16 @@
               "title": "C",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -8861,9 +9467,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Authorize Campaign Api V1 Campaigns  C  Authorize Post",
-                  "type": "object"
+                  "$ref": "#/components/schemas/ApiEnvelope_AuthorizeResponse_"
                 }
               }
             },
@@ -8960,10 +9564,10 @@
         ]
       }
     },
-    "/api/v1/campaigns/{c}/events": {
+    "/api/v1/campaigns/{c}/capabilities": {
       "get": {
-        "description": "按授权可见范围续读有序事件（支持 ``after`` / Last-Event-ID）。",
-        "operationId": "read_campaign_events_api_v1_campaigns__c__events_get",
+        "description": "查当前 Campaign 项目下统一可执行能力目录（真实可用工具 + 虚拟内置能力）。\n\n虚拟能力以 ``version=\"virtual\"`` 明确标识；真实工具版本若与保留字 ``virtual``\n冲突则包装为 ``real:<version>``。停用/下架/非公开/失活/废弃版本工具不会出现在\n结果中。``cursor`` 为 offset 字符串，``limit`` 默认 50、上限 100；数字参数原始\n字符串长度超过 32 位或越界统一返回 422。",
+        "operationId": "list_campaign_capabilities_api_v1_campaigns__c__capabilities_get",
         "parameters": [
           {
             "in": "path",
@@ -8976,13 +9580,53 @@
           },
           {
             "in": "query",
-            "name": "after",
+            "name": "cursor",
             "required": false,
             "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "After",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -8991,9 +9635,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Read Campaign Events Api V1 Campaigns  C  Events Get",
-                  "type": "object"
+                  "$ref": "#/components/schemas/ApiEnvelope_CapabilitiesResponse_"
                 }
               }
             },
@@ -9015,7 +9657,162 @@
             "HTTPBearer": []
           }
         ],
+        "summary": "List Campaign Capabilities",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/events": {
+      "get": {
+        "description": "按授权可见范围续读有序事件（支持 ``after`` / Last-Event-ID）。",
+        "operationId": "read_campaign_events_api_v1_campaigns__c__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "summary": "Read Campaign Events",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/grants/{g}/revoke": {
+      "post": {
+        "description": "撤销授权并阻止新派发；保留在途预留并返回未结作业列表。",
+        "operationId": "revoke_grant_api_v1_campaigns__c__grants__g__revoke_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "g",
+            "required": true,
+            "schema": {
+              "title": "G",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RevokeGrantResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Revoke Grant",
         "tags": [
           "研究任务"
         ]
@@ -9150,9 +9947,57 @@
         ]
       }
     },
+    "/api/v1/campaigns/{c}/members": {
+      "get": {
+        "description": "列出 Campaign 参与者（从项目内研究线程只读投影，不返回其他任务线程）。",
+        "operationId": "get_campaign_members_api_v1_campaigns__c__members_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CampaignMembersResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Campaign Members",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
     "/api/v1/campaigns/{c}/preview": {
       "post": {
-        "description": "预演计划，返回 plan_digest、成本上限、阻塞项与受影响分支。",
+        "description": "只读预演当前修订的计划摘要、成本上界与阻塞项。\n\n``X-Idempotency-Key`` 必填：同键同文重放首响 200 快照，同键异文 40905。\n版本不匹配返回 409 且 ``data.reason = STALE_REVISION``（不放行任何写入）。\n预演不创建/修改业务记录，也不派发任何作业。",
         "operationId": "preview_campaign_api_v1_campaigns__c__preview_post",
         "parameters": [
           {
@@ -9161,6 +10006,16 @@
             "required": true,
             "schema": {
               "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
               "type": "string"
             }
           }
@@ -9180,9 +10035,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Preview Campaign Api V1 Campaigns  C  Preview Post",
-                  "type": "object"
+                  "$ref": "#/components/schemas/ApiEnvelope_PreviewResponse_"
                 }
               }
             },
@@ -16306,6 +17159,86 @@
       }
     },
     "/api/v1/projects/{p}/campaigns": {
+      "get": {
+        "description": "列出项目下研究任务（``updated_at desc, id desc``，offset cursor 分页）。",
+        "operationId": "list_campaigns_api_v1_projects__p__campaigns_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "p",
+            "required": true,
+            "schema": {
+              "title": "P",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CampaignListResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Campaigns",
+        "tags": [
+          "研究任务"
+        ]
+      },
       "post": {
         "description": "在项目下创建 Campaign、初始 Revision 与主线程。\n\n``X-Idempotency-Key`` 必填；同键同文重放返回首响 201 快照，同键异文 409。\n成功固定返回 HTTP 201 与统一信封（data 含 campaign_id/thread_id/revision）。",
         "operationId": "create_campaign_api_v1_projects__p__campaigns_post",

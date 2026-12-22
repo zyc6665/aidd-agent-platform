@@ -419,3 +419,57 @@ export function createHandoffDraft(
     withIdempotency(config, idempotencyKey)
   )
 }
+
+// ---------------------------------------------------------------------------
+// 工作台读取（DEV04：campaign 列表 / 参与者名单）
+// ---------------------------------------------------------------------------
+
+export interface CampaignListItem {
+  campaign_id: string
+  revision: number
+  status: CampaignStatus | string
+}
+
+export interface CampaignListResult {
+  items: CampaignListItem[]
+}
+
+export interface CampaignListParams {
+  cursor?: string
+  limit?: string
+}
+
+/** GET /projects/{p}/campaigns —— 列出项目研究任务（200，offset cursor 分页）。 */
+export function listCampaigns(
+  projectId: string,
+  params?: CampaignListParams,
+  config?: RequestOptions
+) {
+  return get<CampaignListResult, CampaignListParams>(
+    `${PROJECTS_BASE}/${enc(projectId)}/campaigns`,
+    params,
+    config
+  )
+}
+
+export interface CampaignMemberItem {
+  instance_id: string
+  thread_id: string
+  mode: string
+  member_epoch: number
+  status: string
+}
+
+export interface CampaignMembersResult {
+  roster_version: number
+  items: CampaignMemberItem[]
+}
+
+/** GET /campaigns/{c}/members —— 列出研究任务参与者（200，只读投影）。 */
+export function listCampaignMembers(campaignId: string, config?: RequestOptions) {
+  return get<CampaignMembersResult>(
+    `${CAMPAIGNS_BASE}/${enc(campaignId)}/members`,
+    undefined,
+    config
+  )
+}
