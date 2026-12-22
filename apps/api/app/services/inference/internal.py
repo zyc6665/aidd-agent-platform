@@ -169,30 +169,55 @@ def _is_numeric_host_alias(host: str) -> bool:
     return False
 
 
-def _hostname_resolution_is_internal(host: str) -> bool:
-    """解析内网主机名，要求所有解析出的地址都命中内网白名单。
+@dataclass(frozen=True, slots=True)
+class ResolvedInternalEndpoint:
+    """已校验内网端点的固定连接目标。
 
-    ``socket.getaddrinfo`` 解析成功时，全部结果必须是 loopback、RFC1918
-    或允许的私网 IPv6 地址，任一外部地址即拒绝；解析失败（例如离线环境
-    中集群 DNS 尚未就绪或测试离线解析器）时按现有离线语义接受该单标签
-    服务名/内网后缀主机名，由实际调用时的内网 DNS 解析。
+    ``url`` 是规范化后的端点（保留原主机名用于 Host 头），``host`` 是去掉
+    方括号/尾点的原主机名，``addresses`` 是校验阶段解析并固定的 IP 集合。
+    实际传输层只能连接这些 IP，不得在连接阶段重新解析主机名。
+    """
+
+    url: str
+    host: str
+    addresses: tuple[str, ...]
+
+
+def _resolve_internal_host(host: str) -> tuple[str, ...]:
+    """解析内网主机名并返回全部已校验的 IP 字符串。
+
+    全部解析结果必须命中内网白名单，任一外部地址即拒绝；解析失败或没有
+    任何地址时同样拒绝，绝不允许把无法校验的主机名交给连接阶段再解析，
+    避免 DNS TOCTOU / rebinding 绕过白名单。
     """
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return True
-    for info in infos:
-        sockaddr = info[4]
+    except OSError as exc:
+        raise ExternalEndpointRejected(
+            f"拒绝无法解析的内网端点主机: {host}"
+        ) from exc
+    addresses: list[str] = []
+    for info in infos or ():
+        sockaddr = info[4] if len(info) > 4 else None
         if not sockaddr:
             continue
         address = str(sockaddr[0]).split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(address)
-        except ValueError:
-            return False
+        except ValueError as exc:
+            raise ExternalEndpointRejected(
+                f"拒绝无法解析为 IP 的端点主机: {host}"
+            ) from exc
         if not _ip_is_internal(ip):
-            return False
-    return True
+            raise ExternalEndpointRejected(
+                f"拒绝解析到公网/外部地址的端点: {host}"
+            )
+        normalized = str(ip)
+        if normalized not in addresses:
+            addresses.append(normalized)
+    if not addresses:
+        raise ExternalEndpointRejected(f"拒绝无解析地址的内网端点主机: {host}")
+    return tuple(addresses)
 
 
 def _hostname_has_valid_labels(host: str) -> bool:
@@ -214,8 +239,8 @@ def _hostname_is_internal(host: str) -> bool:
     return any(host.endswith(suffix) for suffix in _INTERNAL_HOST_SUFFIXES)
 
 
-def validate_internal_endpoint(url: str) -> str:
-    """校验并返回规范化的内网推理端点 URL。
+def resolve_internal_endpoint(url: str) -> ResolvedInternalEndpoint:
+    """校验并解析内网推理端点，返回固定连接目标。
 
     仅接受 ``http``/``https``、无 userinfo/查询串/片段、合法端口，且主机为
     loopback、RFC1918 私网、内网后缀或单标签服务名。公网 IP / 公网域名抛
@@ -223,8 +248,9 @@ def validate_internal_endpoint(url: str) -> str:
 
     数字地址别名（十六进制、十进制整数、八进制、简写、混合进制及
     IPv4-mapped IPv6）一律拒绝；单标签主机名不得以数字或 ``0x`` 开头。
-    非 IP 主机名会尝试解析，解析出的所有地址必须命中内网白名单；
-    解析失败的内网服务名按离线语义接受，由实际调用时的内网 DNS 解析。
+    非 IP 主机名会在此处解析：解析失败或任一地址不在内网白名单内均拒绝，
+    成功时把解析出的全部 IP 固定在返回值中，供实际连接阶段固定拨号，连接
+    时不得再解析主机名（消除 DNS TOCTOU / rebinding 窗口）。
     """
     if not isinstance(url, str):
         raise InvalidEndpointError("endpoint 必须为字符串")
@@ -280,21 +306,20 @@ def validate_internal_endpoint(url: str) -> str:
             raise InvalidEndpointError(f"endpoint 主机名非法: {host}")
         if not _ip_is_internal(ip):
             raise ExternalEndpointRejected(f"拒绝公网/外部 IP 端点: {host}")
+        addresses: tuple[str, ...] = (str(ip),)
     elif _is_numeric_host_alias(host):
         ip = _is_ip_literal(host)
         if not isinstance(ip, ipaddress.IPv4Address):
             raise ExternalEndpointRejected(f"拒绝数字地址别名端点: {host}")
         if not _ip_is_internal(ip):
             raise ExternalEndpointRejected(f"拒绝公网/外部 IP 端点: {host}")
+        addresses = (str(ip),)
     else:
         if not _hostname_has_valid_labels(host):
             raise InvalidEndpointError(f"endpoint 主机名非法: {host}")
         if not _hostname_is_internal(host):
             raise ExternalEndpointRejected(f"拒绝公网/外部域名端点: {host}")
-        if not _hostname_resolution_is_internal(host):
-            raise ExternalEndpointRejected(
-                f"拒绝解析到公网/外部地址的端点: {host}"
-            )
+        addresses = _resolve_internal_host(host)
 
     path = parsed.path or ""
     if path:
@@ -308,8 +333,16 @@ def validate_internal_endpoint(url: str) -> str:
     host_part = f"[{host}]" if ":" in host else host
     is_default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     netloc_out = host_part if port is None or is_default_port else f"{host_part}:{port}"
-    return f"{scheme}://{netloc_out}{path}"
+    return ResolvedInternalEndpoint(
+        url=f"{scheme}://{netloc_out}{path}",
+        host=host,
+        addresses=addresses,
+    )
 
+
+def validate_internal_endpoint(url: str) -> str:
+    """校验并返回规范化的内网推理端点 URL（连接目标以固定 IP 见解析接口）。"""
+    return resolve_internal_endpoint(url).url
 
 def validate_credentials_ref(ref: str | None) -> str | None:
     """校验逻辑凭据引用；仅接受 ``None`` 或 ``secretref:<name>``。"""
@@ -737,6 +770,10 @@ class InternalInferenceAdapter:
     - 校验通过后把同一份配置快照显式传给 :func:`app.agent.llm.chat` /
       :func:`app.agent.llm.chat_stream_events`，底层客户端不再二次读取全局
       配置，避免校验后环境变量变化造成端点/凭据漂移；
+    - 校验阶段解析出的内网 IP 随快照固定并传给底层客户端，连接阶段只拨号
+      这些已校验 IP，不再重新解析主机名（DNS TOCTOU / rebinding 防护）；
+    - 适配器调用底层客户端时显式关闭环境代理（``trust_env=False``），
+      避免 ``HTTP_PROXY``/``HTTPS_PROXY`` 把内网请求导向未校验目标；
     - ``validate_config`` / ``view`` / ``chat`` / ``stream`` 都会重新核对
       当前全局配置与声明配置，配置漂移同样以 :class:`ConfigurationMismatch`
       拒绝。
@@ -787,16 +824,18 @@ class InternalInferenceAdapter:
         """读取一次全局配置并核对声明配置，返回已校验的调用配置快照。
 
         声明端点或凭据与全局不一致时抛 :class:`ConfigurationMismatch`，
-        公网端点抛 :class:`ExternalEndpointRejected`；返回的快照只包含本次
-        校验通过的目标地址、凭据、模型与超时，供底层客户端直接使用且不再
-        重读环境变量。快照仅作为局部变量传递给客户端，不挂在适配器实例上。
+        公网端点或无法解析/非内网地址抛 :class:`ExternalEndpointRejected`；
+        返回的快照包含本次校验通过的目标地址、凭据、模型、超时，以及校验
+        阶段解析并固定的 IP 集合，供底层客户端直接使用且不再重读环境变量、
+        也不再重新解析主机名。快照仅作为局部变量传递给客户端，不挂在适配器
+        实例上。
         """
         effective = llm.llm_settings()
-        effective_endpoint = validate_internal_endpoint(
+        effective_target = resolve_internal_endpoint(
             str(effective.get("base_url") or "")
         )
-        declared_endpoint = validate_internal_endpoint(self._endpoint_input)
-        if declared_endpoint != effective_endpoint:
+        declared_target = resolve_internal_endpoint(self._endpoint_input)
+        if declared_target.url != effective_target.url:
             raise ConfigurationMismatch(
                 "适配器端点配置与底层客户端生效配置不一致，拒绝调用"
             )
@@ -810,10 +849,11 @@ class InternalInferenceAdapter:
         except (TypeError, ValueError):
             timeout = 180.0
         return {
-            "base_url": effective_endpoint,
+            "base_url": effective_target.url,
             "api_key": str(effective.get("api_key") or ""),
             "model": str(effective.get("model") or self._model or llm.DEFAULT_MODEL),
             "timeout": timeout,
+            "pinned_addresses": effective_target.addresses,
         }
 
     def _validated_settings_snapshot(self) -> dict[str, Any]:
@@ -861,6 +901,8 @@ class InternalInferenceAdapter:
             "model": model or self._model,
             "temperature": temperature,
             "config": snapshot,
+            "trust_env": False,
+            "pinned_addresses": snapshot["pinned_addresses"],
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
@@ -885,6 +927,8 @@ class InternalInferenceAdapter:
             "model": model or self._model,
             "temperature": temperature,
             "config": snapshot,
+            "trust_env": False,
+            "pinned_addresses": snapshot["pinned_addresses"],
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
@@ -915,7 +959,9 @@ __all__ = [
     "InvalidDeploymentSpecError",
     "InvalidEndpointError",
     "InvalidInferenceConfigError",
+    "ResolvedInternalEndpoint",
     "register_internal_deployment",
+    "resolve_internal_endpoint",
     "validate_credentials_ref",
     "validate_internal_endpoint",
     "validate_internal_residency",

@@ -18,8 +18,10 @@ import json
 import socket
 import sys
 import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 import pytest
@@ -63,21 +65,36 @@ async def db() -> AsyncSession:
     await engine.dispose()
 
 
+_TEST_INTERNAL_HOST_ADDRESSES: dict[str, tuple[str, ...]] = {
+    "localhost": ("127.0.0.1",),
+    "llm-gateway": ("10.0.0.5",),
+    "llm.default.svc.cluster.local": ("10.0.0.6",),
+    "inference.internal": ("10.0.0.7",),
+    "model.local": ("10.0.0.8",),
+    "api.svc": ("10.0.0.9",),
+}
+
+
+def _addrinfo_records(*addresses: str):
+    return [
+        (
+            socket.AF_INET6 if ":" in address else socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            (address, 0),
+        )
+        for address in addresses
+    ]
+
+
 @pytest.fixture(autouse=True)
 def _offline_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
-    """测试进程不发起真实 DNS 查询：仅 localhost 可解析，其余按离线失败处理。"""
+    """测试进程不发起真实 DNS 查询：仅已知内网测试主机名映射到内网地址。"""
 
     def fake_getaddrinfo(host: Any = None, *args: Any, **kwargs: Any):
-        if host == "localhost":
-            return [
-                (
-                    socket.AF_INET,
-                    socket.SOCK_STREAM,
-                    socket.IPPROTO_TCP,
-                    "",
-                    ("127.0.0.1", 0),
-                )
-            ]
+        if host in _TEST_INTERNAL_HOST_ADDRESSES:
+            return _addrinfo_records(*_TEST_INTERNAL_HOST_ADDRESSES[host])
         raise socket.gaierror(socket.EAI_NONAME, "offline test resolver")
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
@@ -125,6 +142,67 @@ def _load_offline_checker():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+class _LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+@contextmanager
+def _local_llm_server() -> Iterator[tuple[ThreadingHTTPServer, list[dict[str, Any]]]]:
+    """本地回环 OpenAI 兼容桩服务：只记录请求并返回确定性响应。"""
+    received: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: Any, **kwargs: Any) -> None:  # noqa: D401
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+            except ValueError:
+                payload = {}
+            received.append(
+                {
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": payload,
+                }
+            )
+            if payload.get("stream"):
+                status = 200
+                content = (
+                    'data: {"choices":[{"delta":{"content":"direct-chunk"}}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                headers = {"Content-Type": "text/event-stream"}
+            else:
+                status = 200
+                content = json.dumps(
+                    {"choices": [{"message": {"content": "direct-ok"}}]}
+                ).encode("utf-8")
+                headers = {"Content-Type": "application/json"}
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    server = _LocalServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
@@ -261,15 +339,47 @@ def test_validate_internal_endpoint_requires_resolved_addresses_internal(
             with pytest.raises(internal.ExternalEndpointRejected):
                 internal.validate_internal_endpoint(raw)
 
-    # 解析失败（离线集群 DNS 未就绪）：按离线语义接受内网服务名。
+    # 解析失败：不得按离线语义放行给连接阶段再次解析，必须直接拒绝。
     def unresolved(host: Any = None, *args: Any, **kwargs: Any):
         raise socket.gaierror(socket.EAI_NONAME, "unresolved")
 
     monkeypatch.setattr(socket, "getaddrinfo", unresolved)
-    assert (
+    for raw in (
+        "http://llm-gateway:8000/v1",
+        "http://inference.internal/v1",
+        "http://model.local:5000",
+    ):
+        with pytest.raises(internal.ExternalEndpointRejected):
+            internal.validate_internal_endpoint(raw)
+        with pytest.raises(internal.ExternalEndpointRejected):
+            internal.resolve_internal_endpoint(raw)
+
+    # 解析返回空地址列表同样拒绝。
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [])
+    with pytest.raises(internal.ExternalEndpointRejected):
         internal.validate_internal_endpoint("http://llm-gateway:8000/v1")
-        == "http://llm-gateway:8000/v1"
+
+
+def test_resolve_internal_endpoint_pins_validated_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        socket, "getaddrinfo", _fake_resolver("10.0.0.5", "127.0.0.1", "10.0.0.5")
     )
+    resolved = internal.resolve_internal_endpoint(
+        "http://llm-gateway:8000/v1/"
+    )
+    assert resolved.url == "http://llm-gateway:8000/v1"
+    assert resolved.host == "llm-gateway"
+    assert resolved.addresses == ("10.0.0.5", "127.0.0.1")
+
+    literal = internal.resolve_internal_endpoint("http://10.0.0.5:8000/v1")
+    assert literal.host == "10.0.0.5"
+    assert literal.addresses == ("10.0.0.5",)
+
+    ipv6 = internal.resolve_internal_endpoint("http://[::1]:8080/v1")
+    assert ipv6.host == "::1"
+    assert ipv6.addresses == ("::1",)
 
 
 def test_validate_credentials_ref_accepts_only_logical_refs():
@@ -640,6 +750,8 @@ async def test_adapter_delegates_chat_and_stream_to_compatible_client(
     assert kwargs["temperature"] == 0.1
     assert kwargs["max_tokens"] == 256
     assert "api_key" not in kwargs
+    assert kwargs["trust_env"] is False
+    assert kwargs["pinned_addresses"] == ("10.0.0.5",)
 
     override = await adapter.chat(messages, model="other-model")
     assert override == "ok-from-internal"
@@ -654,6 +766,8 @@ async def test_adapter_delegates_chat_and_stream_to_compatible_client(
     assert stream_kwargs["model"] == "internal-qwen"
     assert stream_kwargs["tools"] == [{"name": "x"}]
     assert "api_key" not in stream_kwargs
+    assert stream_kwargs["trust_env"] is False
+    assert stream_kwargs["pinned_addresses"] == ("10.0.0.5",)
 
 
 def test_adapter_view_and_describe_never_leak_key(
@@ -981,6 +1095,227 @@ async def test_adapter_pins_validated_config_snapshot_against_drift(
     dumped = repr(vars(adapter))
     assert key_a not in dumped
     assert key_b not in dumped
+
+
+class _FakeInnerBackend:
+    def __init__(self, failures: set[str] | None = None) -> None:
+        self.calls: list[tuple[str, int]] = []
+        self._failures = failures or set()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any | None = None,
+    ) -> Any:
+        self.calls.append((host, port))
+        if host in self._failures:
+            raise OSError(f"connection failed: {host}")
+        return ("stream", host, port)
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected unix socket")
+
+    async def sleep(self, seconds: float) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_only_dials_validated_addresses():
+    inner = _FakeInnerBackend()
+    backend = llm._PinnedNetworkBackend(
+        inner,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6", "10.0.0.7"),
+    )
+    assert await backend.connect_tcp("gateway.internal", 8000, timeout=1) == (
+        "stream",
+        "10.0.0.5",
+        8000,
+    )
+    assert inner.calls == [("10.0.0.5", 8000)]
+
+    # 主机名不匹配：拒绝且绝不拨号。
+    inner.calls.clear()
+    with pytest.raises(Exception):
+        await backend.connect_tcp("public.invalid", 8000)
+    assert inner.calls == []
+    with pytest.raises(Exception):
+        await backend.connect_tcp("10.0.0.5", 8000)
+    assert inner.calls == []
+
+    # Unix socket 一律拒绝。
+    with pytest.raises(Exception):
+        await backend.connect_unix_socket("/tmp/sock")
+    assert inner.calls == []
+
+    # 首个固定地址失败时只尝试其余已校验地址，仍不解析主机名。
+    failing = _FakeInnerBackend(failures={"10.0.0.5"})
+    fallback = llm._PinnedNetworkBackend(
+        failing,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6"),
+    )
+    assert await fallback.connect_tcp("gateway.internal", 9000) == (
+        "stream",
+        "10.0.0.6",
+        9000,
+    )
+    assert failing.calls == [("10.0.0.5", 9000), ("10.0.0.6", 9000)]
+
+    # 没有固定地址时拒绝构造，避免退化成自由解析。
+    with pytest.raises(ValueError):
+        llm._PinnedNetworkBackend(inner, expected_host="gateway.internal", addresses=())
+
+
+def test_llm_default_client_kwargs_preserve_existing_behavior():
+    # 默认调用方不传新参数：不注入 transport / trust_env，行为与之前一致。
+    assert llm._client_kwargs({"timeout": 3.0}, None) == {"timeout": 3.0}
+    custom = object()
+    assert llm._client_kwargs({"timeout": 3.0}, custom) == {
+        "timeout": 3.0,
+        "transport": custom,
+    }
+
+
+@pytest.mark.asyncio
+async def test_adapter_pins_dns_resolved_ip_and_survives_rebinding(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with _local_llm_server() as (server, received):
+        port = server.server_address[1]
+        endpoint = f"http://gateway.internal:{port}/v1"
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint)
+        monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-rebind-key")
+        monkeypatch.setenv("AGENT_LLM_TIMEOUT_SECONDS", "1")
+        monkeypatch.setenv("AGENT_LLM_RETRIES", "0")
+
+        state = {"calls": 0}
+
+        def rebinding_resolver(host: Any = None, *args: Any, **kwargs: Any):
+            assert host == "gateway.internal"
+            state["calls"] += 1
+            # 首次校验解析到私网 127.0.0.1；连接阶段若再解析会得到不同地址。
+            address = "127.0.0.1" if state["calls"] <= 2 else "127.0.0.2"
+            return _addrinfo_records(address)
+
+        monkeypatch.setattr(socket, "getaddrinfo", rebinding_resolver)
+
+        adapter = internal.InternalInferenceAdapter(
+            {
+                "base_url": endpoint,
+                "model": "internal-qwen",
+                "api_key": "sk-rebind-key",
+            }
+        )
+        result = await adapter.chat([{"role": "user", "content": "hi"}])
+        assert result == "direct-ok"
+        assert state["calls"] == 2
+        assert len(received) == 1
+        assert received[0]["path"] == "/v1/chat/completions"
+        assert received[0]["headers"]["host"] == f"gateway.internal:{port}"
+
+        state["calls"] = 0
+        events = [
+            event
+            async for event in adapter.stream([{"role": "user", "content": "hi"}])
+        ]
+        assert events == [{"type": "content", "text": "direct-chunk"}]
+        assert state["calls"] == 2
+        assert len(received) == 2
+        assert received[1]["headers"]["host"] == f"gateway.internal:{port}"
+
+
+@pytest.mark.asyncio
+async def test_adapter_rejects_unresolved_endpoint_without_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    called: list[str] = []
+
+    async def forbidden_chat(*args: Any, **kwargs: Any) -> str:
+        called.append("chat")
+        return "unexpected"
+
+    async def forbidden_stream(*args: Any, **kwargs: Any):
+        called.append("stream")
+        yield {"type": "content", "text": "unexpected"}
+
+    monkeypatch.setattr(llm, "chat", forbidden_chat)
+    monkeypatch.setattr(llm, "chat_stream_events", forbidden_stream)
+
+    def unresolved(host: Any = None, *args: Any, **kwargs: Any):
+        raise socket.gaierror(socket.EAI_NONAME, "unresolved")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *args, **kwargs: pytest.fail("初次解析失败不得连接"),
+    )
+
+    endpoint = "http://unresolved.internal:8000/v1"
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint)
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-unresolved-key")
+    adapter = internal.InternalInferenceAdapter(
+        {"base_url": endpoint, "model": "internal-qwen", "api_key": "sk-unresolved-key"}
+    )
+    with pytest.raises(internal.ExternalEndpointRejected):
+        adapter.validate_config()
+    with pytest.raises(internal.ExternalEndpointRejected):
+        await adapter.chat([{"role": "user", "content": "hi"}])
+    with pytest.raises(internal.ExternalEndpointRejected):
+        async for _ in adapter.stream([{"role": "user", "content": "hi"}]):
+            pass
+    assert called == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_ignores_environment_proxy_and_connects_directly(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with _local_llm_server() as (target_server, target_received), _local_llm_server() as (
+        proxy_server,
+        proxy_received,
+    ):
+        target_port = target_server.server_address[1]
+        proxy_port = proxy_server.server_address[1]
+        endpoint = f"http://gateway.internal:{target_port}/v1"
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint)
+        monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-proxy-key")
+        monkeypatch.setenv("AGENT_LLM_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("AGENT_LLM_RETRIES", "0")
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            monkeypatch.setenv(name, proxy_url)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_resolver("127.0.0.1"))
+        adapter = internal.InternalInferenceAdapter(
+            {"base_url": endpoint, "model": "internal-qwen", "api_key": "sk-proxy-key"}
+        )
+        assert await adapter.chat([{"role": "user", "content": "hi"}]) == "direct-ok"
+        events = [
+            event
+            async for event in adapter.stream([{"role": "user", "content": "hi"}])
+        ]
+        assert events == [{"type": "content", "text": "direct-chunk"}]
+        assert proxy_received == []
+        assert len(target_received) == 2
+        assert all(
+            item["headers"]["host"] == f"gateway.internal:{target_port}"
+            for item in target_received
+        )
 
 
 def test_inference_package_exports_internal_module():
