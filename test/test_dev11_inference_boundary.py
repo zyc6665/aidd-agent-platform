@@ -16,16 +16,24 @@ import asyncio
 import importlib.util
 import json
 import socket
+import ssl
 import sys
 import threading
+import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
+import httpcore
 import httpx
 import pytest
 import pytest_asyncio
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -149,16 +157,19 @@ class _LocalServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-@contextmanager
-def _local_llm_server() -> Iterator[tuple[ThreadingHTTPServer, list[dict[str, Any]]]]:
-    """本地回环 OpenAI 兼容桩服务：只记录请求并返回确定性响应。"""
-    received: list[dict[str, Any]] = []
-
+def _llm_handler(received: list[dict[str, Any]]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, *args: Any, **kwargs: Any) -> None:  # noqa: D401
             return
+
+        def do_CONNECT(self) -> None:  # noqa: N802
+            # 代理若被误用，HTTPS 请求会先以 CONNECT 到达代理：记录并拒绝。
+            received.append({"method": "CONNECT", "path": self.path, "headers": {}})
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length") or 0)
@@ -194,11 +205,109 @@ def _local_llm_server() -> Iterator[tuple[ThreadingHTTPServer, list[dict[str, An
             self.end_headers()
             self.wfile.write(content)
 
-    server = _LocalServer(("127.0.0.1", 0), Handler)
+    return Handler
+
+
+@contextmanager
+def _local_llm_server() -> Iterator[tuple[ThreadingHTTPServer, list[dict[str, Any]]]]:
+    """本地回环 OpenAI 兼容桩服务：只记录请求并返回确定性响应。"""
+    received: list[dict[str, Any]] = []
+    server = _LocalServer(("127.0.0.1", 0), _llm_handler(received))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         yield server, received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _issue_private_ca_bundle(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """生成本地私有 CA 与由该 CA 签发的服务器证书（只写临时目录，不触网）。"""
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "DEV11 Test Private CA")]
+    )
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(
+            x509.BasicConstraints(ca=True, path_length=None), critical=True
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_name = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "gateway.internal")]
+    )
+    server_cert = (
+        x509.CertificateBuilder()
+        .subject_name(server_name)
+        .issuer_name(ca_name)
+        .public_key(server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("gateway.internal"),
+                    x509.DNSName("inference.internal"),
+                ]
+            ),
+            critical=False,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(
+            x509.BasicConstraints(ca=False, path_length=None), critical=True
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_path = tmp_path / "dev11-private-ca.pem"
+    cert_path = tmp_path / "dev11-server-cert.pem"
+    key_path = tmp_path / "dev11-server-key.pem"
+    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    cert_path.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        server_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return ca_path, cert_path, key_path
+
+
+@contextmanager
+def _local_https_llm_server(
+    cert_path: Path, key_path: Path
+) -> Iterator[tuple[ThreadingHTTPServer, list[dict[str, Any]], list[str | None]]]:
+    """本地 HTTPS OpenAI 兼容桩服务，并记录客户端握手的 TLS SNI。"""
+    received: list[dict[str, Any]] = []
+    sni_names: list[str | None] = []
+    server = _LocalServer(("127.0.0.1", 0), _llm_handler(received))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    def _record_sni(_sslobj: Any, server_name: str | None, _ctx: Any) -> None:
+        sni_names.append(server_name)
+
+    context.sni_callback = _record_sni
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, received, sni_names
     finally:
         server.shutdown()
         server.server_close()
@@ -1100,6 +1209,7 @@ async def test_adapter_pins_validated_config_snapshot_against_drift(
 class _FakeInnerBackend:
     def __init__(self, failures: set[str] | None = None) -> None:
         self.calls: list[tuple[str, int]] = []
+        self.timeouts: list[float | None] = []
         self._failures = failures or set()
 
     async def connect_tcp(
@@ -1111,6 +1221,7 @@ class _FakeInnerBackend:
         socket_options: Any | None = None,
     ) -> Any:
         self.calls.append((host, port))
+        self.timeouts.append(timeout)
         if host in self._failures:
             raise OSError(f"connection failed: {host}")
         return ("stream", host, port)
@@ -1139,15 +1250,15 @@ async def test_pinned_network_backend_only_dials_validated_addresses():
 
     # 主机名不匹配：拒绝且绝不拨号。
     inner.calls.clear()
-    with pytest.raises(Exception):
+    with pytest.raises(httpcore.ConnectError, match="拒绝连接未校验主机"):
         await backend.connect_tcp("public.invalid", 8000)
     assert inner.calls == []
-    with pytest.raises(Exception):
+    with pytest.raises(httpcore.ConnectError, match="拒绝连接未校验主机"):
         await backend.connect_tcp("10.0.0.5", 8000)
     assert inner.calls == []
 
     # Unix socket 一律拒绝。
-    with pytest.raises(Exception):
+    with pytest.raises(httpcore.ConnectError, match="Unix 域套接字"):
         await backend.connect_unix_socket("/tmp/sock")
     assert inner.calls == []
 
@@ -1170,14 +1281,260 @@ async def test_pinned_network_backend_only_dials_validated_addresses():
         llm._PinnedNetworkBackend(inner, expected_host="gateway.internal", addresses=())
 
 
+class _BudgetConsumingBackend:
+    """模拟每次拨号都耗尽所给超时预算的底层网络后端。"""
+
+    def __init__(self, clock: list[float], spend: float) -> None:
+        self._clock = clock
+        self._spend = spend
+        self.calls: list[tuple[str, float | None]] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any | None = None,
+    ) -> Any:
+        self.calls.append((host, timeout))
+        # 每次拨号消耗固定时间；若剩余预算不足则按剩余时间超时。
+        consumed = self._spend if timeout is None else min(self._spend, timeout)
+        self._clock[0] += consumed
+        if timeout is None or self._spend >= timeout:
+            raise httpcore.ConnectTimeout(f"connect timed out: {host}")
+        raise OSError(f"connection refused: {host}")
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unexpected unix socket")
+
+    async def sleep(self, seconds: float) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_shares_single_timeout_budget_across_addresses():
+    # 3 个固定地址共享同一总预算 80ms：每个地址只能拿到剩余时间。
+    clock = [100.0]
+    inner = _BudgetConsumingBackend(clock, spend=0.03)
+    backend = llm._PinnedNetworkBackend(
+        inner,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6", "10.0.0.7"),
+        clock=lambda: clock[0],
+    )
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend.connect_tcp("gateway.internal", 8000, timeout=0.08)
+    assert [host for host, _ in inner.calls] == ["10.0.0.5", "10.0.0.6", "10.0.0.7"]
+    first, second, third = (timeout for _, timeout in inner.calls)
+    assert first == pytest.approx(0.08)
+    assert second == pytest.approx(0.05)
+    assert third == pytest.approx(0.02)
+    assert clock[0] - 100.0 == pytest.approx(0.08)
+
+    # 预算已耗尽时不再继续尝试后续地址。
+    clock = [200.0]
+    exhausted = _BudgetConsumingBackend(clock, spend=0.06)
+    backend2 = llm._PinnedNetworkBackend(
+        exhausted,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6", "10.0.0.7"),
+        clock=lambda: clock[0],
+    )
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend2.connect_tcp("gateway.internal", 8000, timeout=0.05)
+    assert [host for host, _ in exhausted.calls] == ["10.0.0.5"]
+
+    # 零预算直接拒绝，不发起任何拨号。
+    clock = [300.0]
+    zero = _BudgetConsumingBackend(clock, spend=0.01)
+    backend3 = llm._PinnedNetworkBackend(
+        zero,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6"),
+        clock=lambda: clock[0],
+    )
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend3.connect_tcp("gateway.internal", 8000, timeout=0)
+    assert zero.calls == []
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_total_time_bounded_for_three_addresses():
+    # 真实计时：3 个各耗 80ms 的地址，总耗时仍受 80ms 预算约束（而非 240ms）。
+    class _SlowBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, float | None]] = []
+
+        async def connect_tcp(self, host, port, timeout=None, **_kwargs):
+            self.calls.append((host, timeout))
+            delay = 0.08 if timeout is None else min(0.08, timeout)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            raise httpcore.ConnectTimeout(f"connect timed out: {host}")
+
+        async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("unexpected unix socket")
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    slow = _SlowBackend()
+    backend = llm._PinnedNetworkBackend(
+        slow,
+        expected_host="gateway.internal",
+        addresses=("10.0.0.5", "10.0.0.6", "10.0.0.7"),
+    )
+    started = time.monotonic()
+    with pytest.raises(httpcore.ConnectTimeout):
+        await backend.connect_tcp("gateway.internal", 8000, timeout=0.08)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.16, f"多地址总耗时超出预算: {elapsed:.3f}s"
+    assert len(slow.calls) <= 2
+    timeouts = [timeout for _, timeout in slow.calls]
+    assert all(value is not None and value > 0 for value in timeouts)
+    assert timeouts == sorted(timeouts, reverse=True)
+
+
 def test_llm_default_client_kwargs_preserve_existing_behavior():
-    # 默认调用方不传新参数：不注入 transport / trust_env，行为与之前一致。
+    # 默认调用方不传新参数：不注入 transport / trust_env / verify，行为与之前一致。
     assert llm._client_kwargs({"timeout": 3.0}, None) == {"timeout": 3.0}
     custom = object()
     assert llm._client_kwargs({"timeout": 3.0}, custom) == {
         "timeout": 3.0,
         "transport": custom,
     }
+
+
+def test_pinned_ssl_context_keeps_private_ca_trust_when_env_proxy_disabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    ca_path, _cert_path, _key_path = _issue_private_ca_bundle(tmp_path)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    baseline = llm._build_pinned_ssl_context()
+    baseline_stats = baseline.cert_store_stats()
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_path))
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    context = llm._build_pinned_ssl_context()
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    # 私有 CA 与默认根证书合并加载，而不是互相替换。
+    stats = context.cert_store_stats()
+    assert stats["x509_ca"] == baseline_stats["x509_ca"] + 1
+
+    # 固定 IP 传输层与显式 trust_env=False 路径都使用该上下文，且不读取环境代理。
+    cfg = {"base_url": "https://gateway.internal/v1", "timeout": 3.0}
+    transport = llm._build_pinned_transport(cfg, ("127.0.0.1",))
+    pool = transport._pool
+    assert isinstance(pool, httpcore.AsyncConnectionPool)
+    assert not isinstance(pool, httpcore.AsyncHTTPProxy)
+    assert pool._ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert pool._ssl_context.check_hostname is True
+    assert pool._ssl_context.cert_store_stats()["x509_ca"] == stats["x509_ca"]
+    kwargs = llm._client_kwargs(cfg, None, trust_env=False)
+    assert kwargs["trust_env"] is False
+    assert isinstance(kwargs["verify"], ssl.SSLContext)
+    assert kwargs["verify"].cert_store_stats()["x509_ca"] == stats["x509_ca"]
+    assert "proxy" not in kwargs and "mounts" not in kwargs
+
+
+def test_pinned_ssl_context_honors_cert_file_and_cert_dir_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    recorded: list[tuple[str | None, str | None]] = []
+
+    class _RecordingContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def load_verify_locations(
+            self,
+            cafile: str | None = None,
+            capath: str | None = None,
+            cadata: Any = None,
+        ) -> None:
+            recorded.append((cafile, capath))
+
+    monkeypatch.setattr(
+        llm.ssl, "create_default_context", lambda **kwargs: _RecordingContext()
+    )
+    ca_file = tmp_path / "ca.pem"
+    ca_dir = tmp_path / "ca-dir"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    monkeypatch.setenv("SSL_CERT_DIR", str(ca_dir))
+    context = llm._build_pinned_ssl_context()
+    assert isinstance(context, _RecordingContext)
+    assert recorded == [(str(ca_file), None), (None, str(ca_dir))]
+
+    # 未设置环境变量时不额外加载，只保留默认根证书。
+    recorded.clear()
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    llm._build_pinned_ssl_context()
+    assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_https_uses_private_ca_and_sni_without_env_proxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    ca_path, cert_path, key_path = _issue_private_ca_bundle(tmp_path)
+    with _local_https_llm_server(cert_path, key_path) as (
+        target_server,
+        target_received,
+        sni_names,
+    ), _local_llm_server() as (proxy_server, proxy_received):
+        target_port = target_server.server_address[1]
+        proxy_url = f"http://127.0.0.1:{proxy_server.server_address[1]}"
+        endpoint = f"https://gateway.internal:{target_port}/v1"
+
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca_path))
+        monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint)
+        monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-https-key")
+        monkeypatch.setenv("AGENT_LLM_TIMEOUT_SECONDS", "5")
+        monkeypatch.setenv("AGENT_LLM_RETRIES", "0")
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            monkeypatch.setenv(name, proxy_url)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_resolver("127.0.0.1"))
+
+        adapter = internal.InternalInferenceAdapter(
+            {"base_url": endpoint, "model": "internal-qwen", "api_key": "sk-https-key"}
+        )
+        assert await adapter.chat([{"role": "user", "content": "hi"}]) == "direct-ok"
+        events = [
+            event
+            async for event in adapter.stream([{"role": "user", "content": "hi"}])
+        ]
+        assert events == [{"type": "content", "text": "direct-chunk"}]
+
+        # 直连固定 IP，且 TLS SNI / Host 仍是校验过的原主机名。
+        assert proxy_received == []
+        assert len(target_received) == 2
+        assert all(
+            item["headers"]["host"] == f"gateway.internal:{target_port}"
+            for item in target_received
+        )
+        assert sni_names == ["gateway.internal", "gateway.internal"]
+
+        # 去掉私有 CA 信任后同一 HTTPS 握手必须失败（证明上述成功依赖私有 CA）。
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        monkeypatch.setenv("AGENT_LLM_RETRIES", "0")
+        with pytest.raises(httpx.ConnectError):
+            await adapter.chat([{"role": "user", "content": "hi"}])
+        assert proxy_received == []
+        assert len(target_received) == 2
 
 
 @pytest.mark.asyncio

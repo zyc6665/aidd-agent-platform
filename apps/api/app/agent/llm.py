@@ -17,9 +17,12 @@ import logging
 import os
 import random
 import re
-from collections.abc import Mapping, Sequence
+import ssl
+import time
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, AsyncIterator
 
+import certifi
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -178,12 +181,14 @@ class _PinnedNetworkBackend:
         *,
         expected_host: str,
         addresses: Sequence[str],
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._inner = inner
         self._expected_host = _normalize_pin_host(expected_host)
         self._addresses = tuple(
             str(item).strip() for item in addresses if str(item).strip()
         )
+        self._clock = clock or time.monotonic
         if not self._expected_host:
             raise ValueError("pinned host 不能为空")
         if not self._addresses:
@@ -199,21 +204,38 @@ class _PinnedNetworkBackend:
     ) -> Any:
         if _normalize_pin_host(host) != self._expected_host:
             raise _pin_violation(f"拒绝连接未校验主机: {host}")
+        clock = self._clock
+        deadline = None if timeout is None else clock() + max(0.0, float(timeout))
         last_exc: Exception | None = None
+        budget_exhausted = deadline is not None and deadline - clock() <= 0
         for address in self._addresses:
+            remaining: float | None = None
+            if deadline is not None:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    budget_exhausted = True
+                    break
             try:
                 return await self._inner.connect_tcp(
                     address,
                     port,
-                    timeout=timeout,
+                    timeout=remaining,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
             except Exception as exc:  # 一个固定地址失败时仅尝试其余已校验地址
                 last_exc = exc
-        if last_exc is not None:
+                if deadline is not None and deadline - clock() <= 0:
+                    budget_exhausted = True
+                    break
+        import httpcore
+
+        if last_exc is not None and not budget_exhausted:
             raise last_exc
-        raise _pin_violation("pinned_addresses 不能为空")  # pragma: no cover
+        error = httpcore.ConnectTimeout("固定地址连接总超时预算已耗尽")
+        if last_exc is not None:
+            raise error from last_exc
+        raise error
 
     async def connect_unix_socket(
         self,
@@ -227,9 +249,30 @@ class _PinnedNetworkBackend:
         await self._inner.sleep(seconds)
 
 
+def _build_pinned_ssl_context() -> ssl.SSLContext:
+    """构造固定 IP 传输层的 TLS 校验上下文。
+
+    固定 IP 路径必须禁用环境代理（``trust_env=False``），但 httpx 在
+    ``trust_env=False`` 时不再读取 ``SSL_CERT_FILE`` / ``SSL_CERT_DIR``，
+    会丢弃部署方注入的私有 CA 信任。这里在保留默认根证书（与 httpx 默认
+    使用的 certifi 一致）的基础上，显式合并环境变量指向的私有 CA，供
+    固定 IP 的 HTTPS 连接继续做证书链与主机名（SNI）校验。
+    """
+    context = ssl.create_default_context(cafile=certifi.where())
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    cert_dir = os.environ.get("SSL_CERT_DIR")
+    if cert_file:
+        context.load_verify_locations(cafile=cert_file)
+    if cert_dir:
+        context.load_verify_locations(capath=cert_dir)
+    return context
+
+
 def _build_pinned_transport(cfg: Mapping[str, Any], pinned_addresses: Sequence[str]) -> Any:
     """构造固定 IP 传输层：禁用环境代理，并把拨号目标固定为已校验地址。"""
-    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport = httpx.AsyncHTTPTransport(
+        verify=_build_pinned_ssl_context(), trust_env=False
+    )
     pool = getattr(transport, "_pool", None)
     base_backend = getattr(pool, "_network_backend", None)
     if pool is None or base_backend is None:  # pragma: no cover - httpx 版本兼容防线
@@ -280,6 +323,9 @@ def _client_kwargs(
         kwargs["transport"] = transport
     elif pinned_addresses is not None:
         kwargs["transport"] = _build_pinned_transport(cfg, pinned_addresses)
+    elif trust_env is False:
+        # 显式关闭环境代理时同样不能丢掉私有 CA 信任。
+        kwargs["verify"] = _build_pinned_ssl_context()
     return kwargs
 
 
