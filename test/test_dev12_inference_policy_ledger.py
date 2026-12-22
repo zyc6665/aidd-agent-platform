@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import shutil
@@ -427,6 +428,27 @@ async def _count(db: AsyncSession, model: Any) -> int:
     )
 
 
+def _assert_error_envelope(
+    response: httpx.Response,
+    *,
+    status_code: int,
+    reason: str,
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
+    """契约 Error 信封：顶层无 detail 等额外字段，机器码在 data.reason/fields。"""
+    assert response.status_code == status_code, response.text
+    body = response.json()
+    assert set(body) == {"code", "message", "data", "requestId", "timestamp"}
+    assert body["code"] == status_code
+    assert isinstance(body["message"], str) and body["message"]
+    assert set(body["data"]) == {"reason", "fields"}
+    assert body["data"]["reason"] == reason
+    assert isinstance(body["data"]["fields"], list)
+    if fields is not None:
+        assert body["data"]["fields"] == fields
+    return body
+
+
 async def _policies(db: AsyncSession, project_id: str | None = None) -> list[ModelPolicyVersion]:
     stmt = select(ModelPolicyVersion).order_by(
         ModelPolicyVersion.project_id, ModelPolicyVersion.version
@@ -536,15 +558,23 @@ async def test_policy_publish_versions_digest_and_stale_if_match(
     stale = await _publish(
         api_client, project_env.project_id, first_body, key="pub-3", if_match="0"
     )
-    assert stale.status_code == 409, stale.text
-    assert stale.json()["detail"]["reason"] == "STALE_POLICY_VERSION"
+    _assert_error_envelope(
+        stale,
+        status_code=409,
+        reason="STALE_POLICY_VERSION",
+        fields=["If-Match"],
+    )
     assert await _count(db_session, ModelPolicyVersion) == 2
 
     malformed = await _publish(
         api_client, project_env.project_id, first_body, key="pub-4", if_match="abc"
     )
-    assert malformed.status_code == 409
-    assert malformed.json()["detail"]["reason"] == "STALE_POLICY_VERSION"
+    _assert_error_envelope(
+        malformed,
+        status_code=409,
+        reason="STALE_POLICY_VERSION",
+        fields=["If-Match"],
+    )
     assert await _count(db_session, ModelPolicyVersion) == 2
 
 
@@ -775,8 +805,7 @@ async def test_policy_publish_rejects_invalid_deployments_and_grants(
             key=f"bad-target-{index}",
             if_match="0",
         )
-        assert response.status_code == 422, (reason, response.text)
-        assert response.json()["detail"]["reason"] == reason
+        _assert_error_envelope(response, status_code=422, reason=reason)
         assert await _count(db_session, ModelPolicyVersion) == 0
 
     revoked_grant = await _seed_grant(db_session, project_env, revoked=True)
@@ -787,8 +816,9 @@ async def test_policy_publish_rejects_invalid_deployments_and_grants(
         key="bad-grant-revoked",
         if_match="0",
     )
-    assert revoked.status_code == 422
-    assert revoked.json()["detail"]["reason"] == "GRANT_REVOKED"
+    _assert_error_envelope(
+        revoked, status_code=422, reason="GRANT_REVOKED", fields=["grant_ref"]
+    )
     assert await _count(db_session, ModelPolicyVersion) == 0
 
     expired_grant = await _seed_grant(db_session, project_env, expired=True)
@@ -799,8 +829,9 @@ async def test_policy_publish_rejects_invalid_deployments_and_grants(
         key="bad-grant-expired",
         if_match="0",
     )
-    assert expired.status_code == 422
-    assert expired.json()["detail"]["reason"] == "GRANT_EXPIRED"
+    _assert_error_envelope(
+        expired, status_code=422, reason="GRANT_EXPIRED", fields=["grant_ref"]
+    )
     assert await _count(db_session, ModelPolicyVersion) == 0
 
     foreign_grant = await _seed_grant(
@@ -813,8 +844,9 @@ async def test_policy_publish_rejects_invalid_deployments_and_grants(
         key="bad-grant-foreign",
         if_match="0",
     )
-    assert foreign.status_code == 422
-    assert foreign.json()["detail"]["reason"] == "GRANT_INVALID"
+    _assert_error_envelope(
+        foreign, status_code=422, reason="GRANT_INVALID", fields=["grant_ref"]
+    )
     assert await _count(db_session, ModelPolicyVersion) == 0
 
     unknown_grant = await _publish(
@@ -824,8 +856,9 @@ async def test_policy_publish_rejects_invalid_deployments_and_grants(
         key="bad-grant-unknown",
         if_match="0",
     )
-    assert unknown_grant.status_code == 422
-    assert unknown_grant.json()["detail"]["reason"] == "GRANT_INVALID"
+    _assert_error_envelope(
+        unknown_grant, status_code=422, reason="GRANT_INVALID", fields=["grant_ref"]
+    )
     assert await _count(db_session, ModelPolicyVersion) == 0
     assert await _count(db_session, InferenceAttempt) == 0
     assert await _count(db_session, InferenceUsageEntry) == 0
@@ -1038,6 +1071,104 @@ async def test_route_preview_blocks_policy_states_and_external_targets(
         assert data["policy_version"] == version
         assert data["currency"] == "CNY"
 
+    assert await _count(db_session, InferenceAttempt) == 0
+    assert await _count(db_session, InferenceUsageEntry) == 0
+    assert external_http_guard == []
+
+
+@pytest.mark.asyncio
+async def test_route_preview_revalidates_persisted_policy_and_stays_in_allowed(
+    api_client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    project_env: SimpleNamespace,
+    deployments: dict[str, ModelDeployment],
+    grant: SimpleNamespace,
+    research_mode_enabled: None,
+    external_http_guard: list[str],
+) -> None:
+    owner_id = str(project_env.users["owner"].id)
+    # 预置策略的 preferred 不在 allowed：发布接口会拦，但历史/直接持久化的行
+    # 必须由预览重新校验并显式 block，绝不能路由到不允许的部署。
+    await _seed_policy(
+        db_session,
+        project_env.project_id,
+        owner_id,
+        version=1,
+        grant_ref=grant.grant_ref,
+        allowed=["Local1", "Local2"],
+        preferred="Local3",
+    )
+    for key, preference in (
+        ("preview-persisted-bad-pref-auto", "auto"),
+        ("preview-persisted-bad-pref-explicit", "Local2"),
+    ):
+        response = await _preview(
+            api_client,
+            project_env.project_id,
+            _preview_body(1, preference=preference),
+            key=key,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] == {
+            "decision": "block",
+            "deployment": None,
+            "reason": "INVALID_POLICY",
+            "estimated_minor": 0,
+            "currency": "CNY",
+            "policy_version": 1,
+        }
+
+    # auto 候选严格限定在 allowed 内：Local1 停用、Local2 健康但不在 allowed，
+    # 只能 block，不能越出允许集合回退到 Local2。
+    await _seed_policy(
+        db_session,
+        project_env.project_id,
+        owner_id,
+        version=2,
+        grant_ref=grant.grant_ref,
+        allowed=["Local1"],
+        preferred="Local1",
+    )
+    deployments["Local1"].status = "disabled"
+    await db_session.commit()
+    restricted = await _preview(
+        api_client,
+        project_env.project_id,
+        _preview_body(2, preference="auto"),
+        key="preview-auto-allowed-only",
+    )
+    assert restricted.status_code == 200, restricted.text
+    assert restricted.json()["data"] == {
+        "decision": "block",
+        "deployment": None,
+        "reason": "NO_COMPATIBLE_DEPLOYMENT",
+        "estimated_minor": 0,
+        "currency": "CNY",
+        "policy_version": 2,
+    }
+
+    # allowed 内合法候选可被 auto 选中。
+    await _seed_policy(
+        db_session,
+        project_env.project_id,
+        owner_id,
+        version=3,
+        grant_ref=grant.grant_ref,
+        allowed=["Local1", "Local2"],
+        preferred="Local2",
+    )
+    deployments["Local1"].status = "active"
+    deployments["Local2"].status = "active"
+    await db_session.commit()
+    selected = await _preview(
+        api_client,
+        project_env.project_id,
+        _preview_body(3, preference="auto"),
+        key="preview-auto-within-allowed",
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["data"]["decision"] == "allow"
+    assert selected.json()["data"]["deployment"] == "Local2"
     assert await _count(db_session, InferenceAttempt) == 0
     assert await _count(db_session, InferenceUsageEntry) == 0
     assert external_http_guard == []
@@ -1455,6 +1586,107 @@ async def test_reserve_attempt_unique_replay_conflict_and_insufficient(
     )
     assert retry.replayed is False
     assert str(retry.attempt.id) != str(first.attempt.id)
+
+
+@pytest.mark.asyncio
+async def test_reserve_concurrent_requests_serialize_and_reject_over_limit(
+    tmp_path: Path,
+) -> None:
+    """两个并发预留（不同 request_key）只能有一个成功，不得超额或重复挂账。"""
+    db_path = (tmp_path / "dev12-concurrent.db").as_posix()
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        connect_args={"timeout": 10},
+    )
+    session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, autoflush=False
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with session_factory() as setup:
+            owner = await _create_user(setup, "conc@example.com", "conc-owner")
+            organization = Organization(name="Conc Org", slug="conc-org")
+            setup.add(organization)
+            await setup.flush()
+            project = Project(
+                organization_id=str(organization.id),
+                created_by=str(owner.id),
+                name="并发预留项目",
+                goal="并发预留回归",
+            )
+            setup.add(project)
+            await setup.flush()
+            project_env = SimpleNamespace(
+                project_id=str(project.id),
+                users={"owner": owner},
+            )
+            grant = await _seed_grant(setup, project_env)
+            setup.add(_deployment("Local1", concurrency=5))
+            await setup.commit()
+            await _seed_policy(
+                setup,
+                project_env.project_id,
+                str(owner.id),
+                version=1,
+                grant_ref=grant.grant_ref,
+                limit_minor=100,
+            )
+            project_id = project_env.project_id
+
+        async def _reserve(request_key: str, estimated_minor: int):
+            async with session_factory() as session:
+                return await ledger_service.reserve_attempt(
+                    session,
+                    project_id=project_id,
+                    request_key=request_key,
+                    attempt_no=1,
+                    policy_version=1,
+                    deployment_id="Local1",
+                    role_ref="lead",
+                    context_ref="ctx-concurrent",
+                    estimated_minor=estimated_minor,
+                    currency="CNY",
+                )
+
+        results = await asyncio.gather(
+            _reserve("conc-a", 60),
+            _reserve("conc-b", 60),
+            return_exceptions=True,
+        )
+        successes = [item for item in results if not isinstance(item, BaseException)]
+        errors = [item for item in results if isinstance(item, LedgerError)]
+        assert len(successes) == 1, results
+        assert len(errors) == 1, results
+        assert errors[0].reason == "INSUFFICIENT_LIMIT"
+
+        async with session_factory() as check:
+            assert await _count(check, InferenceAttempt) == 1
+            assert await _count(check, InferenceUsageEntry) == 1
+            usage = await ledger_service.compute_usage(
+                check, project_id, currency="CNY"
+            )
+            assert usage.limit_minor == 100
+            assert usage.held_minor == 60
+            assert usage.available_minor == 40
+
+        # 同键并发：只落一条尝试与一条 reserve 流水，另一请求幂等重放。
+        same_key_results = await asyncio.gather(
+            _reserve("conc-same", 10),
+            _reserve("conc-same", 10),
+        )
+        assert sorted(item.replayed for item in same_key_results) == [False, True]
+        assert len({str(item.attempt.id) for item in same_key_results}) == 1
+        async with session_factory() as check:
+            assert await _count(check, InferenceAttempt) == 2
+            assert await _count(check, InferenceUsageEntry) == 2
+            usage = await ledger_service.compute_usage(
+                check, project_id, currency="CNY"
+            )
+            assert usage.held_minor == 70
+            assert usage.available_minor == 30
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

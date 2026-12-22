@@ -714,8 +714,32 @@ async def route_preview(
             policy_version=policy_version,
         )
 
-    allowed = [item for item in (policy.allowed or []) if isinstance(item, str)]
-    preferred = str(policy.preferred)
+    # 重新校验当前策略内容（不能只依赖发布接口）：历史/预置/直接持久化的行
+    # 也可能出现 preferred 不在 allowed、allowed 含非法项等情况。校验不通过时
+    # 显式 block，绝不把未在当前允许集合内的部署纳入候选。
+    raw_allowed = policy.allowed
+    allowed: list[str] = []
+    policy_valid = isinstance(raw_allowed, list) and len(raw_allowed) > 0
+    if policy_valid:
+        for item in raw_allowed:
+            if (
+                not isinstance(item, str)
+                or not ALLOWED_ID_PATTERN.match(item)
+                or item in allowed
+            ):
+                policy_valid = False
+                break
+            allowed.append(item)
+    preferred = policy.preferred
+    if not isinstance(preferred, str) or preferred not in allowed:
+        policy_valid = False
+    if not policy_valid:
+        return _block(
+            REASON_INVALID_POLICY,
+            currency=currency,
+            policy_version=policy_version,
+        )
+
     strict = preference not in _AUTO_PREFERENCES
     if strict:
         if preference not in allowed:
@@ -726,10 +750,8 @@ async def route_preview(
             )
         ordered_candidates = [preference]
     else:
-        ordered_candidates = []
-        for candidate in [preferred, *allowed]:
-            if candidate not in ordered_candidates:
-                ordered_candidates.append(candidate)
+        # 自动模式只在当前 allowed 集合内排序：preferred 优先，其余按策略顺序。
+        ordered_candidates = [preferred, *(item for item in allowed if item != preferred)]
 
     queue_candidate: str | None = None
     queue_reason: str | None = None

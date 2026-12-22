@@ -15,11 +15,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
-from app.common.responses import success_response
+from app.common.responses import error_response, success_response
 from app.database.session import get_db
 from app.middleware.idempotency import idempotent_route
 from app.models.users import User
@@ -67,6 +68,13 @@ async def require_project_read_access(
     )
 
 
+def _service_error_response(exc: policy_service.PolicyServiceError) -> JSONResponse:
+    """按契约 ``Error`` 信封返回 409/422：``data={reason, fields}``，无额外字段。"""
+    content = error_response(message=exc.message, code=exc.status_code, detail=None)
+    content["data"] = {"reason": exc.reason, "fields": list(exc.fields)}
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
 @router.post(
     "/projects/{p}/model-policies",
     response_model=ApiEnvelope[ModelPolicyPublishResponse],
@@ -95,10 +103,7 @@ async def publish_model_policy(
             if_match_header=if_match,
         )
     except policy_service.PolicyServiceError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"reason": exc.reason, "fields": list(exc.fields)},
-        ) from exc
+        return _service_error_response(exc)
     return success_response(data=result.to_dict())
 
 
@@ -127,10 +132,7 @@ async def preview_model_route(
             payload=payload,
         )
     except policy_service.PolicyServiceError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"reason": exc.reason, "fields": list(exc.fields)},
-        ) from exc
+        return _service_error_response(exc)
     return success_response(data=result.to_dict())
 
 

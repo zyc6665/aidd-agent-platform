@@ -5,7 +5,9 @@
     可用余额 = 周期上限 − 已结费用 − 活跃预留 − 待确认金额
 
 * 新尝试 ``reserve``：先复核最新策略、授权（grant 未撤销/未过期）、部署仍在
-  允许集合且为内部 active；按 ``(project_id, request_key, attempt_no)`` 唯一，
+  允许集合且为内部 active；按项目+币种串行化（进程内锁 + 最新策略行
+  ``FOR UPDATE``），并在提交前按挂账重新核对余额，并发不足时拒绝且不落半成品；
+  按 ``(project_id, request_key, attempt_no)`` 唯一，
   同键同参返回既有尝试（``replayed``，不新增 reserve 流水），同键异参冲突；
   余额不足拒绝且不落半成品。
 * 未知费用 ``mark_attempt_unknown``：状态置 ``unknown``，预留保留并归入待确认，
@@ -22,7 +24,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import weakref
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -463,7 +467,7 @@ async def _validate_attempt_against_policy(
     currency: str,
     campaign_id: str | None,
 ) -> ModelPolicyVersion:
-    latest = await load_latest_policy(db, project_id)
+    latest = await load_latest_policy(db, project_id, for_update=True)
     if latest is None:
         raise LedgerError(
             REASON_POLICY_NOT_FOUND,
@@ -532,6 +536,27 @@ async def _validate_attempt_against_policy(
 
 
 # ---------------------------------------------------------------------------
+# 预留串行化
+# ---------------------------------------------------------------------------
+
+#: 进程内按 (事件循环, project_id, currency) 串行化预留的锁；跨进程由最新策略
+#: 行的 ``FOR UPDATE`` 行锁保证。SQLite 忽略 ``FOR UPDATE``，进程内锁让单进程
+#: 并发（含测试）也具备同样的串行语义；WeakValueDictionary 随事件循环回收。
+_reserve_locks: "weakref.WeakValueDictionary[tuple[int, str, str], asyncio.Lock]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _reserve_lock(project_id: str, currency: str) -> asyncio.Lock:
+    key = (id(asyncio.get_running_loop()), str(project_id), str(currency))
+    lock = _reserve_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _reserve_locks[key] = lock
+    return lock
+
+
+# ---------------------------------------------------------------------------
 # 预留
 # ---------------------------------------------------------------------------
 
@@ -568,89 +593,119 @@ async def reserve_attempt(
         data_manifest_digest=data_manifest_digest,
     )
 
-    # 先回读已受理的同键尝试：同键同参直接重放，不再新增任何流水。
-    existing = await _load_attempt_by_key(
-        db, params["project_id"], params["request_key"], params["attempt_no"]
-    )
-    if existing is not None:
-        if not _attempt_matches(existing, params):
-            raise LedgerError(
-                REASON_KEY_REUSED,
-                "同键尝试参数不一致",
-                fields=("request_key",),
-            )
-        entries = await _entries_by_kind(db, existing.id)
-        return ReserveAttemptResult(
-            attempt=existing,
-            entry=entries.get(ENTRY_KIND_RESERVE),
-            replayed=True,
-        )
+    # 按项目+币种串行化整个「校验 → 计余额 → 写入」临界区，避免不同 request_key
+    # 同时看到同一份余额而超额提交。
+    async with _reserve_lock(params["project_id"], params["currency"]):
+        return await _reserve_attempt_serialized(db, params)
 
-    policy = await _validate_attempt_against_policy(
-        db,
-        project_id=params["project_id"],
-        policy_version=params["policy_version"],
-        deployment_id=params["deployment_id"],
-        currency=params["currency"],
-        campaign_id=params["campaign_id"],
-    )
 
-    usage = await compute_usage(db, params["project_id"], currency=policy.currency)
-    if usage.available_minor < params["estimated_minor"]:
-        raise LedgerError(
-            REASON_INSUFFICIENT_LIMIT,
-            f"可用余额不足（可用 {usage.available_minor}，预估 {params['estimated_minor']}）",
-            fields=("estimated_minor",),
-        )
-
-    attempt = InferenceAttempt(
-        project_id=params["project_id"],
-        campaign_id=params["campaign_id"],
-        request_key=params["request_key"],
-        attempt_no=params["attempt_no"],
-        role_ref=params["role_ref"],
-        context_ref=params["context_ref"],
-        policy_version=params["policy_version"],
-        deployment_id=params["deployment_id"],
-        model_ref=params["model_ref"],
-        data_manifest_digest=params["data_manifest_digest"],
-        status=ATTEMPT_STATUS_RESERVED,
-        external_request_id=None,
-        estimated_minor=params["estimated_minor"],
-        actual_minor=None,
-        currency=str(policy.currency),
-    )
+async def _reserve_attempt_serialized(
+    db: AsyncSession,
+    params: dict[str, Any],
+) -> ReserveAttemptResult:
     try:
-        db.add(attempt)
-        await db.flush()
-        entry = InferenceUsageEntry(
-            project_id=params["project_id"],
-            attempt_id=str(attempt.id),
-            currency=str(policy.currency),
-            kind=ENTRY_KIND_RESERVE,
-            units_minor=params["estimated_minor"],
-            receipt_ref=None,
-            source_event=params["request_key"][:128],
-        )
-        db.add(entry)
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
+        # 锁内再次回读同键尝试：同键同参重放，不再新增任何流水；并发同键请求
+        # 会在这里命中首个请求已提交的记录，而不是一起撞到唯一约束。
         existing = await _load_attempt_by_key(
             db, params["project_id"], params["request_key"], params["attempt_no"]
         )
-        if existing is not None and _attempt_matches(existing, params):
+        if existing is not None:
+            if not _attempt_matches(existing, params):
+                raise LedgerError(
+                    REASON_KEY_REUSED,
+                    "同键尝试参数不一致",
+                    fields=("request_key",),
+                )
             entries = await _entries_by_kind(db, existing.id)
             return ReserveAttemptResult(
                 attempt=existing,
                 entry=entries.get(ENTRY_KIND_RESERVE),
                 replayed=True,
             )
-        raise LedgerError(
-            REASON_KEY_REUSED,
-            "同键尝试参数不一致",
-            fields=("request_key",),
-        ) from exc
+
+        # 校验当前策略并锁住最新策略行（项目级互斥点，跨进程生效）。
+        policy = await _validate_attempt_against_policy(
+            db,
+            project_id=params["project_id"],
+            policy_version=params["policy_version"],
+            deployment_id=params["deployment_id"],
+            currency=params["currency"],
+            campaign_id=params["campaign_id"],
+        )
+
+        usage = await compute_usage(db, params["project_id"], currency=policy.currency)
+        if usage.available_minor < params["estimated_minor"]:
+            raise LedgerError(
+                REASON_INSUFFICIENT_LIMIT,
+                f"可用余额不足（可用 {usage.available_minor}，预估 {params['estimated_minor']}）",
+                fields=("estimated_minor",),
+            )
+
+        attempt = InferenceAttempt(
+            project_id=params["project_id"],
+            campaign_id=params["campaign_id"],
+            request_key=params["request_key"],
+            attempt_no=params["attempt_no"],
+            role_ref=params["role_ref"],
+            context_ref=params["context_ref"],
+            policy_version=params["policy_version"],
+            deployment_id=params["deployment_id"],
+            model_ref=params["model_ref"],
+            data_manifest_digest=params["data_manifest_digest"],
+            status=ATTEMPT_STATUS_RESERVED,
+            external_request_id=None,
+            estimated_minor=params["estimated_minor"],
+            actual_minor=None,
+            currency=str(policy.currency),
+        )
+        try:
+            db.add(attempt)
+            await db.flush()
+            entry = InferenceUsageEntry(
+                project_id=params["project_id"],
+                attempt_id=str(attempt.id),
+                currency=str(policy.currency),
+                kind=ENTRY_KIND_RESERVE,
+                units_minor=params["estimated_minor"],
+                receipt_ref=None,
+                source_event=params["request_key"][:128],
+            )
+            db.add(entry)
+            await db.flush()
+            # 提交前按已落入事务的挂账重新计算余额并复检：余额不得为负，
+            # 不足则整个事务回滚，不留半成品尝试或流水。
+            recheck = await compute_usage(
+                db, params["project_id"], currency=policy.currency
+            )
+            if recheck.available_minor < 0:
+                raise LedgerError(
+                    REASON_INSUFFICIENT_LIMIT,
+                    f"可用余额不足（可用 {recheck.available_minor + params['estimated_minor']}，"
+                    f"预估 {params['estimated_minor']}）",
+                    fields=("estimated_minor",),
+                )
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            existing = await _load_attempt_by_key(
+                db, params["project_id"], params["request_key"], params["attempt_no"]
+            )
+            if existing is not None and _attempt_matches(existing, params):
+                entries = await _entries_by_kind(db, existing.id)
+                return ReserveAttemptResult(
+                    attempt=existing,
+                    entry=entries.get(ENTRY_KIND_RESERVE),
+                    replayed=True,
+                )
+            raise LedgerError(
+                REASON_KEY_REUSED,
+                "同键尝试参数不一致",
+                fields=("request_key",),
+            ) from exc
+    except LedgerError:
+        # 任何拒绝都回滚并释放策略行锁，保证不留半成品、不长期占锁。
+        await db.rollback()
+        raise
 
     stored = await _require_attempt(db, attempt.id)
     entries = await _entries_by_kind(db, stored.id)
