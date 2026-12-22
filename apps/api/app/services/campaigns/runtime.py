@@ -635,6 +635,7 @@ def _intent_matches_reservation(
     step_key: str,
     resource: str,
     units: int,
+    attempt: int = 1,
 ) -> bool:
     return (
         str(intent.campaign_id) == str(campaign_id)
@@ -643,6 +644,7 @@ def _intent_matches_reservation(
         and str(intent.step_key) == str(step_key)
         and str(intent.resource) == str(resource)
         and int(intent.reserved_units or 0) == int(units)
+        and int(intent.attempt or 1) == int(attempt)
     )
 
 
@@ -696,6 +698,7 @@ async def reserve_intent(
             step_key=step_key,
             resource=resource,
             units=units,
+            attempt=attempt,
         ):
             account = await _find_budget_account(
                 db, grant_id=str(existing.grant_id), resource=str(existing.resource)
@@ -794,6 +797,7 @@ async def reserve_intent(
                     step_key=step_key,
                     resource=resource,
                     units=units,
+                    attempt=attempt,
                 ):
                     account = await _find_budget_account(
                         db,
