@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -112,6 +113,7 @@ class _StrictRequestModel(BaseModel):
         extra="forbid",
         validate_assignment=True,
         revalidate_instances="always",
+        hide_input_in_errors=True,
     )
 
 
@@ -129,7 +131,7 @@ class ProviderRegisterRequest(_StrictRequestModel):
 class ProviderRegisterData(BaseModel):
     """providerRegister 响应 data。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     provider_id: StrictStr = Field(min_length=1)
     provider_version: StrictInt = Field(ge=0)
@@ -139,7 +141,7 @@ class ProviderRegisterData(BaseModel):
 class ProviderRegisterResponse(BaseModel):
     """providerRegister 201 响应信封。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     code: StrictInt = Field(ge=0)
     message: StrictStr = Field(min_length=1)
@@ -170,7 +172,7 @@ class DeploymentCreateRequest(_StrictRequestModel):
 class DeploymentCreateData(BaseModel):
     """deploymentCreate 响应 data。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     deployment_id: StrictStr = Field(min_length=1)
     version: StrictInt = Field(ge=0)
@@ -180,7 +182,7 @@ class DeploymentCreateData(BaseModel):
 class DeploymentCreateResponse(BaseModel):
     """deploymentCreate 201 响应信封。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     code: StrictInt = Field(ge=0)
     message: StrictStr = Field(min_length=1)
@@ -199,7 +201,7 @@ class DeploymentProbeRequest(_StrictRequestModel):
 class DeploymentProbeData(BaseModel):
     """deploymentProbe 响应 data。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     probe_id: StrictStr = Field(min_length=1)
     state: StrictStr = Field(min_length=1)
@@ -209,7 +211,7 @@ class DeploymentProbeData(BaseModel):
 class DeploymentProbeResponse(BaseModel):
     """deploymentProbe 200 响应信封。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     code: StrictInt = Field(ge=0)
     message: StrictStr = Field(min_length=1)
@@ -221,7 +223,7 @@ class DeploymentProbeResponse(BaseModel):
 class ErrorData(BaseModel):
     """错误响应 data（对齐 openapi Error）。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     reason: StrictStr = Field(min_length=1)
     fields: list[StrictStr] = Field(default_factory=list)
@@ -230,7 +232,7 @@ class ErrorData(BaseModel):
 class ErrorResponse(BaseModel):
     """错误响应信封。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     code: StrictInt = Field(ge=0)
     message: StrictStr = Field(min_length=1)
@@ -285,7 +287,6 @@ class PilotIdempotencyConflictError(PilotConflictError):
 
 #: 三写操作必填的幂等请求头（08_pilot 契约）。
 IDEMPOTENCY_HEADER = "X-Idempotency-Key"
-MAX_IDEMPOTENCY_KEY_LENGTH = 128
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +389,14 @@ class _IdempotencyEntry:
     response: BaseModel
 
 
+@dataclass(slots=True)
+class _IdempotencyGate:
+    """同键并发闸门：保证同键只有一个请求执行 ``produce``。"""
+
+    lock: threading.Lock
+    users: int = 0
+
+
 ProbeTransport = Callable[[ProbeCall], Iterable[str] | Mapping[str, Any] | None]
 
 
@@ -448,14 +457,16 @@ def _parse_request(model: type[_ModelT], request: Any) -> _ModelT:
             raise PilotValidationError("请求体必须为对象", field="body")
         return model.model_validate(payload)
     except ValidationError as exc:
-        field: str | None = None
-        errors = exc.errors()
-        if errors:
-            loc = errors[0].get("loc") or ()
-            if loc:
-                field = str(loc[0])
+        allowed_fields = set(model.model_fields)
+        field = "body"
+        for error in exc.errors():
+            loc = error.get("loc") or ()
+            if loc and isinstance(loc[0], str) and loc[0] in allowed_fields:
+                field = loc[0]
+                break
     # 在 except 块之外抛出：避免原始 ValidationError（含 input 值）留在
-    # __context__ 链上被日志或诊断代码读出。
+    # __context__ 链上被日志或诊断代码读出。错误信封只回显已知字段名，
+    # 用户自造的 extra 字段名与任何输入值都不拼接。
     raise PilotValidationError("请求参数校验失败", field=field)
 
 
@@ -464,13 +475,8 @@ def _require_idempotency_key(idempotency_key: Any) -> str:
         raise PilotValidationError(
             f"{IDEMPOTENCY_HEADER} 必填且不能为空", field="idempotency_key"
         )
-    key = idempotency_key.strip()
-    if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
-        raise PilotValidationError(
-            f"{IDEMPOTENCY_HEADER} 长度超过 {MAX_IDEMPOTENCY_KEY_LENGTH}",
-            field="idempotency_key",
-        )
-    return key
+    # 08_pilot 契约只要求 minLength=1：不限制长度，原样作为内部键保存。
+    return idempotency_key
 
 
 def _request_digest(operation: str, target: str, request: BaseModel) -> str:
@@ -518,7 +524,19 @@ class PilotInferenceAdmin:
         self._deployments: dict[str, DeploymentVersionRecord] = {}
         self._probes: dict[str, ProbeRecord] = {}
         self._idempotency: dict[tuple[str, str], _IdempotencyEntry] = {}
+        self._idempotency_guard = threading.Lock()
+        self._idempotency_gates: dict[tuple[str, str], _IdempotencyGate] = {}
         self._transport = transport
+
+    @staticmethod
+    def _replay_or_conflict(entry: _IdempotencyEntry, digest: str) -> BaseModel:
+        if entry.digest != digest:
+            raise PilotIdempotencyConflictError(
+                f"{IDEMPOTENCY_HEADER} 已用于不同请求内容",
+                reason="IDEMPOTENCY_KEY_CONFLICT",
+                field="idempotency_key",
+            )
+        return entry.response.model_copy(deep=True)
 
     def _idempotent(
         self,
@@ -530,28 +548,50 @@ class PilotInferenceAdmin:
     ) -> _ModelT:
         """执行写操作并按 ``X-Idempotency-Key`` 保存请求摘要与首响快照。
 
-        - 缺键/空键/超长：校验失败（不执行写操作）；
+        - 缺键/空键：校验失败（不执行写操作）；长度不设上限；
         - 同键同文：返回首次成功响应快照（含原 ``requestId``/``timestamp``）；
+          并发同键请求按 key 串行化：首个执行 ``produce``，其余等待并重放首响；
         - 同键异文：抛 :class:`PilotIdempotencyConflictError`；
         - 不同键：正常独立执行。
         """
         key = _require_idempotency_key(idempotency_key)
         digest = _request_digest(operation, target, request)
         slot = (operation, key)
-        existing = self._idempotency.get(slot)
-        if existing is not None:
-            if existing.digest != digest:
-                raise PilotIdempotencyConflictError(
-                    f"{IDEMPOTENCY_HEADER} 已用于不同请求内容",
-                    reason="IDEMPOTENCY_KEY_CONFLICT",
-                    field="idempotency_key",
-                )
-            return existing.response.model_copy(deep=True)  # type: ignore[return-value]
-        response = produce()
-        self._idempotency[slot] = _IdempotencyEntry(
-            digest=digest, response=response.model_copy(deep=True)
-        )
-        return response
+        with self._idempotency_guard:
+            existing = self._idempotency.get(slot)
+            if existing is not None:
+                entry = existing
+            else:
+                entry = None
+                gate = self._idempotency_gates.get(slot)
+                if gate is None:
+                    gate = _IdempotencyGate(lock=threading.Lock())
+                    self._idempotency_gates[slot] = gate
+                gate.users += 1
+        if entry is not None:
+            return self._replay_or_conflict(entry, digest)  # type: ignore[return-value]
+        try:
+            with gate.lock:
+                with self._idempotency_guard:
+                    existing = self._idempotency.get(slot)
+                    if existing is not None:
+                        entry = existing
+                    else:
+                        entry = None
+                if entry is not None:
+                    return self._replay_or_conflict(entry, digest)  # type: ignore[return-value]
+                response = produce()
+                stored = response.model_copy(deep=True)
+                with self._idempotency_guard:
+                    self._idempotency[slot] = _IdempotencyEntry(
+                        digest=digest, response=stored
+                    )
+                return response
+        finally:
+            with self._idempotency_guard:
+                gate.users -= 1
+                if gate.users <= 0 and self._idempotency_gates.get(slot) is gate:
+                    del self._idempotency_gates[slot]
 
     # -- providerRegister --------------------------------------------------
     def provider_register(
@@ -849,7 +889,6 @@ __all__ = [
     "HTTPS_BASE_URL_PATTERN",
     "IDENTIFIER_PATTERN",
     "IDEMPOTENCY_HEADER",
-    "MAX_IDEMPOTENCY_KEY_LENGTH",
     "PILOT_CAPABILITIES",
     "PILOT_OPERATIONS",
     "PROBE_FIXTURES",

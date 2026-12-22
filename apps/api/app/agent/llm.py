@@ -17,6 +17,7 @@ import logging
 import os
 import random
 import re
+from collections.abc import Mapping
 from typing import Any, AsyncIterator
 
 import httpx
@@ -126,6 +127,35 @@ def llm_settings() -> dict[str, Any]:
     }
 
 
+def _resolve_settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """解析单次调用使用的配置快照。
+
+    ``config`` 为 ``None`` 时沿用全局 :func:`llm_settings`（向后兼容）；
+    显式传入快照时只使用快照本身，不再重新读取环境变量，避免「校验后
+    配置漂移」导致请求发往未校验的地址或凭据。缺省字段回落到模块常量
+    而非全局环境，保证快照语义独立。
+    """
+    if config is None:
+        return llm_settings()
+    resolved = dict(config)
+    resolved.setdefault("base_url", DEFAULT_BASE_URL)
+    resolved.setdefault("api_key", DEFAULT_API_KEY)
+    resolved.setdefault("model", DEFAULT_MODEL)
+    resolved.setdefault("timeout", 180.0)
+    resolved["base_url"] = str(resolved["base_url"]).rstrip("/")
+    resolved["timeout"] = float(resolved["timeout"])
+    return resolved
+
+
+def _client_kwargs(
+    cfg: Mapping[str, Any], transport: Any | None
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"timeout": cfg["timeout"]}
+    if transport is not None:
+        kwargs["transport"] = transport
+    return kwargs
+
+
 def _normalize_content_parts(value: Any) -> str:
     """少数网关把 content 返回成分段数组，拼成字符串。"""
     if isinstance(value, list):
@@ -145,9 +175,15 @@ async def chat(
     model: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
 ) -> str:
-    """调用对话补全，返回助手文本。瞬时故障按退避重试，最终失败仍抛异常。"""
-    cfg = llm_settings()
+    """调用对话补全，返回助手文本。瞬时故障按退避重试，最终失败仍抛异常。
+
+    ``config`` 可传入调用方已校验过的配置快照（缺省读取全局配置）；
+    ``transport`` 可注入可捕获的传输层（缺省使用 httpx 默认传输）。
+    """
+    cfg = _resolve_settings(config)
     payload = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -162,7 +198,7 @@ async def chat(
     retries = _max_retries()
     for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+            async with httpx.AsyncClient(**_client_kwargs(cfg, transport)) as client:
                 resp = await client.post(
                     f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
                 )
@@ -199,9 +235,11 @@ async def chat_stream(
     model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
 ):
     """流式对话：按 SSE 逐段 yield 文本增量（异步生成器）。失败时直接抛异常。"""
-    cfg = llm_settings()
+    cfg = _resolve_settings(config)
     payload = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -213,7 +251,7 @@ async def chat_stream(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+    async with httpx.AsyncClient(**_client_kwargs(cfg, transport)) as client:
         async with client.stream(
             "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
         ) as resp:
@@ -410,6 +448,8 @@ async def chat_stream_events(
     cancel_event: Any | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """流式调用对话补全，把思考与正文拆成事件字典。
 
@@ -420,7 +460,7 @@ async def chat_stream_events(
     在已流出事件之后，先发 ``{"type": "stream_reset"}`` 通知消费方回退本轮
     已累积的文本，再重跑，避免正文重复。
     """
-    cfg = llm_settings()
+    cfg = _resolve_settings(config)
     payload: dict[str, Any] = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -449,7 +489,7 @@ async def chat_stream_events(
         splitter = _ThinkTagSplitter()
         emitted = False
         try:
-            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+            async with httpx.AsyncClient(**_client_kwargs(cfg, transport)) as client:
                 async with client.stream(
                     "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
                 ) as resp:

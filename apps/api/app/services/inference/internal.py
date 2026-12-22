@@ -521,6 +521,31 @@ def _row_matches(
     )
 
 
+async def _ensure_outer_transaction(db: AsyncSession) -> None:
+    """确保 SQLite 底层存在真实外层事务后再开启 SAVEPOINT。
+
+    pysqlite 在默认 legacy 事务模式下只对 DML 隐式 ``BEGIN``；仅执行过
+    ``SELECT`` 时底层并没有活动事务，此时首个 ``RELEASE SAVEPOINT`` 会把
+    登记直接提交，调用方之后的 ``rollback()`` 也撤不回。PostgreSQL 等方言
+    的语句始终在事务内执行，无需额外处理；这里仅在 SQLite 且底层尚未进入
+    事务时显式执行 ``BEGIN``，把后续 SAVEPOINT 嵌入调用方外层事务。
+    """
+    bind = db.get_bind()
+    dialect = getattr(bind, "dialect", None)
+    if getattr(dialect, "name", "") != "sqlite":
+        return
+    connection = await db.connection()
+    raw = await connection.get_raw_connection()
+    driver = getattr(raw, "driver_connection", None)
+    in_transaction = getattr(driver, "in_transaction", None)
+    if in_transaction is None:
+        underlying = getattr(driver, "_connection", None)
+        in_transaction = getattr(underlying, "in_transaction", None)
+    if in_transaction:
+        return
+    await connection.exec_driver_sql("BEGIN")
+
+
 async def register_internal_deployment(
     db: AsyncSession,
     spec: InternalDeploymentSpec,
@@ -541,6 +566,10 @@ async def register_internal_deployment(
     """
     normalized = _validate_spec(spec)
     deployment_id = normalized["deployment_id"]
+
+    # 先把调用方待写数据刷进外层事务：其约束错误属于调用方，原样上抛，
+    # 不能被当作本次插入的唯一约束竞争而回查或覆盖，也不 rollback 调用方事务。
+    await db.flush()
 
     result = await db.execute(
         select(ModelDeployment).where(ModelDeployment.deployment_id == deployment_id)
@@ -571,6 +600,7 @@ async def register_internal_deployment(
         credentials_ref=normalized["credential_ref"],
         policy_version=1,
     )
+    await _ensure_outer_transaction(db)
     try:
         async with db.begin_nested():
             db.add(row)
@@ -628,21 +658,23 @@ class InternalAdapterView:
 class InternalInferenceAdapter:
     """内网推理适配器：校验配置边界并复用 OpenAI 兼容客户端。
 
-    底层 :func:`app.agent.llm.chat` / :func:`app.agent.llm.chat_stream_events`
-    始终读取全局 :func:`app.agent.llm.llm_settings`，因此本适配器以全局配置
-    为**唯一调用目标**：
+    适配器在构造时确定声明配置（注入映射或全局 ``llm_settings()`` 快照），
+    每次校验/调用时只读取一次全局配置：
 
-    - 未注入配置时，构造时快照全局 ``llm_settings()`` 用于展示与校验；
-    - 注入映射时，``base_url`` / ``api_key`` 等必须与全局解析值一致，缺失
+    - 注入映射的 ``base_url`` / ``api_key`` 等必须与全局解析值一致，缺失
       字段沿用全局值；任一不一致立即抛 :class:`ConfigurationMismatch`，
       绝不向与校验不同的目标发起调用；
-    - 每次 ``validate_config`` / ``view`` / ``chat`` / ``stream`` 都会重新
-      读取全局配置并核对，环境配置漂移同样以 :class:`ConfigurationMismatch`
+    - 校验通过后把同一份配置快照显式传给 :func:`app.agent.llm.chat` /
+      :func:`app.agent.llm.chat_stream_events`，底层客户端不再二次读取全局
+      配置，避免校验后环境变量变化造成端点/凭据漂移；
+    - ``validate_config`` / ``view`` / ``chat`` / ``stream`` 都会重新核对
+      当前全局配置与声明配置，配置漂移同样以 :class:`ConfigurationMismatch`
       拒绝。
 
     适配器只保存凭据是否存在的布尔值与声明凭据的不可逆摘要，不保存、不暴露、
-    不记录明文 ``api_key``。任何公网端点配置都会在 :meth:`validate_config`
-    以及调用前被拒绝，不发起请求。
+    不记录明文 ``api_key``；传给底层客户端的配置快照只作为单次调用的临时
+    参数。任何公网端点配置都会在 :meth:`validate_config` 以及调用前被拒绝，
+    不发起请求。
     """
 
     def __init__(
@@ -650,6 +682,7 @@ class InternalInferenceAdapter:
         config: Mapping[str, Any] | None = None,
         *,
         capabilities: Sequence[str] | None = None,
+        transport: Any | None = None,
     ) -> None:
         effective = llm.llm_settings()
         raw: dict[str, Any] = dict(config) if config is not None else {}
@@ -678,12 +711,15 @@ class InternalInferenceAdapter:
             self._capabilities: tuple[str, ...] = INTERNAL_CAPABILITIES
         else:
             self._capabilities = _normalize_capabilities(raw_capabilities)
+        self._transport = transport
 
-    def _resolve_effective_endpoint(self) -> str:
-        """核对注入/快照配置与全局 ``llm_settings`` 一致，返回生效端点。
+    def _verified_settings_snapshot(self) -> dict[str, Any]:
+        """读取一次全局配置并核对声明配置，返回已校验的调用配置快照。
 
-        底层客户端只认全局配置；只要本适配器声明的端点或凭据与全局不一致，
-        就抛 :class:`ConfigurationMismatch`，保证校验目标与实际调用目标相同。
+        声明端点或凭据与全局不一致时抛 :class:`ConfigurationMismatch`，
+        公网端点抛 :class:`ExternalEndpointRejected`；返回的快照只包含本次
+        校验通过的目标地址、凭据、模型与超时，供底层客户端直接使用且不再
+        重读环境变量。快照仅作为局部变量传递给客户端，不挂在适配器实例上。
         """
         effective = llm.llm_settings()
         effective_endpoint = validate_internal_endpoint(
@@ -699,18 +735,35 @@ class InternalInferenceAdapter:
             raise ConfigurationMismatch(
                 "适配器凭据配置与底层客户端生效配置不一致，拒绝调用"
             )
-        return effective_endpoint
+        try:
+            timeout = float(effective.get("timeout", 180.0))
+        except (TypeError, ValueError):
+            timeout = 180.0
+        return {
+            "base_url": effective_endpoint,
+            "api_key": str(effective.get("api_key") or ""),
+            "model": str(effective.get("model") or self._model or llm.DEFAULT_MODEL),
+            "timeout": timeout,
+        }
 
-    def validate_config(self) -> str:
-        """校验配置与底层客户端生效配置一致且为内网地址，返回规范化 endpoint。"""
+    def _validated_settings_snapshot(self) -> dict[str, Any]:
+        """执行完整配置校验并返回与校验同源的配置快照。"""
         if not self._model:
             raise InvalidInferenceConfigError("model 不能为空")
         _normalize_capabilities(self._capabilities)
-        return self._resolve_effective_endpoint()
+        return self._verified_settings_snapshot()
+
+    def _resolve_effective_endpoint(self) -> str:
+        """核对配置一致后返回生效端点（兼容内部调用）。"""
+        return self._validated_settings_snapshot()["base_url"]
+
+    def validate_config(self) -> str:
+        """校验配置与底层客户端生效配置一致且为内网地址，返回规范化 endpoint。"""
+        return self._validated_settings_snapshot()["base_url"]
 
     def _validate_effective_endpoint(self) -> None:
         """防御性校验底层兼容客户端当前生效的网关地址也必须是内网且与声明一致。"""
-        self._resolve_effective_endpoint()
+        self._validated_settings_snapshot()
 
     def view(self) -> InternalAdapterView:
         endpoint = self.validate_config()
@@ -733,13 +786,16 @@ class InternalInferenceAdapter:
         max_tokens: int | None = None,
     ) -> str:
         """复用 :func:`app.agent.llm.chat` 发起内网对话补全。"""
-        self.validate_config()
+        snapshot = self._validated_settings_snapshot()
         kwargs: dict[str, Any] = {
             "model": model or self._model,
             "temperature": temperature,
+            "config": snapshot,
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
         return await llm.chat(messages, **kwargs)
 
     async def stream(
@@ -754,10 +810,11 @@ class InternalInferenceAdapter:
         cancel_event: Any | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """复用 :func:`app.agent.llm.chat_stream_events` 发起内网流式补全。"""
-        self.validate_config()
+        snapshot = self._validated_settings_snapshot()
         kwargs: dict[str, Any] = {
             "model": model or self._model,
             "temperature": temperature,
+            "config": snapshot,
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
@@ -767,6 +824,8 @@ class InternalInferenceAdapter:
             kwargs["tool_choice"] = tool_choice
         if cancel_event is not None:
             kwargs["cancel_event"] = cancel_event
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
         async for event in llm.chat_stream_events(messages, **kwargs):
             yield event
 

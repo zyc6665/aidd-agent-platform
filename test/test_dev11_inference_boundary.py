@@ -12,16 +12,21 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
+import json
 import socket
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -73,6 +78,22 @@ def _spec(**overrides: Any) -> internal.InternalDeploymentSpec:
     }
     data.update(overrides)
     return internal.InternalDeploymentSpec(**data)
+
+
+def _caller_row(deployment_id: str = "CallerRow") -> ModelDeployment:
+    return ModelDeployment(
+        deployment_id=deployment_id,
+        provider_ref="caller-provider",
+        model_id="caller-model",
+        model_version="v1",
+        endpoint_ref="http://127.0.0.1:8000/v1",
+        residency="internal_only",
+        interfaces=["json"],
+        concurrency=1,
+        queue_limit=0,
+        status="active",
+        policy_version=1,
+    )
 
 
 def _load_offline_checker():
@@ -280,6 +301,70 @@ async def test_register_internal_deployment_keeps_caller_transaction(db: AsyncSe
         await db.execute(select(func.count()).select_from(ModelDeployment))
     ).scalar_one()
     assert rows_after == 0
+
+
+@pytest.mark.asyncio
+async def test_register_internal_deployment_rolls_back_in_empty_sqlite_transaction(
+    db: AsyncSession,
+):
+    # 调用方没有任何待写数据时，SQLite 底层未开启真实事务；
+    # 登记的 SAVEPOINT 不得提前提交，调用方 rollback 后必须清零。
+    view = await internal.register_internal_deployment(db, _spec())
+    assert view.deployment_id == "InternalQwen"
+    count = (
+        await db.execute(select(func.count()).select_from(ModelDeployment))
+    ).scalar_one()
+    assert count == 1
+    await db.rollback()
+    count_after = (
+        await db.execute(select(func.count()).select_from(ModelDeployment))
+    ).scalar_one()
+    assert count_after == 0
+
+
+@pytest.mark.asyncio
+async def test_register_internal_deployment_propagates_caller_pending_unique_conflict():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                Base.metadata.create_all, tables=[ModelDeployment.__table__]
+            )
+        session_factory = async_sessionmaker(
+            engine, expire_on_commit=False, autoflush=False
+        )
+        async with session_factory() as session:
+            # autoflush=False：调用方两条待写行存在唯一键冲突，预 flush 时
+            # 应原样抛出 IntegrityError，不得被误判为本次插入竞争或覆盖。
+            session.add(_caller_row("CallerDup"))
+            session.add(_caller_row("CallerDup"))
+            with pytest.raises(IntegrityError) as exc_info:
+                await internal.register_internal_deployment(session, _spec())
+            assert not isinstance(exc_info.value, internal.DeploymentConflictError)
+            await session.rollback()
+            ids = (
+                await session.execute(select(ModelDeployment.deployment_id))
+            ).scalars().all()
+            assert ids == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_register_internal_deployment_keeps_caller_pending_rows_and_rolls_back(
+    db: AsyncSession,
+):
+    db.add(_caller_row())
+    await internal.register_internal_deployment(db, _spec())
+    count = (
+        await db.execute(select(func.count()).select_from(ModelDeployment))
+    ).scalar_one()
+    assert count == 2
+    await db.rollback()
+    count_after = (
+        await db.execute(select(func.count()).select_from(ModelDeployment))
+    ).scalar_one()
+    assert count_after == 0
 
 
 @pytest.mark.asyncio
@@ -651,6 +736,98 @@ async def test_adapter_rejects_global_config_drift_without_calling(
     with pytest.raises(internal.ExternalEndpointRejected):
         await adapter.chat([{"role": "user", "content": "hi"}])
     assert called == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_pins_validated_config_snapshot_against_drift(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    endpoint_a = "http://10.0.0.5:8000/v1"
+    key_a = "sk-internal-snapshot-a"
+    endpoint_b = "http://10.0.0.9:9000/v1"
+    key_b = "sk-drifted-key-b"
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint_a + "/")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", key_a)
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = json.loads(request.content.decode("utf-8"))
+        if payload.get("stream"):
+            body = (
+                'data: {"choices":[{"delta":{"content":"chunk"}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200,
+                content=body.encode("utf-8"),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok-snapshot"}}]}
+        )
+
+    transport = httpx.MockTransport(handler)
+    adapter = internal.InternalInferenceAdapter(
+        {
+            "base_url": endpoint_a + "/",
+            "model": "internal-qwen",
+            "api_key": key_a,
+        },
+        transport=transport,
+    )
+    real_settings = llm.llm_settings
+    settings_reads: list[int] = []
+
+    def drifting_settings() -> dict[str, Any]:
+        cfg = real_settings()
+        settings_reads.append(1)
+        # 适配器完成校验读取后，环境立刻漂移到未校验的地址与凭据。
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint_b)
+        monkeypatch.setenv("AGENT_LLM_API_KEY", key_b)
+        return cfg
+
+    monkeypatch.setattr(llm, "llm_settings", drifting_settings)
+
+    result = await adapter.chat([{"role": "user", "content": "hi"}])
+    assert result == "ok-snapshot"
+    assert len(settings_reads) == 1
+    assert len(requests) == 1
+    assert str(requests[0].url) == endpoint_a + "/chat/completions"
+    assert requests[0].headers["authorization"] == f"Bearer {key_a}"
+
+    # 流式调用同样只读一次配置并固定到已校验快照。
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", endpoint_a + "/")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", key_a)
+    settings_reads.clear()
+    requests.clear()
+    events = [
+        event
+        async for event in adapter.stream([{"role": "user", "content": "hi"}])
+    ]
+    assert events == [{"type": "content", "text": "chunk"}]
+    assert len(settings_reads) == 1
+    assert len(requests) == 1
+    assert str(requests[0].url) == endpoint_a + "/chat/completions"
+    assert requests[0].headers["authorization"] == f"Bearer {key_a}"
+
+    # 环境当前已漂移到 B：声明配置与全局不一致，直接拒绝且不发起请求。
+    requests.clear()
+    with pytest.raises(internal.ConfigurationMismatch) as exc_info:
+        await adapter.chat([{"role": "user", "content": "hi"}])
+    assert key_a not in str(exc_info.value)
+    assert key_b not in str(exc_info.value)
+    assert requests == []
+    with pytest.raises(internal.ConfigurationMismatch):
+        async for _ in adapter.stream([{"role": "user", "content": "hi"}]):
+            pass
+    assert requests == []
+
+    # 适配器实例始终不保留明文 key。
+    dumped = repr(vars(adapter))
+    assert key_a not in dumped
+    assert key_b not in dumped
 
 
 def test_inference_package_exports_internal_module():
@@ -1149,6 +1326,166 @@ def test_pilot_sdk_functions_and_route_table():
     }
 
 
+def test_pilot_model_assignment_error_hides_plaintext_input():
+    req = pilot.ProviderRegisterRequest(**_provider_payload())
+    with pytest.raises(ValidationError) as exc_info:
+        req.credential_ref = "sk-plaintext-assignment-secret"
+    assert "sk-plaintext-assignment-secret" not in str(exc_info.value)
+    assert "sk-plaintext-assignment-secret" not in repr(exc_info.value)
+    assert req.credential_ref == "secretref:demo_01"
+
+
+def test_pilot_validation_errors_do_not_echo_unknown_fields_or_inputs():
+    admin = pilot.PilotInferenceAdmin()
+    unknown_field = "user_controlled_field_zzz"
+    secret_value = "sk-extra-secret-value"
+    payloads = [
+        (
+            {**_provider_payload(), unknown_field: secret_value},
+            (unknown_field, secret_value),
+            ["body"],
+        ),
+        (
+            _provider_payload(credential_ref="sk-" + "x" * 512),
+            ("sk-" + "x" * 64,),
+            ["credential_ref"],
+        ),
+    ]
+    for payload, markers, expected_fields in payloads:
+        with pytest.raises(pilot.PilotValidationError) as exc_info:
+            admin.provider_register(payload, idempotency_key="k1")
+        error = exc_info.value
+        envelope = pilot.error_envelope(error).model_dump()
+        blob = " ".join(
+            (
+                str(error),
+                repr(error),
+                str(error.fields),
+                str(envelope),
+                json.dumps(envelope, ensure_ascii=False),
+            )
+        )
+        for marker in markers:
+            assert marker not in blob
+        assert set(error.fields) <= set(pilot.ProviderRegisterRequest.model_fields) | {"body"}
+        assert error.fields == expected_fields
+        assert error.__context__ is None
+        assert error.__cause__ is None
+    assert admin._providers == {}
+    assert admin._idempotency == {}
+
+
+def test_pilot_accepts_long_idempotency_keys_without_length_cap():
+    admin = pilot.PilotInferenceAdmin()
+    long_key = "k" * 4096
+    first = admin.provider_register(
+        _provider_payload(), idempotency_key=long_key, request_id="r1", timestamp="T1"
+    )
+    replay = admin.provider_register(
+        _provider_payload(), idempotency_key=long_key, request_id="r2", timestamp="T2"
+    )
+    assert replay.model_dump() == first.model_dump()
+    assert first.data.provider_version == 1
+    assert len(admin._providers["EXT"]) == 1
+    assert not hasattr(pilot, "MAX_IDEMPOTENCY_KEY_LENGTH")
+
+
+@pytest.mark.asyncio
+async def test_pilot_same_key_concurrent_probe_executes_once():
+    calls: list[pilot.ProbeCall] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def transport(call: pilot.ProbeCall) -> dict[str, Any]:
+        calls.append(call)
+        entered.set()
+        release.wait(timeout=5)
+        return {"verified": ["json", "stream"]}
+
+    admin = pilot.PilotInferenceAdmin(transport=transport)
+    admin.provider_register(_provider_payload(), idempotency_key="reg")
+    admin.deployment_create("EXT", _deployment_payload(), idempotency_key="dep")
+    payload = {"version": 1, "fixture": "synthetic-v1"}
+
+    def probe(request_id: str, timestamp: str) -> pilot.DeploymentProbeResponse:
+        return admin.deployment_probe(
+            "Cloud1",
+            payload,
+            idempotency_key="shared-probe-key",
+            request_id=request_id,
+            timestamp=timestamp,
+        )
+
+    task1 = asyncio.create_task(asyncio.to_thread(probe, "r1", "T1"))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        task2 = asyncio.create_task(asyncio.to_thread(probe, "r2", "T2"))
+        await asyncio.sleep(0.05)
+        release.set()
+        results = await asyncio.gather(task1, task2)
+    finally:
+        release.set()
+    first, second = results
+    assert len(calls) == 1
+    assert first.model_dump() == second.model_dump()
+    assert first.data.probe_id == second.data.probe_id
+    assert first.requestId == second.requestId
+    assert first.requestId in {"r1", "r2"}
+
+
+@pytest.mark.asyncio
+async def test_pilot_same_key_concurrent_conflicting_probe_rejected():
+    calls: list[pilot.ProbeCall] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def transport(call: pilot.ProbeCall) -> dict[str, Any]:
+        calls.append(call)
+        entered.set()
+        release.wait(timeout=5)
+        return {"verified": ["json"]}
+
+    admin = pilot.PilotInferenceAdmin(transport=transport)
+    admin.provider_register(_provider_payload(), idempotency_key="reg")
+    admin.deployment_create("EXT", _deployment_payload(), idempotency_key="dep")
+
+    def first_probe() -> pilot.DeploymentProbeResponse:
+        return admin.deployment_probe(
+            "Cloud1",
+            {"version": 1, "fixture": "synthetic-v1"},
+            idempotency_key="conflict-shared-key",
+            request_id="r1",
+            timestamp="T1",
+        )
+
+    def conflicting_probe() -> pilot.DeploymentProbeResponse:
+        return admin.deployment_probe(
+            "Cloud1",
+            {"version": 2, "fixture": "synthetic-v1"},
+            idempotency_key="conflict-shared-key",
+            request_id="r2",
+            timestamp="T2",
+        )
+
+    task1 = asyncio.create_task(asyncio.to_thread(first_probe))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        task2 = asyncio.create_task(asyncio.to_thread(conflicting_probe))
+        await asyncio.sleep(0.05)
+        release.set()
+        results = await asyncio.gather(task1, task2, return_exceptions=True)
+    finally:
+        release.set()
+    assert len(calls) == 1
+    success = [item for item in results if not isinstance(item, BaseException)]
+    errors = [item for item in results if isinstance(item, BaseException)]
+    assert len(success) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], pilot.PilotIdempotencyConflictError)
+
+
 # ---------------------------------------------------------------------------
 # 5. 离线边界验证
 # ---------------------------------------------------------------------------
@@ -1228,6 +1565,7 @@ def test_new_modules_only_use_stdlib_and_existing_dependencies():
         "ipaddress",
         "json",
         "re",
+        "threading",
         "typing",
         "urllib",
         "uuid",
