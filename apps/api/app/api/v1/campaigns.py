@@ -25,6 +25,7 @@ from app.database.session import get_db
 from app.middleware.idempotency import idempotent_route
 from app.models.campaigns import Campaign
 from app.models.users import User
+from app.schemas.campaign_agent import CapabilitiesResponse, PreviewResponse
 from app.schemas.campaign_runtime import (
     AuthorizeResponse,
     RevokeGrantRequest,
@@ -95,6 +96,28 @@ async def require_campaign_write_access(
         project_id=str(campaign.project_id),
         user=current_user,
         allowed_roles=WRITE_ROLES,
+    )
+    return campaign
+
+
+async def require_campaign_read_access(
+    c: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Campaign:
+    """FastAPI 依赖：在进入幂等装饰器前加载 Campaign 并复验项目读权限。
+
+    FastAPI 先解析全部依赖再调用被 ``@idempotent_route`` 包装的端点函数，
+    因此幂等重放（缓存 200 快照短路）也会先经过当前权限复验；被移出项目的
+    成员无法用原幂等键拿到旧回执。
+    """
+    from app.services.campaigns import capabilities as capability_service
+
+    campaign = await capability_service.load_campaign(db, c)
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campaign 不存在")
+    await require_project_role(
+        db, project_id=campaign.project_id, user=current_user, allowed_roles=READ_ROLES
     )
     return campaign
 
@@ -199,13 +222,78 @@ async def get_campaign(
     return success_response(data=data)
 
 
-@router.post("/campaigns/{c}/preview")
+@router.post(
+    "/campaigns/{c}/preview",
+    response_model=ApiEnvelope[PreviewResponse],
+)
+@idempotent_route(
+    path_template="/api/v1/campaigns/{c}/preview",
+    resource_type="campaign_preview",
+)
 async def preview_campaign(
     c: str,
     payload: PreviewRequest,
+    request: Request,
+    idempotency_key: str = Header(..., alias="X-Idempotency-Key", min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    campaign: Campaign = Depends(require_campaign_read_access),
+) -> object:
+    """只读预演当前修订的计划摘要、成本上界与阻塞项。
+
+    ``X-Idempotency-Key`` 必填：同键同文重放首响 200 快照，同键异文 40905。
+    版本不匹配返回 409 且 ``data.reason = STALE_REVISION``（不放行任何写入）。
+    预演不创建/修改业务记录，也不派发任何作业。
+    """
+    from app.common.responses import error_response
+    from app.services.campaigns import capabilities as capability_service
+    from app.services.campaigns.commands import STALE_REVISION
+
+    if payload.expected_revision != campaign.current_revision:
+        content = error_response("版本已更新", code=409)
+        content["data"] = {
+            "reason": STALE_REVISION,
+            "fields": ["expected_revision"],
+        }
+        return JSONResponse(status_code=409, content=content)
+
+    revision = await capability_service.load_campaign_revision(
+        db, str(campaign.id), int(campaign.current_revision)
+    )
+    if revision is None:
+        raise HTTPException(status_code=404, detail="Campaign 修订不存在")
+    result = await capability_service.compile_preview(
+        db, campaign=campaign, revision=revision
+    )
+    return success_response(data=result.to_dict())
+
+
+@router.get(
+    "/campaigns/{c}/capabilities",
+    response_model=ApiEnvelope[CapabilitiesResponse],
+)
+async def list_campaign_capabilities(
+    c: str,
+    cursor: str | None = Query(default=None, min_length=1),
+    limit: str | None = Query(default=None, min_length=1),
+    q: str | None = Query(default=None, min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    campaign: Campaign = Depends(require_campaign_read_access),
 ) -> dict[str, object]:
-    """预演计划，返回 plan_digest、成本上限、阻塞项与受影响分支。"""
-    _not_implemented()
+    """查当前 Campaign 项目下统一可执行能力目录（真实可用工具 + 虚拟内置能力）。
+
+    虚拟能力以 ``version="virtual"`` 明确标识；真实工具版本若与保留字 ``virtual``
+    冲突则包装为 ``real:<version>``。停用/下架/非公开/失活/废弃版本工具不会出现在
+    结果中。``cursor`` 为 offset 字符串，``limit`` 默认 50、上限 100；数字参数原始
+    字符串长度超过 32 位或越界统一返回 422。
+    """
+    from app.services.campaigns import capabilities as capability_service
+
+    data = await capability_service.list_capabilities(
+        db, q=q, cursor=cursor, limit=limit
+    )
+    return success_response(data=data)
 
 
 @router.post(
