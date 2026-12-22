@@ -1,6 +1,27 @@
 <template>
   <div class="agent-page">
-    <div class="agent-workbench">
+    <div class="agent-mode-bar" data-testid="agent-mode-bar">
+      <button
+        type="button"
+        class="agent-mode-btn"
+        :class="{ 'is-active': workbenchMode === 'quick' }"
+        data-testid="agent-mode-quick"
+        @click="handleModeChange('quick')"
+      >
+        快捷会话
+      </button>
+      <button
+        type="button"
+        class="agent-mode-btn"
+        :class="{ 'is-active': workbenchMode === 'research' }"
+        data-testid="agent-mode-research"
+        @click="handleModeChange('research')"
+      >
+        项目研究
+      </button>
+    </div>
+
+    <div v-show="workbenchMode === 'quick'" class="agent-workbench">
       <SessionList
         :sessions="sessions"
         :current-id="currentSession?.id ?? ''"
@@ -192,6 +213,15 @@
       />
     </div>
 
+    <div
+      v-if="workbenchMode === 'research'"
+      class="agent-research"
+      data-testid="agent-research-view"
+    >
+      <!-- 研究模式只接收 projectId，不传入快捷会话的 sessions / currentSession / 消息历史。 -->
+      <ResearchWorkbench :project-id="activeProjectId" />
+    </div>
+
     <StepRetryModal
       :open="retryModalOpen"
       :step="retryStep"
@@ -206,6 +236,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { getActivePinia } from 'pinia'
 import { Modal, message } from 'ant-design-vue'
 import {
   ArrowDownOutlined,
@@ -255,6 +286,8 @@ import ComposerBar from './ComposerBar.vue'
 import StickyRunBar from './StickyRunBar.vue'
 import WorkspacePanel from './WorkspacePanel.vue'
 import StepRetryModal from './StepRetryModal.vue'
+import ResearchWorkbench from './research/ResearchWorkbench.vue'
+import { useResearchWorkbenchStore } from '@/stores/research-workbench'
 import type { ToolTraceInspectTarget } from './ToolCallTrace.vue'
 import {
   planProgress,
@@ -293,6 +326,64 @@ const {
 } = useActiveProject()
 
 const activeProjectName = computed(() => activeProject.value?.name ?? '')
+
+/* ── 工作台模式：快捷会话 / 项目研究（DEV04，两套历史隔离） ── */
+type AgentWorkbenchMode = 'quick' | 'research'
+// 既有组件单测可能不装 Pinia：无活动 Pinia 时降级为页面本地模式切换，不触碰全局 store。
+const researchStore = getActivePinia() ? useResearchWorkbenchStore() : null
+const localMode = ref<AgentWorkbenchMode>(route.query.mode === 'research' ? 'research' : 'quick')
+const workbenchMode = computed<AgentWorkbenchMode>(() => researchStore?.mode ?? localMode.value)
+
+function applyMode(next: AgentWorkbenchMode) {
+  if (workbenchMode.value === next) {
+    return
+  }
+  localMode.value = next
+  if (researchStore) {
+    if (next === 'research') {
+      researchStore.setMode('research')
+      researchStore.switchProject(activeProjectId.value)
+    } else {
+      // 切回快捷模式时清空研究态，避免下次进入研究模式残留旧 Campaign / 成员。
+      researchStore.reset()
+    }
+  }
+}
+
+function handleModeChange(next: AgentWorkbenchMode) {
+  if (workbenchMode.value === next) {
+    return
+  }
+  applyMode(next)
+  const nextQuery = { ...route.query }
+  if (next === 'research') {
+    nextQuery.mode = 'research'
+  } else {
+    delete nextQuery.mode
+  }
+  void router.replace({ query: nextQuery })
+}
+
+if (researchStore && localMode.value === 'research') {
+  researchStore.setMode('research')
+}
+
+watch(
+  () => route.query.mode,
+  (value) => {
+    const next: AgentWorkbenchMode = value === 'research' ? 'research' : 'quick'
+    if (next !== workbenchMode.value) {
+      applyMode(next)
+    }
+  }
+)
+
+watch(activeProjectId, (value, previous) => {
+  if (!value || value === previous) {
+    return
+  }
+  researchStore?.switchProject(value)
+})
 
 /* ── 会话与消息 ── */
 const sessions = ref<AgentSessionSummary[]>([])
@@ -1910,6 +2001,49 @@ onBeforeUnmount(() => {
   min-height: 540px;
   overflow: hidden;
   background: @bg-body;
+}
+
+.agent-mode-bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 @spacing-lg;
+  border-bottom: 1px solid @border-color;
+  background: @bg-surface;
+}
+
+.agent-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: @text-secondary;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all @transition-fast;
+
+  &:hover {
+    color: @accent-color;
+  }
+
+  &.is-active {
+    border-color: @accent-color-border;
+    background: @accent-color-light;
+    color: @accent-color;
+    font-weight: 500;
+  }
+}
+
+.agent-research {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .agent-workbench {

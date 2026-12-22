@@ -13,10 +13,12 @@
 
 from __future__ import annotations
 
-from typing import NoReturn
+from collections.abc import Callable, Coroutine
+from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
@@ -505,3 +507,100 @@ async def create_handoff_draft(
 ) -> dict[str, object]:
     """固定建议版本生成交接草稿；只返回内部草稿，无发送操作。"""
     _not_implemented()
+
+
+# ---------------------------------------------------------------------------
+# DEV04：研究模式工作台读取接口（campaigns 列表 / members 只读投影）
+# ---------------------------------------------------------------------------
+
+from app.schemas.campaign_workspace import (  # noqa: E402
+    CampaignListResponse,
+    CampaignMembersResponse,
+)
+
+
+class _PaginationValidatedRoute(APIRoute):
+    """在依赖解析（含认证/权限 SQL）之前校验分页 query 参数。
+
+    FastAPI 会把路由器的 include 依赖（本组为 ``require_feature_flag``，其自身依赖
+    ``get_current_user`` 并查询 users 表）与参数级 ``Depends`` 都排在依赖解析阶段，
+    查询参数校验只在依赖之后进行；因此仅靠参数级 ``Depends`` 无法避免非法
+    ``cursor``/``limit`` 先触发认证 SQL。这里在路由 handler 最外层先做纯解析，
+    非法输入直接 422，不进入任何依赖或数据库访问。
+    """
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_handler = super().get_route_handler()
+
+        async def guarded_handler(request: Request) -> Response:
+            from app.services.campaigns.workspace import parse_campaign_pagination
+
+            parse_campaign_pagination(
+                request.query_params.get("cursor"),
+                request.query_params.get("limit"),
+            )
+            return await original_handler(request)
+
+        return guarded_handler
+
+
+async def list_campaigns(
+    p: str,
+    cursor: str | None = Query(default=None, min_length=1),
+    limit: str | None = Query(default=None, min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """列出项目下研究任务（``updated_at desc, id desc``，offset cursor 分页）。"""
+    from app.services.campaigns.workspace import (
+        list_project_campaigns,
+        parse_campaign_pagination,
+    )
+
+    # 路由层 _PaginationValidatedRoute 已先做纯校验；这里再解析得到分页值，
+    # 保证不依赖任何 DB/认证状态。
+    offset, page_size = parse_campaign_pagination(cursor, limit)
+    await require_project_role(
+        db, project_id=p, user=current_user, allowed_roles=READ_ROLES
+    )
+    data = await list_project_campaigns(
+        db, project_id=p, offset=offset, page_size=page_size
+    )
+    return success_response(data=data)
+
+
+router.add_api_route(
+    "/projects/{p}/campaigns",
+    list_campaigns,
+    methods=["GET"],
+    response_model=ApiEnvelope[CampaignListResponse],
+    route_class_override=_PaginationValidatedRoute,
+)
+
+
+@router.get(
+    "/campaigns/{c}/members",
+    response_model=ApiEnvelope[CampaignMembersResponse],
+)
+async def get_campaign_members(
+    c: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """列出 Campaign 参与者（从项目内研究线程只读投影，不返回其他任务线程）。"""
+    from app.services.campaigns.workspace import (
+        get_campaign_or_404,
+        list_campaign_members,
+    )
+
+    campaign = await get_campaign_or_404(db, campaign_id=c)
+    await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=READ_ROLES,
+    )
+    data = await list_campaign_members(db, campaign=campaign)
+    return success_response(data=data)
