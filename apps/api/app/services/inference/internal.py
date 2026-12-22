@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+import socket
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
@@ -67,6 +68,8 @@ _IPV6_INTERNAL_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
 )
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+#: 数字地址别名标签：十六进制（``0x...``）或纯十进制/八进制数字。
+_NUMERIC_ALIAS_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 _RESIDENCY_INTERNAL_ROOT_RE = re.compile(r"^internal(?:[._-][a-z0-9]+)*$")
 _CREDENTIAL_REF_RE = re.compile(r"^secretref:[A-Za-z0-9_-]{1,64}$")
 _DEPLOYMENT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
@@ -139,7 +142,57 @@ def _is_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address |
 def _ip_is_internal(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv4Address):
         return any(ip in network for network in _IPV4_INTERNAL_NETWORKS)
+    # IPv4-mapped IPv6（``::ffff:x.x.x.x``）等映射形式不是规范内网地址，
+    # 避免绕过 IPv4 白名单或把公网 IPv4 嵌入 IPv6 后混入。
+    if ip.ipv4_mapped is not None:
+        return False
     return ip.is_loopback or any(ip in network for network in _IPV6_INTERNAL_NETWORKS)
+
+
+def _is_numeric_host_alias(host: str) -> bool:
+    """判断主机名是否为 IP 字面量或各类数字地址别名编码。
+
+    覆盖规范 IPv4/IPv6、十六进制（``0x08080808``、``0x7f.0.0.1``）、
+    十进制整数（``134744072``）、八进制（``0177.0.0.1``）、简写
+    （``127.1``）及混合进制；单标签数字/``0x`` 开头的服务名同样视为
+    数字别名形态，不允许作为内网服务名。
+    """
+    if _is_ip_literal(host) is not None:
+        return True
+    labels = host.split(".")
+    if all(_NUMERIC_ALIAS_LABEL_RE.match(label) for label in labels):
+        return True
+    if len(labels) == 1:
+        label = labels[0]
+        if label[:1].isdigit() or label.lower().startswith("0x"):
+            return True
+    return False
+
+
+def _hostname_resolution_is_internal(host: str) -> bool:
+    """解析内网主机名，要求所有解析出的地址都命中内网白名单。
+
+    ``socket.getaddrinfo`` 解析成功时，全部结果必须是 loopback、RFC1918
+    或允许的私网 IPv6 地址，任一外部地址即拒绝；解析失败（例如离线环境
+    中集群 DNS 尚未就绪或测试离线解析器）时按现有离线语义接受该单标签
+    服务名/内网后缀主机名，由实际调用时的内网 DNS 解析。
+    """
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return True
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        address = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if not _ip_is_internal(ip):
+            return False
+    return True
 
 
 def _hostname_has_valid_labels(host: str) -> bool:
@@ -167,6 +220,11 @@ def validate_internal_endpoint(url: str) -> str:
     仅接受 ``http``/``https``、无 userinfo/查询串/片段、合法端口，且主机为
     loopback、RFC1918 私网、内网后缀或单标签服务名。公网 IP / 公网域名抛
     :class:`ExternalEndpointRejected`；格式错误抛 :class:`InvalidEndpointError`。
+
+    数字地址别名（十六进制、十进制整数、八进制、简写、混合进制及
+    IPv4-mapped IPv6）一律拒绝；单标签主机名不得以数字或 ``0x`` 开头。
+    非 IP 主机名会尝试解析，解析出的所有地址必须命中内网白名单；
+    解析失败的内网服务名按离线语义接受，由实际调用时的内网 DNS 解析。
     """
     if not isinstance(url, str):
         raise InvalidEndpointError("endpoint 必须为字符串")
@@ -216,8 +274,16 @@ def validate_internal_endpoint(url: str) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise InvalidEndpointError("endpoint 端口超出范围")
 
-    ip = _is_ip_literal(host)
-    if ip is not None:
+    if ":" in host:
+        ip = _is_ip_literal(host)
+        if not isinstance(ip, ipaddress.IPv6Address):
+            raise InvalidEndpointError(f"endpoint 主机名非法: {host}")
+        if not _ip_is_internal(ip):
+            raise ExternalEndpointRejected(f"拒绝公网/外部 IP 端点: {host}")
+    elif _is_numeric_host_alias(host):
+        ip = _is_ip_literal(host)
+        if not isinstance(ip, ipaddress.IPv4Address):
+            raise ExternalEndpointRejected(f"拒绝数字地址别名端点: {host}")
         if not _ip_is_internal(ip):
             raise ExternalEndpointRejected(f"拒绝公网/外部 IP 端点: {host}")
     else:
@@ -225,6 +291,10 @@ def validate_internal_endpoint(url: str) -> str:
             raise InvalidEndpointError(f"endpoint 主机名非法: {host}")
         if not _hostname_is_internal(host):
             raise ExternalEndpointRejected(f"拒绝公网/外部域名端点: {host}")
+        if not _hostname_resolution_is_internal(host):
+            raise ExternalEndpointRejected(
+                f"拒绝解析到公网/外部地址的端点: {host}"
+            )
 
     path = parsed.path or ""
     if path:

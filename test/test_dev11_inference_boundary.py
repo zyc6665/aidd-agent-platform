@@ -63,6 +63,26 @@ async def db() -> AsyncSession:
     await engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _offline_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试进程不发起真实 DNS 查询：仅 localhost 可解析，其余按离线失败处理。"""
+
+    def fake_getaddrinfo(host: Any = None, *args: Any, **kwargs: Any):
+        if host == "localhost":
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("127.0.0.1", 0),
+                )
+            ]
+        raise socket.gaierror(socket.EAI_NONAME, "offline test resolver")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+
 def _spec(**overrides: Any) -> internal.InternalDeploymentSpec:
     data: dict[str, Any] = {
         "deployment_id": "InternalQwen",
@@ -173,6 +193,83 @@ def test_validate_internal_endpoint_rejects_external_hosts(raw: str):
 def test_validate_internal_endpoint_rejects_invalid_forms(raw: str):
     with pytest.raises(internal.InvalidEndpointError):
         internal.validate_internal_endpoint(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://0x08080808:8000/v1",
+        "http://0x7f000001/v1",
+        "http://134744072/v1",
+        "http://0177.0.0.1/v1",
+        "http://0x7f.0.0.1/v1",
+        "http://0177.0x0.0.1/v1",
+        "http://127.1/v1",
+        "http://2130706433/v1",
+        "http://[::ffff:8.8.8.8]:8000/v1",
+        "http://[::ffff:808:808]/v1",
+        "http://[::ffff:127.0.0.1]/v1",
+        "http://1llm-gateway/v1",
+    ],
+)
+def test_validate_internal_endpoint_rejects_numeric_alias_hosts(raw: str):
+    with pytest.raises(internal.InvalidEndpointError):
+        internal.validate_internal_endpoint(raw)
+
+
+def _fake_resolver(*addresses: str):
+    def fake_getaddrinfo(host: Any = None, *args: Any, **kwargs: Any):
+        return [
+            (
+                socket.AF_INET6 if ":" in address else socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                (address, 0),
+            )
+            for address in addresses
+        ]
+
+    return fake_getaddrinfo
+
+
+def test_validate_internal_endpoint_requires_resolved_addresses_internal(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # 解析到内网地址：接受。
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_resolver("10.0.0.5", "127.0.0.1"))
+    assert (
+        internal.validate_internal_endpoint("http://llm-gateway:8000/v1")
+        == "http://llm-gateway:8000/v1"
+    )
+    assert (
+        internal.validate_internal_endpoint("http://inference.internal/v1")
+        == "http://inference.internal/v1"
+    )
+
+    # 任一解析结果为公网地址：拒绝单标签服务名与内网后缀。
+    for addresses in (
+        ("203.0.113.10",),
+        ("10.0.0.5", "203.0.113.10"),
+        ("2001:4860:4860::8888",),
+    ):
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_resolver(*addresses))
+        for raw in (
+            "http://llm-gateway:8000/v1",
+            "http://inference.internal/v1",
+        ):
+            with pytest.raises(internal.ExternalEndpointRejected):
+                internal.validate_internal_endpoint(raw)
+
+    # 解析失败（离线集群 DNS 未就绪）：按离线语义接受内网服务名。
+    def unresolved(host: Any = None, *args: Any, **kwargs: Any):
+        raise socket.gaierror(socket.EAI_NONAME, "unresolved")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+    assert (
+        internal.validate_internal_endpoint("http://llm-gateway:8000/v1")
+        == "http://llm-gateway:8000/v1"
+    )
 
 
 def test_validate_credentials_ref_accepts_only_logical_refs():
@@ -636,6 +733,62 @@ async def test_adapter_rejects_public_endpoint_without_calling_client(
             await adapter.chat([{"role": "user", "content": "hi"}])
         with pytest.raises(internal.ExternalEndpointRejected):
             async for _ in adapter.stream([{"role": "user", "content": "hi"}]):
+                pass
+
+    assert called == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_rejects_numeric_alias_endpoints_without_calling_client(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    called: list[str] = []
+
+    async def forbidden_chat(*args: Any, **kwargs: Any) -> str:
+        called.append("chat")
+        return "unexpected"
+
+    async def forbidden_stream(*args: Any, **kwargs: Any):
+        called.append("stream")
+        yield {"type": "content", "text": "unexpected"}
+
+    monkeypatch.setattr(llm, "chat", forbidden_chat)
+    monkeypatch.setattr(llm, "chat_stream_events", forbidden_stream)
+
+    alias_urls = (
+        "http://0x08080808:8000/v1",
+        "http://134744072/v1",
+        "http://0177.0.0.1/v1",
+        "http://0x7f.0.0.1/v1",
+        "http://0177.0x0.0.1/v1",
+        "http://[::ffff:8.8.8.8]:8000/v1",
+        "http://[::ffff:808:808]/v1",
+    )
+    for base_url in alias_urls:
+        # 声明端点本身为数字别名，全局配置为合法内网地址。
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", "http://127.0.0.1:3425/v1")
+        declared = internal.InternalInferenceAdapter(
+            {"base_url": base_url, "model": "m"}
+        )
+        with pytest.raises(internal.ExternalEndpointRejected):
+            declared.validate_config()
+        with pytest.raises(internal.ExternalEndpointRejected):
+            declared.view()
+        with pytest.raises(internal.ExternalEndpointRejected):
+            await declared.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(internal.ExternalEndpointRejected):
+            async for _ in declared.stream([{"role": "user", "content": "hi"}]):
+                pass
+
+        # 全局生效端点为数字别名：同样拒绝且不调用客户端。
+        monkeypatch.setenv("AGENT_LLM_BASE_URL", base_url)
+        from_settings = internal.InternalInferenceAdapter({"model": "m"})
+        with pytest.raises(internal.ExternalEndpointRejected):
+            from_settings.validate_config()
+        with pytest.raises(internal.ExternalEndpointRejected):
+            await from_settings.chat([{"role": "user", "content": "hi"}])
+        with pytest.raises(internal.ExternalEndpointRejected):
+            async for _ in from_settings.stream([{"role": "user", "content": "hi"}]):
                 pass
 
     assert called == []
@@ -1565,6 +1718,7 @@ def test_new_modules_only_use_stdlib_and_existing_dependencies():
         "ipaddress",
         "json",
         "re",
+        "socket",
         "threading",
         "typing",
         "urllib",
