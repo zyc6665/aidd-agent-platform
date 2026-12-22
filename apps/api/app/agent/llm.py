@@ -17,8 +17,12 @@ import logging
 import os
 import random
 import re
+import ssl
+import time
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, AsyncIterator
 
+import certifi
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -126,6 +130,205 @@ def llm_settings() -> dict[str, Any]:
     }
 
 
+def _resolve_settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """解析单次调用使用的配置快照。
+
+    ``config`` 为 ``None`` 时沿用全局 :func:`llm_settings`（向后兼容）；
+    显式传入快照时只使用快照本身，不再重新读取环境变量，避免「校验后
+    配置漂移」导致请求发往未校验的地址或凭据。缺省字段回落到模块常量
+    而非全局环境，保证快照语义独立。
+    """
+    if config is None:
+        return llm_settings()
+    resolved = dict(config)
+    resolved.setdefault("base_url", DEFAULT_BASE_URL)
+    resolved.setdefault("api_key", DEFAULT_API_KEY)
+    resolved.setdefault("model", DEFAULT_MODEL)
+    resolved.setdefault("timeout", 180.0)
+    resolved["base_url"] = str(resolved["base_url"]).rstrip("/")
+    resolved["timeout"] = float(resolved["timeout"])
+    return resolved
+
+
+def _normalize_pin_host(host: Any) -> str:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="ignore")
+    text = str(host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if ":" not in text:
+        text = text.rstrip(".")
+    return text
+
+
+def _pin_violation(message: str) -> Exception:
+    import httpcore
+
+    return httpcore.ConnectError(message)
+
+
+class _PinnedNetworkBackend:
+    """httpcore 网络后端包装：只拨号校验阶段固定的 IP，连接时不再解析 DNS。
+
+    httpcore 仍以原主机名计算 ``Host`` 头与 TLS SNI（``server_hostname``），
+    本后端仅替换 ``connect_tcp`` 的拨号目标，从而消除校验后 DNS
+    TOCTOU / rebinding 绕过白名单的窗口。
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        expected_host: str,
+        addresses: Sequence[str],
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._expected_host = _normalize_pin_host(expected_host)
+        self._addresses = tuple(
+            str(item).strip() for item in addresses if str(item).strip()
+        )
+        self._clock = clock or time.monotonic
+        if not self._expected_host:
+            raise ValueError("pinned host 不能为空")
+        if not self._addresses:
+            raise ValueError("pinned_addresses 不能为空")
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any | None = None,
+    ) -> Any:
+        if _normalize_pin_host(host) != self._expected_host:
+            raise _pin_violation(f"拒绝连接未校验主机: {host}")
+        clock = self._clock
+        deadline = None if timeout is None else clock() + max(0.0, float(timeout))
+        last_exc: Exception | None = None
+        budget_exhausted = deadline is not None and deadline - clock() <= 0
+        for address in self._addresses:
+            remaining: float | None = None
+            if deadline is not None:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    budget_exhausted = True
+                    break
+            try:
+                return await self._inner.connect_tcp(
+                    address,
+                    port,
+                    timeout=remaining,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:  # 一个固定地址失败时仅尝试其余已校验地址
+                last_exc = exc
+                if deadline is not None and deadline - clock() <= 0:
+                    budget_exhausted = True
+                    break
+        import httpcore
+
+        if last_exc is not None and not budget_exhausted:
+            raise last_exc
+        error = httpcore.ConnectTimeout("固定地址连接总超时预算已耗尽")
+        if last_exc is not None:
+            raise error from last_exc
+        raise error
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any | None = None,
+    ) -> Any:
+        raise _pin_violation("内网推理适配器禁用 Unix 域套接字连接")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _build_pinned_ssl_context() -> ssl.SSLContext:
+    """构造固定 IP 传输层的 TLS 校验上下文。
+
+    固定 IP 路径必须禁用环境代理（``trust_env=False``），但 httpx 在
+    ``trust_env=False`` 时不再读取 ``SSL_CERT_FILE`` / ``SSL_CERT_DIR``，
+    会丢弃部署方注入的私有 CA 信任。这里在保留默认根证书（与 httpx 默认
+    使用的 certifi 一致）的基础上，显式合并环境变量指向的私有 CA，供
+    固定 IP 的 HTTPS 连接继续做证书链与主机名（SNI）校验。
+    """
+    context = ssl.create_default_context(cafile=certifi.where())
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    cert_dir = os.environ.get("SSL_CERT_DIR")
+    if cert_file:
+        context.load_verify_locations(cafile=cert_file)
+    if cert_dir:
+        context.load_verify_locations(capath=cert_dir)
+    return context
+
+
+def _build_pinned_transport(cfg: Mapping[str, Any], pinned_addresses: Sequence[str]) -> Any:
+    """构造固定 IP 传输层：禁用环境代理，并把拨号目标固定为已校验地址。"""
+    transport = httpx.AsyncHTTPTransport(
+        verify=_build_pinned_ssl_context(), trust_env=False
+    )
+    pool = getattr(transport, "_pool", None)
+    base_backend = getattr(pool, "_network_backend", None)
+    if pool is None or base_backend is None:  # pragma: no cover - httpx 版本兼容防线
+        raise RuntimeError("无法初始化固定 IP 传输层")
+    expected_host = httpx.URL(str(cfg["base_url"])).host
+    pool._network_backend = _PinnedNetworkBackend(
+        base_backend,
+        expected_host=str(expected_host or ""),
+        addresses=pinned_addresses,
+    )
+    return transport
+
+
+def _resolve_pinned_addresses(
+    config: Mapping[str, Any] | None,
+    pinned_addresses: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if pinned_addresses is not None:
+        raw: Any = pinned_addresses
+    elif config is not None:
+        raw = config.get("pinned_addresses")
+    else:
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes)):
+        raise ValueError("pinned_addresses 必须为地址序列")
+    addresses = tuple(str(item).strip() for item in raw if str(item).strip())
+    if not addresses:
+        raise ValueError("pinned_addresses 不能为空")
+    return addresses
+
+
+def _client_kwargs(
+    cfg: Mapping[str, Any],
+    transport: Any | None,
+    *,
+    trust_env: bool | None = None,
+    pinned_addresses: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"timeout": cfg["timeout"]}
+    if trust_env is not None:
+        kwargs["trust_env"] = bool(trust_env)
+    elif pinned_addresses is not None:
+        # 固定 IP 传输路径绝不依赖环境代理。
+        kwargs["trust_env"] = False
+    if transport is not None:
+        kwargs["transport"] = transport
+    elif pinned_addresses is not None:
+        kwargs["transport"] = _build_pinned_transport(cfg, pinned_addresses)
+    elif trust_env is False:
+        # 显式关闭环境代理时同样不能丢掉私有 CA 信任。
+        kwargs["verify"] = _build_pinned_ssl_context()
+    return kwargs
+
+
 def _normalize_content_parts(value: Any) -> str:
     """少数网关把 content 返回成分段数组，拼成字符串。"""
     if isinstance(value, list):
@@ -145,9 +348,21 @@ async def chat(
     model: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
+    trust_env: bool | None = None,
+    pinned_addresses: Sequence[str] | None = None,
 ) -> str:
-    """调用对话补全，返回助手文本。瞬时故障按退避重试，最终失败仍抛异常。"""
-    cfg = llm_settings()
+    """调用对话补全，返回助手文本。瞬时故障按退避重试，最终失败仍抛异常。
+
+    ``config`` 可传入调用方已校验过的配置快照（缺省读取全局配置）；
+    ``transport`` 可注入可捕获的传输层（缺省使用 httpx 默认传输）；
+    ``trust_env`` 缺省沿用 httpx 默认（读取环境代理），内网适配器显式传
+    ``False`` 禁用环境代理；``pinned_addresses`` 非空时连接阶段固定拨号
+    这些已校验 IP，不重新解析主机名（缺省保持原行为）。
+    """
+    cfg = _resolve_settings(config)
+    pinned = _resolve_pinned_addresses(config, pinned_addresses)
     payload = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -162,7 +377,11 @@ async def chat(
     retries = _max_retries()
     for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+            async with httpx.AsyncClient(
+                **_client_kwargs(
+                    cfg, transport, trust_env=trust_env, pinned_addresses=pinned
+                )
+            ) as client:
                 resp = await client.post(
                     f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
                 )
@@ -199,9 +418,14 @@ async def chat_stream(
     model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
+    trust_env: bool | None = None,
+    pinned_addresses: Sequence[str] | None = None,
 ):
     """流式对话：按 SSE 逐段 yield 文本增量（异步生成器）。失败时直接抛异常。"""
-    cfg = llm_settings()
+    cfg = _resolve_settings(config)
+    pinned = _resolve_pinned_addresses(config, pinned_addresses)
     payload = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -213,7 +437,9 @@ async def chat_stream(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+    async with httpx.AsyncClient(
+        **_client_kwargs(cfg, transport, trust_env=trust_env, pinned_addresses=pinned)
+    ) as client:
         async with client.stream(
             "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
         ) as resp:
@@ -410,6 +636,10 @@ async def chat_stream_events(
     cancel_event: Any | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    transport: Any | None = None,
+    trust_env: bool | None = None,
+    pinned_addresses: Sequence[str] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """流式调用对话补全，把思考与正文拆成事件字典。
 
@@ -420,7 +650,8 @@ async def chat_stream_events(
     在已流出事件之后，先发 ``{"type": "stream_reset"}`` 通知消费方回退本轮
     已累积的文本，再重跑，避免正文重复。
     """
-    cfg = llm_settings()
+    cfg = _resolve_settings(config)
+    pinned = _resolve_pinned_addresses(config, pinned_addresses)
     payload: dict[str, Any] = {
         "model": model or cfg["model"],
         "messages": messages,
@@ -449,7 +680,11 @@ async def chat_stream_events(
         splitter = _ThinkTagSplitter()
         emitted = False
         try:
-            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+            async with httpx.AsyncClient(
+                **_client_kwargs(
+                    cfg, transport, trust_env=trust_env, pinned_addresses=pinned
+                )
+            ) as client:
                 async with client.stream(
                     "POST", f"{cfg['base_url']}/chat/completions", json=payload, headers=headers
                 ) as resp:
