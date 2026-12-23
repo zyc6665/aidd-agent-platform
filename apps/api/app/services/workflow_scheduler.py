@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.exceptions import QuotaExceededException, ValidationException
@@ -50,6 +51,21 @@ async def start_ready_workflow_nodes(
     indexed_nodes = nodes_by_id(definition)
     scheduled_count = 0
 
+    # 研究关联 run 的每个任务创建边界都重新加锁执行共享持久准入；旧快捷
+    # workflow run（无 ExecutionIntent）返回 None，保持原路完全不变。
+    from app.services.campaigns.bridge import (
+        ResearchDispatchDenied,
+        build_research_dispatch_guard,
+    )
+
+    dispatch_guard = await build_research_dispatch_guard(
+        db, run=run, schedule_task_fn=schedule_task_fn
+    )
+    active_schedule_task_fn = (
+        dispatch_guard if dispatch_guard is not None else schedule_task_fn
+    )
+    dispatch_denied = False
+
     # Kill unreachable branches before scheduling: a node whose dependency
     # already failed (detected by an earlier sync, possibly in another branch)
     # must never be submitted in this pass.
@@ -92,7 +108,7 @@ async def start_ready_workflow_nodes(
                     node_id=current_node_id,
                     node=node,
                     node_states=node_states,
-                    schedule_task_fn=schedule_task_fn,
+                    schedule_task_fn=active_schedule_task_fn,
                 ):
                     scheduled_count += 1
             elif is_tool_node(node):
@@ -103,7 +119,7 @@ async def start_ready_workflow_nodes(
                     node_id=current_node_id,
                     node=node,
                     node_states=node_states,
-                    schedule_task_fn=schedule_task_fn,
+                    schedule_task_fn=active_schedule_task_fn,
                 ):
                     scheduled_count += 1
             elif is_loop_node(node):
@@ -114,9 +130,13 @@ async def start_ready_workflow_nodes(
                     node_id=current_node_id,
                     node=node,
                     node_states=node_states,
-                    schedule_task_fn=schedule_task_fn,
+                    schedule_task_fn=active_schedule_task_fn,
                 ):
                     scheduled_count += 1
+        except ResearchDispatchDenied:
+            # 持久准入失败（取消/撤权/暂停/漂移/绑定未提交）：当前及后续节点
+            # 一律不得创建新任务；已创建的在途任务由后续取消/对账语义处理。
+            dispatch_denied = True
         except WorkflowTaskAttributionConflict as exc:
             # 幂等键被另一条任务占着且归属失配（Q-08 返修 P1）。这不是可重试的
             # 暂时性错误：同一 (run, node, attempt) 在唯一索引下永远建不出新行，
@@ -160,17 +180,28 @@ async def start_ready_workflow_nodes(
         # examined: a failed loop body’s downstream used to be schedulable in
         # the very same pass.
         skip_dependents_of_failed_nodes(node_states, definition=definition)
+        if dispatch_denied:
+            break
 
-    run.node_states = node_states
+    if dispatch_guard is not None:
+        # map/loop 节点可能在批量提交中途被准入拒绝而抛出，此时已成功提交的
+        # 任务由 guard 计数，run 仍需进入 waiting_task 而不是回落 pending。
+        scheduled_count = max(
+            scheduled_count, int(dispatch_guard.scheduled_calls)
+        )
+    new_status = run.status
+    new_finished_at = run.finished_at
+    new_error_message = run.error_message
+    new_started_at = run.started_at
     if scheduled_count > 0:
-        run.status = "waiting_task"
+        new_status = "waiting_task"
         # A node failure no longer stamps the run terminal, but another pass of
         # this function may have; the run is still active while branches make
         # progress.  A terminal error message would then describe a run that is
         # no longer finished, so clear it together with ``finished_at``.
-        run.finished_at = None
-        run.error_message = None
-        run.started_at = run.started_at or utcnow()
+        new_finished_at = None
+        new_error_message = None
+        new_started_at = new_started_at or utcnow()
     elif run.execution_order and all(
         (node_states.get(current_node_id) or {}).get("status")
         in TERMINAL_NODE_STATUSES
@@ -182,19 +213,19 @@ async def start_ready_workflow_nodes(
             if (node_states.get(current_node_id) or {}).get("status")
             in FAILED_NODE_STATUSES
         ]
-        run.status = "failure" if failed_node_ids else "success"
-        run.finished_at = utcnow()
+        new_status = "failure" if failed_node_ids else "success"
+        new_finished_at = utcnow()
         if not failed_node_ids:
             # A successful run must not keep the error of a branch that was
             # retried or otherwise recovered.
-            run.error_message = None
-        if failed_node_ids and not run.error_message:
+            new_error_message = None
+        if failed_node_ids and not new_error_message:
             node_errors = [
                 str((node_states.get(failed_id) or {}).get("error_message") or "")
                 for failed_id in failed_node_ids
             ]
             node_errors = [message for message in node_errors if message]
-            run.error_message = (
+            new_error_message = (
                 node_errors[0]
                 if node_errors
                 else (
@@ -203,7 +234,42 @@ async def start_ready_workflow_nodes(
                 )
             )
     elif run.status == "pending":
-        run.status = "pending"
+        new_status = "pending"
+
+    # 取消竞态防护：持行锁重读最新运行状态。工作流取消入口可能与调度器并发
+    # 提交，若运行/节点已被取消，任何在途调度都不能把它覆盖回 waiting_task。
+    locked_run = None
+    run_identity = getattr(run, "id", None)
+    if run_identity is not None and hasattr(db, "execute"):
+        locked_run = (
+            await db.execute(
+                select(WorkflowRun)
+                .where(WorkflowRun.id == str(run_identity))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+    if locked_run is not None:
+        fresh_states = dict(locked_run.node_states or {})
+        merged_states = dict(node_states)
+        for node_id_value, fresh_state in fresh_states.items():
+            if (
+                isinstance(fresh_state, dict)
+                and fresh_state.get("status") == "canceled"
+            ):
+                merged_states[node_id_value] = dict(fresh_state)
+        node_states = merged_states
+        if str(locked_run.status or "") == "canceled":
+            new_status = "canceled"
+            new_finished_at = locked_run.finished_at
+            new_error_message = locked_run.error_message
+            new_started_at = locked_run.started_at or new_started_at
+
+    run.node_states = node_states
+    run.status = new_status
+    run.finished_at = new_finished_at
+    run.error_message = new_error_message
+    run.started_at = new_started_at
 
     await db.commit()
     await db.refresh(run)

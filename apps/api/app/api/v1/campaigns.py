@@ -40,12 +40,12 @@ from app.schemas.campaigns import (
     CampaignCreateRequest,
     CampaignCreateResponse,
     CampaignStateResponse,
-    CancelJobRequest,
     HandoffDraftRequest,
     PreviewRequest,
     RevisionRequest,
     ThreadInputRequest,
 )
+from app.schemas.campaign_dispatch import CancelJobRequest
 from app.schemas.collaboration import ApiEnvelope
 from app.services.campaigns.creation import create_campaign as create_campaign_record
 from app.services.campaigns.definitions import list_agent_definitions
@@ -363,14 +363,72 @@ async def post_branch_command(
     _not_implemented()
 
 
-@router.post("/campaigns/{c}/jobs/{j}/cancel", status_code=202)
+@router.post(
+    "/campaigns/{c}/jobs/{j}/cancel",
+    status_code=202,
+)
+@idempotent_route(
+    path_template="/api/v1/campaigns/{c}/jobs/{j}/cancel",
+    resource_type="campaign_job",
+)
 async def cancel_job(
     c: str,
     j: str,
     payload: CancelJobRequest,
-) -> dict[str, object]:
-    """请求取消公开作业引用对应的执行意图。"""
-    _not_implemented()
+    request: Request,
+    idempotency_key: str = Header(
+        ...,
+        alias="X-Idempotency-Key",
+        min_length=1,
+        pattern=r".*\S.*",
+    ),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    campaign: Campaign = Depends(require_campaign_write_access),
+) -> JSONResponse:
+    """请求取消公开作业引用对应的执行意图（保留预算预留，阻止新派发）。
+
+    ``X-Idempotency-Key`` 必填且不得为纯空白：同键同文重放首响 202 快照，同键
+    异文 409。``expected_revision`` 失配返回 409 统一错误信封且
+    ``data.reason=STALE_REVISION``、``data.fields=["expected_revision"]``；
+    跨 Campaign 或不存在的作业统一 404；写权限在进入幂等装饰器前由依赖实时复验。
+    """
+    from app.common.responses import error_response
+    from app.common.trace import get_trace_id
+    from app.services.campaigns import runtime as runtime_service
+    from app.services.campaigns.bridge import request_job_cancel
+
+    try:
+        result = await request_job_cancel(
+            db,
+            campaign_id=str(campaign.id),
+            job_ref=j,
+            expected_revision=payload.expected_revision,
+            reason=payload.reason,
+            actor_id=str(current_user.id),
+            correlation_id=get_trace_id() or "",
+        )
+    except HTTPException as exc:
+        detail = exc.detail
+        if (
+            exc.status_code == 409
+            and isinstance(detail, dict)
+            and detail.get("reason") == runtime_service.REASON_STALE_REVISION
+        ):
+            content = error_response("版本已更新", code=409)
+            content["data"] = {
+                "reason": detail.get("reason"),
+                "fields": list(detail.get("fields") or ["expected_revision"]),
+            }
+            return JSONResponse(status_code=409, content=content)
+        raise
+    from app.schemas.campaign_dispatch import CancelJobResponse
+
+    data = CancelJobResponse(job_id=result.job_id, state=result.state).model_dump()
+    return JSONResponse(
+        status_code=202,
+        content=success_response(data=data, code=202),
+    )
 
 
 @router.post("/campaigns/{c}/revisions", status_code=201)

@@ -207,6 +207,26 @@ async def schedule_loop_node(
             state["loop_body_states"] = body_states
             node_states[node_id] = state
             break
+        except Exception as exc:
+            from app.services.campaigns.bridge import ResearchDispatchDenied
+
+            if not isinstance(exc, ResearchDispatchDenied):
+                raise
+            # 与 map 一致：已创建任何 body 子任务/状态时父节点保持 waiting_task
+            # 以保留在途任务对账语义；完全未派发才置 blocked，绝不回落 pending。
+            state["loop_body_states"] = body_states
+            if scheduled or body_states:
+                state["status"] = "waiting_task"
+                state["dispatch_denied_reason"] = exc.reason
+                node_states[node_id] = state
+            else:
+                state["status"] = "blocked"
+                state["blocked_reason"] = (
+                    "Research dispatch denied: " + str(exc.reason or "unknown")
+                )
+                state["finished_at"] = utcnow_iso()
+                node_states[node_id] = state
+            raise
 
         body_states[body_node_id] = {
             "task_id": task.id,

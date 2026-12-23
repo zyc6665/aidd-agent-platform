@@ -236,7 +236,7 @@ async def schedule_map_node(
             # of ``sub_tasks``; a retry would submit the same item again.  With
             # no sub-task at all, the deterministic fail-the-node behavior
             # still applies.
-            if not (scheduled or running_count > 0):
+            if not (scheduled or running_count > 0 or sub_tasks):
                 raise
             # The rejected item and everything behind it cannot be retried
             # under this attempt: the submission service persisted a REJECTED
@@ -257,6 +257,28 @@ async def schedule_map_node(
             state["sub_tasks"] = sub_tasks
             node_states[node_id] = state
             break
+        except Exception as exc:
+            from app.services.campaigns.bridge import ResearchDispatchDenied
+
+            if not isinstance(exc, ResearchDispatchDenied):
+                raise
+            # 研究准入拒绝（取消/撤权/暂停/漂移/绑定未提交）：若已有子任务
+            # 成功派发或已创建，父节点必须保持 waiting_task 并保留已记录的子任务
+            # 引用，供同步/对账继续识别在途任务；绝不能回到可无限调度的 pending。
+            state["sub_tasks"] = sub_tasks
+            if scheduled or running_count > 0 or sub_tasks:
+                state["status"] = "waiting_task"
+                state["dispatch_denied_reason"] = exc.reason
+                node_states[node_id] = state
+            else:
+                # 完全未派发任何子任务：置 blocked（终态语义），不得回落 pending。
+                state["status"] = "blocked"
+                state["blocked_reason"] = (
+                    "Research dispatch denied: " + str(exc.reason or "unknown")
+                )
+                state["finished_at"] = utcnow_iso()
+                node_states[node_id] = state
+            raise
 
         sub_tasks[sub_node_id] = {
             "task_id": task.id,
