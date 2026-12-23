@@ -44,6 +44,11 @@ from app.models.research_runtime import (
     CampaignEvent,
     ExecutionIntent,
 )
+from app.models.inference_policy import (
+    InferenceAttempt,
+    InferenceUsageEntry,
+    ModelPolicyVersion,
+)
 from app.models.collaboration import (
     AgentDelegation,
     AgentDelivery,
@@ -110,6 +115,7 @@ __all__ = [
     "ActivityRecord", "ImportBatch", "ImportError",
     "Campaign", "CampaignRevision", "CampaignGrant", "ResearchBranch",
     "CampaignEvent", "ExecutionIntent", "BudgetAccount", "BudgetEntry",
+    "ModelPolicyVersion", "InferenceAttempt", "InferenceUsageEntry",
     "BranchDependency", "AgentDelegation", "AgentDelivery", "AgentWaitpoint",
     "WaitMember", "ReviewIssue", "PlanDelta", "ArchV2TableOwnership",
     "AnalysisSpec", "AnalysisAttempt", "MethodVersion", "ReleaseManifest",
