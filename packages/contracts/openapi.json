@@ -616,6 +616,42 @@
         "title": "ApiEnvelope[CampaignMembersResponse]",
         "type": "object"
       },
+      "ApiEnvelope_CampaignSkillsResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/CampaignSkillsResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[CampaignSkillsResponse]",
+        "type": "object"
+      },
       "ApiEnvelope_CampaignStateResponse_": {
         "properties": {
           "code": {
@@ -688,6 +724,42 @@
         "title": "ApiEnvelope[CapabilitiesResponse]",
         "type": "object"
       },
+      "ApiEnvelope_ModelPolicyPublishResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ModelPolicyPublishResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[ModelPolicyPublishResponse]",
+        "type": "object"
+      },
       "ApiEnvelope_PreviewResponse_": {
         "properties": {
           "code": {
@@ -758,6 +830,42 @@
           "timestamp"
         ],
         "title": "ApiEnvelope[RevokeGrantResponse]",
+        "type": "object"
+      },
+      "ApiEnvelope_RoutePreviewResponse_": {
+        "properties": {
+          "code": {
+            "minimum": 0.0,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/RoutePreviewResponse"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "title": "Requestid",
+            "type": "string"
+          },
+          "timestamp": {
+            "minLength": 1,
+            "title": "Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data",
+          "requestId",
+          "timestamp"
+        ],
+        "title": "ApiEnvelope[RoutePreviewResponse]",
         "type": "object"
       },
       "ArtifactContract": {
@@ -1439,6 +1547,61 @@
         "title": "CampaignMembersResponse",
         "type": "object"
       },
+      "CampaignSkillItem": {
+        "additionalProperties": false,
+        "description": "技能清单条目（字段严格，不多不少）。",
+        "properties": {
+          "requirements": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Requirements",
+            "type": "array"
+          },
+          "skill_ref": {
+            "minLength": 1,
+            "title": "Skill Ref",
+            "type": "string"
+          },
+          "state": {
+            "minLength": 1,
+            "title": "State",
+            "type": "string"
+          },
+          "summary": {
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill_ref",
+          "summary",
+          "requirements",
+          "state"
+        ],
+        "title": "CampaignSkillItem",
+        "type": "object"
+      },
+      "CampaignSkillsResponse": {
+        "additionalProperties": false,
+        "description": "技能清单响应数据。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CampaignSkillItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CampaignSkillsResponse",
+        "type": "object"
+      },
       "CampaignStateResponse": {
         "properties": {
           "budget": {
@@ -1490,6 +1653,8 @@
         "type": "object"
       },
       "CancelJobRequest": {
+        "additionalProperties": false,
+        "description": "``POST /campaigns/{c}/jobs/{j}/cancel`` 的请求体（拒绝额外字段）。",
         "properties": {
           "expected_revision": {
             "minimum": 1.0,
@@ -3107,6 +3272,94 @@
         "title": "MetricRangeFilter",
         "type": "object"
       },
+      "ModelPolicyPublishRequest": {
+        "additionalProperties": false,
+        "description": "发布项目推理策略请求体（内网交付线只接受 internal_only）。",
+        "properties": {
+          "allowed": {
+            "items": {
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$",
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Allowed",
+            "type": "array"
+          },
+          "currency": {
+            "enum": [
+              "CNY",
+              "USD"
+            ],
+            "title": "Currency",
+            "type": "string"
+          },
+          "external": {
+            "const": false,
+            "title": "External",
+            "type": "boolean"
+          },
+          "grant_ref": {
+            "minLength": 1,
+            "title": "Grant Ref",
+            "type": "string"
+          },
+          "limit_minor": {
+            "minimum": 0.0,
+            "title": "Limit Minor",
+            "type": "integer"
+          },
+          "mode": {
+            "const": "internal_only",
+            "title": "Mode",
+            "type": "string"
+          },
+          "outbound_classes": {
+            "items": {},
+            "maxItems": 0,
+            "title": "Outbound Classes",
+            "type": "array"
+          },
+          "preferred": {
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$",
+            "title": "Preferred",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "external",
+          "allowed",
+          "preferred",
+          "outbound_classes",
+          "currency",
+          "limit_minor",
+          "grant_ref"
+        ],
+        "title": "ModelPolicyPublishRequest",
+        "type": "object"
+      },
+      "ModelPolicyPublishResponse": {
+        "additionalProperties": false,
+        "description": "发布策略成功回执（data 字段严格对齐契约）。",
+        "properties": {
+          "policy_version": {
+            "minimum": 0.0,
+            "title": "Policy Version",
+            "type": "integer"
+          },
+          "state": {
+            "minLength": 1,
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_version",
+          "state"
+        ],
+        "title": "ModelPolicyPublishResponse",
+        "type": "object"
+      },
       "ModelRef": {
         "additionalProperties": false,
         "description": "模型引用（docs/03 §3.3 ``toolRef`` 的模型侧写法）。",
@@ -4460,6 +4713,96 @@
           "unsettled_jobs"
         ],
         "title": "RevokeGrantResponse",
+        "type": "object"
+      },
+      "RoutePreviewRequest": {
+        "additionalProperties": false,
+        "description": "路由预览请求体；只读，不实际发请求、不预留费用。",
+        "properties": {
+          "context_ref": {
+            "minLength": 1,
+            "title": "Context Ref",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 0.0,
+            "title": "Policy Version",
+            "type": "integer"
+          },
+          "preference": {
+            "minLength": 1,
+            "title": "Preference",
+            "type": "string"
+          },
+          "role_ref": {
+            "minLength": 1,
+            "title": "Role Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "context_ref",
+          "role_ref",
+          "policy_version",
+          "preference"
+        ],
+        "title": "RoutePreviewRequest",
+        "type": "object"
+      },
+      "RoutePreviewResponse": {
+        "additionalProperties": false,
+        "description": "路由预览结果（data 字段严格对齐契约）。",
+        "properties": {
+          "currency": {
+            "minLength": 1,
+            "title": "Currency",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "queue"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "deployment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployment"
+          },
+          "estimated_minor": {
+            "minimum": 0.0,
+            "title": "Estimated Minor",
+            "type": "integer"
+          },
+          "policy_version": {
+            "minimum": 0.0,
+            "title": "Policy Version",
+            "type": "integer"
+          },
+          "reason": {
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "deployment",
+          "reason",
+          "estimated_minor",
+          "currency",
+          "policy_version"
+        ],
+        "title": "RoutePreviewResponse",
         "type": "object"
       },
       "RuntimeArtifactManifest": {
@@ -9880,7 +10223,7 @@
     },
     "/api/v1/campaigns/{c}/jobs/{j}/cancel": {
       "post": {
-        "description": "请求取消公开作业引用对应的执行意图。",
+        "description": "请求取消公开作业引用对应的执行意图（保留预算预留，阻止新派发）。\n\n``X-Idempotency-Key`` 必填且不得为纯空白：同键同文重放首响 202 快照，同键\n异文 409。``expected_revision`` 失配返回 409 统一错误信封且\n``data.reason=STALE_REVISION``、``data.fields=[\"expected_revision\"]``；\n跨 Campaign 或不存在的作业统一 404；写权限在进入幂等装饰器前由依赖实时复验。",
         "operationId": "cancel_job_api_v1_campaigns__c__jobs__j__cancel_post",
         "parameters": [
           {
@@ -9900,6 +10243,17 @@
               "title": "J",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "pattern": ".*\\S.*",
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -9916,11 +10270,7 @@
           "202": {
             "content": {
               "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Cancel Job Api V1 Campaigns  C  Jobs  J  Cancel Post",
-                  "type": "object"
-                }
+                "schema": {}
               }
             },
             "description": "Successful Response"
@@ -10177,6 +10527,105 @@
           }
         ],
         "summary": "Create Revision",
+        "tags": [
+          "研究任务"
+        ]
+      }
+    },
+    "/api/v1/campaigns/{c}/skills": {
+      "get": {
+        "description": "按任务检索当前项目角色可见的静态签名技能（offset cursor 分页）。\n\n技能清单经静态签名与固定版本依赖校验，按项目角色过滤后再做 ``q`` 匹配与\n分页：不可见技能不出现、不计数。``revoked`` 技能保留可标识状态，执行解析器\n会阻止其新执行。非法 ``cursor``/``limit`` 统一 422（路由层已先于 SQL 校验）。",
+        "operationId": "list_campaign_skills_endpoint_api_v1_campaigns__c__skills_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "title": "C",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CampaignSkillsResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Campaign Skills Endpoint",
         "tags": [
           "研究任务"
         ]
@@ -17303,6 +17752,152 @@
         "summary": "Create Campaign",
         "tags": [
           "研究任务"
+        ]
+      }
+    },
+    "/api/v1/projects/{p}/model-policies": {
+      "post": {
+        "description": "发布项目推理策略版本；成功返回 ``{policy_version, state}``。",
+        "operationId": "publish_model_policy_api_v1_projects__p__model_policies_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "p",
+            "required": true,
+            "schema": {
+              "title": "P",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "If-Match",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelPolicyPublishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ModelPolicyPublishResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Publish Model Policy",
+        "tags": [
+          "推理策略"
+        ]
+      }
+    },
+    "/api/v1/projects/{p}/model-routes/preview": {
+      "post": {
+        "description": "只读预览项目路由决策；不实际发请求、不预留费用。",
+        "operationId": "preview_model_route_api_v1_projects__p__model_routes_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "p",
+            "required": true,
+            "schema": {
+              "title": "P",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Idempotency-Key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "X-Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutePreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RoutePreviewResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Preview Model Route",
+        "tags": [
+          "推理策略"
         ]
       }
     },

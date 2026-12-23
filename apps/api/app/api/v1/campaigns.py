@@ -662,3 +662,84 @@ async def get_campaign_members(
     )
     data = await list_campaign_members(db, campaign=campaign)
     return success_response(data=data)
+
+
+# ---------------------------------------------------------------------------
+# A16：静态签名技能清单（GET /campaigns/{c}/skills）
+# ---------------------------------------------------------------------------
+
+from app.schemas.campaign_skills import CampaignSkillsResponse  # noqa: E402
+
+
+class _SkillsPaginationValidatedRoute(APIRoute):
+    """在依赖解析（含认证/权限 SQL）之前校验技能清单分页参数。
+
+    与 DEV04 的 ``_PaginationValidatedRoute`` 同一思路：非法 ``cursor``/``limit``
+    在路由 handler 最外层直接按 422 拒绝，不进入任何依赖或数据库访问。
+    """
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_handler = super().get_route_handler()
+
+        async def guarded_handler(request: Request) -> Response:
+            from app.services.campaigns.skills import parse_skill_pagination
+
+            parse_skill_pagination(
+                request.query_params.get("cursor"),
+                request.query_params.get("limit"),
+            )
+            return await original_handler(request)
+
+        return guarded_handler
+
+
+async def list_campaign_skills_endpoint(
+    c: str,
+    q: str | None = Query(default=None, min_length=1),
+    cursor: str | None = Query(default=None, min_length=1),
+    limit: str | None = Query(default=None, min_length=1),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """按任务检索当前项目角色可见的静态签名技能（offset cursor 分页）。
+
+    技能清单经静态签名与固定版本依赖校验，按项目角色过滤后再做 ``q`` 匹配与
+    分页：不可见技能不出现、不计数。``revoked`` 技能保留可标识状态，执行解析器
+    会阻止其新执行。非法 ``cursor``/``limit`` 统一 422（路由层已先于 SQL 校验）。
+    """
+    from app.services.campaigns import skills as skill_service
+    from app.services.campaigns.workspace import get_campaign_or_404
+
+    campaign = await get_campaign_or_404(db, campaign_id=c)
+    _project, membership = await require_project_role(
+        db,
+        project_id=str(campaign.project_id),
+        user=current_user,
+        allowed_roles=READ_ROLES,
+    )
+    if getattr(current_user, "role", None) == "admin":
+        project_role = "admin"
+    elif membership is not None:
+        project_role = str(membership.role)
+    else:
+        project_role = ""
+    data = await skill_service.list_campaign_skills(
+        db,
+        str(campaign.id),
+        project_role=project_role,
+        q=q,
+        cursor=cursor,
+        limit=limit,
+    )
+    return success_response(data=data)
+
+
+router.add_api_route(
+    "/campaigns/{c}/skills",
+    list_campaign_skills_endpoint,
+    methods=["GET"],
+    response_model=ApiEnvelope[CampaignSkillsResponse],
+    route_class_override=_SkillsPaginationValidatedRoute,
+)
