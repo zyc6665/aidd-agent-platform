@@ -173,7 +173,13 @@ def test_collaboration_maintenance_tasks_return_summaries():
 
 
 def test_skeleton_entry_points_raise_not_implemented():
+    import asyncio
+
+    from app.services.evidence.snapshot import EvidenceSnapshotService
+
     with pytest.raises(NotImplementedError):
         team.split("补齐证据缺口")
     with pytest.raises(NotImplementedError):
-        merge.diff((), ())
+        asyncio.run(
+            EvidenceSnapshotService().freeze_snapshot(campaign_id="C1", revision=1)
+        )

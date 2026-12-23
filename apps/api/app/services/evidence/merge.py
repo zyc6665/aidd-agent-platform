@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -93,37 +94,212 @@ class MergeDiff:
     changed: tuple[str, ...] = ()
 
 
+_CONDITION_ALIASES: dict[str, tuple[str, ...]] = {
+    "target_ref": ("target_ref", "target"),
+    "pocket_or_parent_ref": (
+        "pocket_or_parent_ref",
+        "pocket_ref",
+        "parent_ref",
+        "pocket_or_parent",
+    ),
+    "metric_name": ("metric_name", "metric"),
+    "unit": ("unit",),
+    "direction": ("direction",),
+    "tool_version": ("tool_version",),
+    "model_version": ("model_version",),
+    "protocol_ref": ("protocol_ref", "protocol"),
+    "applicable_scope": ("applicable_scope", "scope"),
+    "valid_window": ("valid_window", "window"),
+}
+
+
+def _norm_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _first_present(mapping: Mapping[str, Any], aliases: tuple[str, ...]) -> Any:
+    for alias in aliases:
+        if alias in mapping:
+            return mapping.get(alias)
+    return None
+
+
+def _coerce_source_record(item: SourceRecord | Mapping[str, Any]) -> SourceRecord:
+    if isinstance(item, SourceRecord):
+        return item
+    if isinstance(item, Mapping):
+        raw_metrics = item.get("metrics")
+        metrics = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else {}
+        return SourceRecord(
+            source_ref=str(item.get("source_ref") or ""),
+            candidate_ref=str(item.get("candidate_ref") or ""),
+            protocol_ref=_norm_text(item.get("protocol_ref")),
+            record_ref=_norm_text(item.get("record_ref")),
+            canonical_molecule_ref=_norm_text(item.get("canonical_molecule_ref")),
+            identity_confirmed=bool(item.get("identity_confirmed", True)),
+            merge_unit=str(item.get("merge_unit") or ""),
+            metrics=metrics,
+        )
+    raise TypeError(f"不支持的来源记录类型: {type(item).__name__}")
+
+
+def _stable_metrics(metrics: Mapping[str, Any]) -> str:
+    return json.dumps(
+        metrics,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _unit_fingerprint(unit: MergedUnit) -> tuple[Any, ...]:
+    return (
+        unit.status,
+        unit.canonical_molecule_ref,
+        unit.protocol_ref,
+        tuple(
+            (
+                member.candidate_ref,
+                member.source_ref,
+                member.protocol_ref,
+                member.record_ref,
+                _stable_metrics(member.metrics),
+            )
+            for member in unit.members
+        ),
+        unit.reasons,
+    )
+
+
 def union_sources(records: Sequence[SourceRecord | Mapping[str, Any]]) -> tuple[MergedUnit, ...]:
-    """合并三路来源记录（Wave 1 骨架未实现）。
+    """合并三路来源记录。
 
     按规范化身份与合并单元分组：同化合物同合并单元只占一席并保留全部来源边；
     身份不清返回 ``deferred`` 状态；协议不可比返回 ``incomparable`` 且禁止直接比较；
     跨来源重复与输入漏行分别对账，不得以空结果冒充全量。
     """
-    raise NotImplementedError("Wave 1 skeleton: union_sources")
+    groups: dict[str, list[tuple[SourceRecord, bool]]] = {}
+    for item in records:
+        record = _coerce_source_record(item)
+        identity = _norm_text(record.canonical_molecule_ref)
+        confirmed = record.identity_confirmed and identity is not None
+        merge_unit = _norm_text(record.merge_unit) or ""
+        if confirmed:
+            key = f"{merge_unit}::{identity}" if merge_unit else str(identity)
+        else:
+            anchor = _norm_text(record.candidate_ref) or _norm_text(record.source_ref) or ""
+            key = f"deferred::{merge_unit}::{anchor}"
+        groups.setdefault(key, []).append((record, not confirmed))
+
+    units: list[MergedUnit] = []
+    for key in sorted(groups):
+        entries = groups[key]
+        group_records = [record for record, _ in entries]
+        unresolved = any(flag for _, flag in entries)
+        protocols = {_norm_text(record.protocol_ref) for record in group_records}
+        members = tuple(
+            MergeMember(
+                candidate_ref=record.candidate_ref,
+                source_ref=record.source_ref,
+                protocol_ref=_norm_text(record.protocol_ref),
+                record_ref=_norm_text(record.record_ref),
+                metrics=dict(record.metrics),
+            )
+            for record in sorted(
+                group_records,
+                key=lambda rec: (
+                    rec.source_ref or "",
+                    rec.candidate_ref or "",
+                    rec.record_ref or "",
+                ),
+            )
+        )
+
+        reasons: list[str] = []
+        identity = _norm_text(group_records[0].canonical_molecule_ref)
+        if unresolved:
+            status = MERGE_STATUS_DEFERRED
+            reasons.append(IDENTITY_REASON_UNRESOLVED)
+            canonical = None
+        elif len(protocols) > 1:
+            status = MERGE_STATUS_INCOMPARABLE
+            reasons.append(INCOMPARABLE_REASON_PROTOCOL_MISMATCH)
+            canonical = identity
+        else:
+            status = MERGE_STATUS_MERGED
+            canonical = identity
+
+        single_protocol = next(iter(protocols)) if len(protocols) == 1 else None
+        units.append(
+            MergedUnit(
+                merge_unit_key=key,
+                canonical_molecule_ref=canonical,
+                protocol_ref=single_protocol,
+                status=status,
+                members=members,
+                reasons=tuple(reasons),
+            )
+        )
+    return tuple(units)
 
 
 def compare_protocols(
     left: Mapping[str, Any],
     right: Mapping[str, Any],
 ) -> ProtocolComparisonResult:
-    """比较两组协议的固定条件（Wave 1 骨架未实现）。
+    """比较两组协议的固定条件；任一关键条件不一致即 ``comparable=False``。"""
+    differences: list[str] = []
+    consumed: set[str] = set()
+    for field, aliases in _CONDITION_ALIASES.items():
+        consumed.update(aliases)
+        left_value = _norm_text(_first_present(left, aliases))
+        right_value = _norm_text(_first_present(right, aliases))
+        if left_value != right_value:
+            differences.append(field)
+    for extra in sorted((set(left) | set(right)) - consumed):
+        if _norm_text(left.get(extra)) != _norm_text(right.get(extra)):
+            differences.append(str(extra))
 
-    条件包含目标/口袋或母体、指标名、单位、方向、工具与模型版本、协议、适用范围
-    与时间窗口；任一关键条件不一致即返回 ``comparable=False``，禁止直接比较数值。
-    """
-    raise NotImplementedError("Wave 1 skeleton: compare_protocols")
+    left_protocol = _norm_text(_first_present(left, _CONDITION_ALIASES["protocol_ref"]))
+    right_protocol = _norm_text(_first_present(right, _CONDITION_ALIASES["protocol_ref"]))
+    if differences:
+        return ProtocolComparisonResult(
+            comparable=False,
+            left_protocol=left_protocol,
+            right_protocol=right_protocol,
+            differences=tuple(differences),
+            reason=INCOMPARABLE_REASON_PROTOCOL_MISMATCH,
+        )
+    return ProtocolComparisonResult(
+        comparable=True,
+        left_protocol=left_protocol,
+        right_protocol=right_protocol,
+        differences=(),
+        reason=None,
+    )
 
 
 def diff(
     previous: Sequence[MergedUnit],
     current: Sequence[MergedUnit],
 ) -> MergeDiff:
-    """比较两版合并结果（Wave 1 骨架未实现）。
-
-    只报告新增、移除与成员/协议变化，不覆盖历史不可变快照，也不推断未覆盖路线失败。
-    """
-    raise NotImplementedError("Wave 1 skeleton: diff")
+    """比较两版合并结果：只报告新增、移除与成员/协议变化，不推断未覆盖路线失败。"""
+    previous_map = {unit.merge_unit_key: unit for unit in previous}
+    current_map = {unit.merge_unit_key: unit for unit in current}
+    added = tuple(sorted(set(current_map) - set(previous_map)))
+    removed = tuple(sorted(set(previous_map) - set(current_map)))
+    changed = tuple(
+        sorted(
+            key
+            for key in (set(previous_map) & set(current_map))
+            if _unit_fingerprint(previous_map[key]) != _unit_fingerprint(current_map[key])
+        )
+    )
+    return MergeDiff(added=added, removed=removed, changed=changed)
 
 
 __all__ = [

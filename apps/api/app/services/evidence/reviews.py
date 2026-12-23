@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import dataclass, replace
 
 #: 争议状态。
 ISSUE_STATUS_OPEN = "open"
@@ -97,22 +99,146 @@ class ReviewIssueRecord:
     resolution: ReviewResolution | None = None
 
 
+def _digest(payload: object) -> str:
+    serialized = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def file_issue(draft: ReviewIssueDraft) -> ReviewIssueRecord:
-    """登记一条待复核争议（Wave 1 骨架未实现）。
+    """登记一条待复核争议。
 
     校验绑定 ``recommendation_version`` 与 ``evidence_snapshot_id``；无法定位证据的
     意见保留为未证实质疑；不修改原始数据或规则。
     """
-    raise NotImplementedError("Wave 1 skeleton: file_issue")
+    campaign_id = str(draft.campaign_id or "").strip()
+    if not campaign_id:
+        raise ValueError("campaign_id 不能为空")
+    version = draft.recommendation_version
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError("recommendation_version 必须为正整数")
+    snapshot_id = str(draft.evidence_snapshot_id or "").strip()
+    if not snapshot_id:
+        raise ValueError("evidence_snapshot_id 不能为空")
+    candidate_ref = str(draft.candidate_ref or "").strip()
+    if not candidate_ref:
+        raise ValueError("candidate_ref 不能为空")
+    kind = str(draft.kind or "").strip()
+    if kind not in ISSUE_KINDS:
+        raise ValueError(f"未知争议类别: {draft.kind!r}")
+    refs = tuple(str(ref).strip() for ref in draft.refs if str(ref).strip())
+    blocking_scope = str(draft.blocking_scope or "").strip() or BLOCKING_SCOPE_NONE
+
+    status = ISSUE_STATUS_OPEN if refs else ISSUE_STATUS_EVIDENCE_PENDING
+    digest = _digest(
+        {
+            "campaign_id": campaign_id,
+            "recommendation_version": version,
+            "evidence_snapshot_id": snapshot_id,
+            "candidate_ref": candidate_ref,
+            "kind": kind,
+            "blocking_scope": blocking_scope,
+            "refs": refs,
+            "reason": str(draft.reason or ""),
+            "filed_by": str(draft.filed_by or ""),
+        }
+    )
+    return ReviewIssueRecord(
+        issue_id=f"ri-{digest[:16]}",
+        campaign_id=campaign_id,
+        recommendation_version=version,
+        evidence_snapshot_id=snapshot_id,
+        candidate_ref=candidate_ref,
+        kind=kind,
+        blocking_scope=blocking_scope,
+        refs=refs,
+        resolution_ref=None,
+        status=status,
+        resolution=None,
+    )
 
 
-def resolve_issue(issue_id: str, resolution: ReviewResolution) -> ReviewIssueRecord:
-    """登记异议处理意见（Wave 1 骨架未实现）。
+def resolve_issue(
+    issue_id: str,
+    resolution: ReviewResolution,
+    *,
+    issue: ReviewIssueRecord | None = None,
+) -> ReviewIssueRecord:
+    """登记异议处理意见。
 
     保留新旧依据、操作人与版本；原始值冲突禁止投票定值，必须重算/补证或延后；
-    阻断性争议清零前不得将建议标记为完整可交付。
+    阻断性争议清零前不得将建议标记为完整可交付。传入 ``issue`` 时在其上更新状态。
     """
-    raise NotImplementedError("Wave 1 skeleton: resolve_issue")
+    issue_key = str(issue_id or "").strip()
+    if not issue_key:
+        raise ValueError("issue_id 不能为空")
+    if str(resolution.issue_id or "").strip() != issue_key:
+        raise ValueError("resolution.issue_id 与 issue_id 不一致")
+    action = str(resolution.action or "").strip()
+    if action not in RESOLUTION_ACTIONS:
+        raise ValueError(f"未知处理动作: {resolution.action!r}")
+    if issue is not None and issue.issue_id != issue_key:
+        raise ValueError("传入 issue 与 issue_id 不一致")
+    refs = tuple(
+        str(ref).strip() for ref in resolution.evidence_refs if str(ref).strip()
+    )
+    if action in {RESOLUTION_CONFIRM, RESOLUTION_RECALCULATE} and not refs:
+        raise ValueError(f"{action} 必须携带证据引用")
+    if (
+        issue is not None
+        and issue.kind == ISSUE_KIND_VALUE_CONFLICT
+        and action == RESOLUTION_CONFIRM
+    ):
+        raise ValueError(
+            "原始值冲突禁止确认/投票定值：请改用 recalculate / request_evidence / defer"
+        )
+
+    clean_resolution = ReviewResolution(
+        issue_id=issue_key,
+        action=action,
+        evidence_refs=refs,
+        reason=str(resolution.reason or "").strip(),
+        resolved_by=str(resolution.resolved_by or "").strip(),
+    )
+    digest = _digest(
+        {
+            "issue_id": issue_key,
+            "action": action,
+            "evidence_refs": refs,
+            "reason": clean_resolution.reason,
+            "resolved_by": clean_resolution.resolved_by,
+        }
+    )
+    resolution_ref = f"resolution-{digest[:16]}"
+    status = (
+        ISSUE_STATUS_RESOLVED
+        if action in {RESOLUTION_CONFIRM, RESOLUTION_WITHDRAW, RESOLUTION_RECALCULATE}
+        else ISSUE_STATUS_EVIDENCE_PENDING
+    )
+    if issue is not None:
+        return replace(
+            issue,
+            resolution_ref=resolution_ref,
+            status=status,
+            resolution=clean_resolution,
+        )
+    return ReviewIssueRecord(
+        issue_id=issue_key,
+        campaign_id="",
+        recommendation_version=0,
+        evidence_snapshot_id="",
+        candidate_ref="",
+        kind="",
+        blocking_scope=BLOCKING_SCOPE_NONE,
+        status=status,
+        resolution_ref=resolution_ref,
+        resolution=clean_resolution,
+    )
 
 
 __all__ = [
