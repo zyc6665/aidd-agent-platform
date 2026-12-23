@@ -157,6 +157,7 @@ def build_harness_messages(
     history: list[dict[str, str]] | None = None,
     results: str = "",
     context_refs: list[dict[str, Any]] | None = None,
+    inline_skills: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """构造面向原生 Tool-Calling 的多轮对话初始消息数组。"""
     compact = {
@@ -182,6 +183,9 @@ def build_harness_messages(
     )
     if results:
         user_parts.append("【本会话当前步骤产出摘要】\n" + results[:6000])
+    skill_block = plan_mod.format_inline_skills_block(inline_skills)
+    if skill_block:
+        user_parts.append(skill_block)
     user_parts.append("【用户本次请求】\n" + user_message)
 
     messages: list[dict[str, Any]] = [
