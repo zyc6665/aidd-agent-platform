@@ -194,8 +194,9 @@ function submitForm() {
   const now = Date.now()
   if (editingId.value) {
     const index = skills.value.findIndex((skill) => skill.id === editingId.value)
-    if (index >= 0) {
-      skills.value[index] = { ...skills.value[index], name, title, content, updatedAt: now }
+    const existing = index >= 0 ? skills.value[index] : undefined
+    if (existing) {
+      skills.value[index] = { ...existing, name, title, content, updatedAt: now }
     }
   } else {
     skills.value = [

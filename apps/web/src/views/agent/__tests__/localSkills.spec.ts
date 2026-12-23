@@ -62,7 +62,7 @@ describe('agent 本地技能库 localSkills', () => {
     expect(saveLocalSkills([makeSkill(), makeSkill({ id: 'skill-2', title: '重复' })])).toBe(true)
     const loaded = loadLocalSkills()
     expect(loaded).toHaveLength(1)
-    expect(loaded[0].name).toBe('lead-opt')
+    expect(loaded[0]?.name).toBe('lead-opt')
   })
 
   it('enabledInlineSkills 只取启用项，并按数量 / 单条 / 总计上限裁剪', () => {
@@ -75,7 +75,7 @@ describe('agent 本地技能库 localSkills', () => {
 
     const long = enabledInlineSkills([makeSkill({ content: 'x'.repeat(MAX_SKILL_CHARS + 100) })])
     expect(long).toHaveLength(1)
-    expect(long[0].content).toHaveLength(MAX_SKILL_CHARS)
+    expect(long[0]?.content).toHaveLength(MAX_SKILL_CHARS)
 
     const capped = enabledInlineSkills([
       makeSkill({ id: 'a', name: 'a ', content: 'x'.repeat(5000) }),
@@ -83,6 +83,6 @@ describe('agent 本地技能库 localSkills', () => {
       makeSkill({ id: 'c', name: 'c', content: 'z'.repeat(100) })
     ])
     expect(capped.map((item) => item.name)).toEqual(['a', 'b'])
-    expect(capped[1].content).toHaveLength(MAX_INLINE_SKILLS_TOTAL_CHARS - 5000)
+    expect(capped[1]?.content).toHaveLength(MAX_INLINE_SKILLS_TOTAL_CHARS - 5000)
   })
 })

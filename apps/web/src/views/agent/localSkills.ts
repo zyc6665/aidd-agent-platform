@@ -159,8 +159,8 @@ export function parseSkillMarkdown(
       if (!kv) {
         continue
       }
-      const key = kv[1].toLowerCase()
-      const value = kv[2].trim().replace(/^['"]|['"]$/g, '')
+      const key = (kv[1] ?? '').toLowerCase()
+      const value = (kv[2] ?? '').trim().replace(/^['"]|['"]$/g, '')
       if (key === 'name') {
         metaName = value
       } else if (key === 'title') {

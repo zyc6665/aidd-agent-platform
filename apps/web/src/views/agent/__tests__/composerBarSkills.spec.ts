@@ -46,13 +46,13 @@ describe('ComposerBar 本地技能随消息透传', () => {
 
     const emitted = wrapper.emitted('send')
     expect(emitted).toBeTruthy()
-    const payload = emitted![0][0] as Record<string, unknown>
+    const payload = (emitted?.[0]?.[0] ?? {}) as Record<string, unknown>
     expect(payload.inline_skills).toEqual([
       { name: 'lead-opt', content: 'STEP-ONE 清点证据' }
     ])
     // 启用的技能不清空：下一条消息继续带上
     expect(wrapper.find('[data-testid="agent-enabled-skills"]').exists()).toBe(true)
-    expect(loadLocalSkills()[0].enabled).toBe(true)
+    expect(loadLocalSkills()[0]?.enabled).toBe(true)
   })
 
   it('没有启用技能时不携带 inline_skills 字段', async () => {
@@ -64,7 +64,8 @@ describe('ComposerBar 本地技能随消息透传', () => {
     await wrapper.find('[data-testid="agent-composer-input"]').setValue('你好')
     await wrapper.find('[data-testid="agent-send"]').trigger('click')
 
-    const payload = (wrapper.emitted('send') as unknown[][])[0][0] as Record<string, unknown>
+    const emitted = wrapper.emitted('send') as unknown[][] | undefined
+    const payload = (emitted?.[0]?.[0] ?? {}) as Record<string, unknown>
     expect(payload).not.toHaveProperty('inline_skills')
   })
 
@@ -74,7 +75,7 @@ describe('ComposerBar 本地技能随消息透传', () => {
     await flushPromises()
 
     await wrapper.find('.skill-chip__remove').trigger('click')
-    expect(loadLocalSkills()[0].enabled).toBe(false)
+    expect(loadLocalSkills()[0]?.enabled).toBe(false)
     expect(wrapper.find('[data-testid="agent-enabled-skills"]').exists()).toBe(false)
   })
 })
