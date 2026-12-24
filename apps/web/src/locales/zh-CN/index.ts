@@ -248,75 +248,106 @@ export default {
   // 首页
   home: {
     title: '首页',
-    badge: 'AI 驱动的科学计算平台',
-    hero: {
-      title: '从靶点到先导化合物，\n一个工作台完成',
-      description: '口袋识别、虚拟筛选、分子对接、ADMET 预测——所有计算环节在同一平台上编排、执行、追溯',
-      cta: '立即登录',
-      secondary: '浏览工具',
-      previewLabel: '界面示意',
+    eyebrow: '药物发现计算平台',
+    headline: '从口袋到先导，\n每一步计算都留痕',
+    lead: '结构、口袋、候选分子、结合评估与性质预测在同一套任务与数据底座上运行。输入有版本，产物可回溯，失败可重放。',
+    actions: {
+      primary: '进入平台',
+      secondary: '查看工具目录',
     },
-    values: {
-      reproducible: {
-        title: '可复现',
-        desc: '完整的输入链追溯、版本化工作流、不可变制品——每一次计算都有据可查',
+    figure: {
+      caption: '图 1 · 从候选库收敛到少数先导（示意）',
+    },
+    facts: {
+      deployment: {
+        label: '部署',
+        value: '内网私有化部署，数据与算力都留在客户环境内',
       },
-      composable: {
-        title: '可编排',
-        desc: '将工具组合为工作流 DAG，支持条件分支、循环迭代、并行计算',
+      trace: {
+        label: '追溯',
+        value: '输入、参数与产物逐版本留存，可回到原始记录',
       },
-      trusted: {
-        title: '可信任',
-        desc: 'GPU 调度、文件去重、权限控制——为科研计算打造的生产级基础设施',
+      scheduling: {
+        label: '调度',
+        value: 'CPU 与 GPU 任务统一排队与调度',
       },
     },
-    capabilities: {
-      title: 'AIDD 全流程覆盖',
-      subtitle: '沿着药物发现管线，从靶点分析到先导优化，每个阶段都有工具支撑',
+    pipeline: {
+      title: '五个环节，一条链',
+      desc: '每一环的产物都是下一环的输入，中间结果不会被覆盖。',
+      items: {
+        pocket: {
+          title: '口袋探索',
+          desc: '从靶点结构出发，识别并比较候选结合位点，为后续设计选定起点。',
+        },
+        candidates: {
+          title: '候选分子产生',
+          desc: '围绕选定口袋生成新分子，或从已有化合物库中筛选，快速缩小候选范围。',
+        },
+        binding: {
+          title: '结合评估',
+          desc: '预测候选分子在口袋中的结合姿态与亲和力，判断是否值得继续推进。',
+        },
+        properties: {
+          title: '性质与成药性',
+          desc: '把活性、理化性质与 ADMET 放在一起评估，提前排掉走不通的分子。',
+        },
+        optimization: {
+          title: '先导优化',
+          desc: '依据多目标结果反复调整设计，把候选收敛到少数几个先导化合物。',
+        },
+      },
     },
-    platform: {
-      title: '开放平台',
-      desc: '计算工具、镜像与运行环境统一纳管，任务调度与结果追溯都在同一平台内闭环',
-      cta: '开始使用',
+    foundation: {
+      title: '算得出来，也查得回去',
+      desc: '平台底座决定结果能不能被复现、被复核、被交接。',
+      items: {
+        traceable: {
+          title: '可复现',
+          desc: '每次计算绑定输入版本、参数与运行环境，重跑得到同样的结果；产物只新增版本，不会被覆盖。',
+        },
+        orchestrated: {
+          title: '可编排',
+          desc: '把工具拼成工作流：条件分支、循环迭代与并行计算，任务之间共用同一份项目数据。',
+        },
+        governed: {
+          title: '可管控',
+          desc: '权限按项目隔离，GPU 队列统一调度，重复文件自动去重，任务状态全程可查。',
+        },
+      },
     },
+    specs: {
+      title: '平台规格',
+      desc: '交付形态与使用方式一览。',
+      items: {
+        deployment: {
+          label: '部署形态',
+          value: '内网私有化离线部署，由 K8s 承载前后端与平台服务',
+        },
+        tooling: {
+          label: '工具纳管',
+          value: '计算工具、镜像与运行环境统一登记，按版本调用',
+        },
+        results: {
+          label: '结果管理',
+          value: '产物保留版本与血缘，任务调度与结果追溯在同一平台内闭环',
+        },
+        access: {
+          label: '使用方式',
+          value: '浏览器登录即用，无需本地安装',
+        },
+      },
+    },
+    closing: {
+      title: '从一个靶点开始，跑通第一条流程',
+      desc: '登录后即可创建项目、提交任务并查看结果；工具目录无需登录即可浏览。',
+      primary: '登录平台',
+      secondary: '浏览工具目录',
+    },
+    // 画布预设（workflow/canvas-presets.ts）仍按这些键取流程步骤文案
     workflow: {
-      title: '平台功能',
-      subtitle: '沿着 AIDD 流程打通从口袋识别到先导优化的核心计算环节',
       items: workflowSteps
     },
-    features: {
-      title: '平台特性',
-      subtitle: '专业、高效、易用',
-      items: {
-        gpu: {
-          title: 'GPU 加速',
-          description: '支持 NVIDIA GPU 加速计算，大幅提升处理速度'
-        },
-        cloud: {
-          title: '云端处理',
-          description: '无需本地安装，随时随地访问使用'
-        },
-        api: {
-          title: 'API 集成',
-          description: '提供完整的 RESTful API，轻松集成到您的工作流'
-        },
-        security: {
-          title: '数据安全',
-          description: '企业级数据加密与隐私保护'
-        }
-      }
-    },
-    tools: {
-
-      title: '热门工具',
-      subtitle: '最受欢迎的计算工具',
-      viewAll: '查看全部工具'
-    },
-    cta: {
-      title: '立即开始您的研究',
-      description: '登录后即可使用平台基础功能，开启计算生物学之旅',
-      button: '立即登录'
-    }
   },
 
   workflow: {
@@ -999,6 +1030,7 @@ export default {
     loginSuccess: '登录成功',
     logoutSuccess: '退出成功',
     loginRequired: '请先登录',
+    backToWorkspace: '返回工作台',
     validation: {
       accountRequired: '请输入账号',
       usernameRequired: '请输入用户名',

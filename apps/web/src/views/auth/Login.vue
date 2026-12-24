@@ -44,11 +44,15 @@
           </a-form-item>
     </a-form>
 
+    <p v-if="isLoggedIn" class="login-back">
+      <router-link to="/workspace" class="login-back-link">{{ t('auth.backToWorkspace') }}</router-link>
+    </p>
+
   </AuthShell>
 </template>
 
 <script setup lang="ts">
-  import { ref, reactive } from 'vue'
+  import { ref, reactive, computed } from 'vue'
   import { useRouter, useRoute } from 'vue-router'
   import { useI18n } from 'vue-i18n'
   import { message } from 'ant-design-vue'
@@ -67,6 +71,7 @@
 
   const formRef = ref<FormInstance>()
   const loading = ref(false)
+  const isLoggedIn = computed(() => userStore.isLoggedIn)
 
   const formState = reactive({
     username: '',
@@ -113,6 +118,25 @@
     &:hover {
       background: @accent-color-hover;
       border-color: @accent-color-hover;
+    }
+  }
+
+  .login-back {
+    margin: @spacing-md 0 0;
+    text-align: center;
+  }
+
+  .login-back-link {
+    padding-bottom: 2px;
+    border-bottom: 1px solid @border-color-hover;
+    color: @text-secondary;
+    font-size: @font-size-sm;
+    text-decoration: none;
+    transition: color @transition-fast, border-color @transition-fast;
+
+    &:hover {
+      border-color: @accent-color-border;
+      color: @text-primary;
     }
   }
 </style>
