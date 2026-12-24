@@ -43,7 +43,7 @@ data:
   # 示例：K8S_ADAPTER_TOLERATIONS_JSON: '[{"key":"nvidia.com/gpu","operator":"Exists","effect":"NoSchedule"}]'
   K8S_ADAPTER_NODE_SELECTOR_JSON: ""
   K8S_ADAPTER_TOLERATIONS_JSON: ""
-  # NVIDIA 集群为 nvidia.com/gpu；海光 DCU 集群切换为 device plugin 资源名。
+  # NVIDIA 集群为 nvidia.com/gpu；其他异构加速卡集群切换为对应 device plugin 资源名。
   K8S_ADAPTER_GPU_RESOURCE_NAME: nvidia.com/gpu
   WORKER_CAPABILITY_ADMISSION_ENABLED: "true"
   WORKER_CAPABILITY_ROUTING_ENABLED: "true"

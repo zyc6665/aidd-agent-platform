@@ -13,8 +13,8 @@
 # 已有完整的预编译适配镜像时，直接从内网镜像仓库部署该镜像，或先用
 # docker load -i <镜像归档> 导入，再打目标标签并推到集群内镜像仓库。
 #
-# GPU 说明：GNINA 上游只提供 CUDA 后端。海光 K100 DCU（ROCm）无可用后端，
-# 部署在该算力上的任务由适配器传 `--no_gpu` 走 CPU 打分；NVIDIA 节点可用
+# GPU 说明：GNINA 上游只提供 CUDA 后端。无 CUDA 环境的节点（如 ROCm/CPU 节点）
+# 由适配器自动传 `--no_gpu` 走 CPU 打分；NVIDIA 节点可用
 # CUDA 构建需提供带匹配 CUDA 工具链的编译基础镜像、运行基础镜像及 libtorch，
 # 并传入 `--build-arg USE_CUDA=1`。
 

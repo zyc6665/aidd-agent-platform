@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 需求与设计文档
-    url: https://github.com/zyc6665/cnpharm-aidd/tree/main/docs
-    about: 提 Issue 前先查 docs/，尤其是 01-PRD、03B-待决策总表
+  - name: 技术参考文档
+    url: https://github.com/zyc6665/aidd-agent-platform/tree/main/docs
+    about: 提 Issue 前先查 docs/README.md 里的核心技术参考
   - name: 协作规范
-    url: https://github.com/zyc6665/cnpharm-aidd/blob/main/CONTRIBUTING.md
+    url: https://github.com/zyc6665/aidd-agent-platform/blob/main/CONTRIBUTING.md
     about: 分支模型、提交规范、PR 流程、高危改动清单
-  - name: 分支与仓库策略
-    url: https://github.com/zyc6665/cnpharm-aidd/blob/main/docs/internal/17-交付仓库与分支策略.md
-    about: 与产品线 CPUmodel_V2 的关系、分叉点标签、首轮改造顺序
+  - name: 开发与接手手册
+    url: https://github.com/zyc6665/aidd-agent-platform/blob/main/AGENTS.md
+    about: 环境启动、命令速查、目录边界与 AI Agent 规范

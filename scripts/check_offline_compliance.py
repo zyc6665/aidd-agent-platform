@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """离线合规扫描：禁止代码与配置中出现公网域名、外部 API、遥测上报。
 
-依据 docs/03-系统架构设计说明书.md §10（约束 C-1）：
-  红线——代码与配置禁止出现任何公网域名、外部 API、遥测上报。
+私有化离线红线（约束 C-1）：
+  代码与配置禁止出现任何公网域名、外部 API、遥测上报。
 
 扫描分两级：
   BLOCKER  运行时会被真正发起请求的外部地址 —— 直接判失败
@@ -243,7 +243,7 @@ def main() -> int:
             notices.append(finding)
 
     print("=" * 72)
-    print("离线合规扫描（docs/03 §10 约束 C-1）")
+    print("离线合规扫描（约束 C-1）")
     print("=" * 72)
     print(f"扫描目录: {', '.join(SCAN_DIRS)}")
     print(f"阻断级命中: {len(blockers)}    提示级命中: {len(notices)}    已登记豁免: {len(suppressed)}")

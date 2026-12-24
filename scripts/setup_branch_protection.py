@@ -19,7 +19,7 @@ import json
 import subprocess
 import sys
 
-REPO = "zyc6665/cnpharm-aidd"
+REPO = "zyc6665/aidd-agent-platform"
 BRANCH = "main"
 
 # 与 .github/workflows/ci.yml 中的 job name 严格一致——名字写错会导致

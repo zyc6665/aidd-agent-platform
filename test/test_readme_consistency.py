@@ -1,7 +1,7 @@
-"""README 是交付仓库的门面，必须一直说真话。
+"""README 是仓库门面，必须一直与实际结构保持一致。
 
-这些断言锁的不是文案风格，而是几条会影响交付的事实：离线约束、分叉溯源、
-可复制的命令、真实的目录结构、分支模型。README 改错任何一条，这里就失败。
+这些断言锁的不是文案风格，而是几条关键事实：品牌定位、可复制的命令、
+真实的目录结构、分支模型与有效文档链接。
 """
 
 from __future__ import annotations
@@ -27,12 +27,12 @@ def test_readme_declares_platform_scope() -> None:
     assert "独立仓" in text
 
 
-def test_readme_documents_the_fork_point() -> None:
-    """从哪来必须可追溯，否则回上游取补丁时无从下手。"""
+def test_readme_has_no_legacy_client_references() -> None:
+    """自有独立仓门面不应残留历史客户/交付仓标识。"""
     text = _readme_text()
 
-    assert "cnpharm-aidd" in text
-    assert "560e965a" in text
+    for legacy in ("cnpharm-aidd", "中国医药", "先声"):
+        assert legacy not in text, f"README 仍残留历史标识：{legacy}"
 
 
 def test_readme_quickstart_commands_stay_runnable() -> None:

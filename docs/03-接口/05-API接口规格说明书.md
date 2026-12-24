@@ -416,7 +416,7 @@
 }
 ```
 
-> **v1.1 修订**：原示例写 `esmfold:1.0.3`（未经 K100-AI 验证，且不在已定型清单内），已改为 `boltz-2:2.0.1`（`03` D-06）。同时按 `03` §5.2.2 新增 `scale` 字段（由 `drp-scheduler` 校核，客户端值仅作预估）。`resourceProfile` 同样仅作预估与上限保护，准入时按规模重算（`04` §9）。
+> **v1.1 修订**：原示例写 `esmfold:1.0.3`（不在平台标准模型清单内），已改为 `boltz-2:2.0.1`。同时新增 `scale` 字段（由调度器校核，客户端值仅作预估）。`resourceProfile` 同样仅作预估与上限保护，准入时按规模重算（`04` §9）。
 
 响应：`{ "taskId": "tsk_...", "status": "QUEUED", "queuePosition": 2, "estimatedWaitSeconds": 120 }`
 
