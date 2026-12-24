@@ -1135,6 +1135,8 @@ async def _process_message_turn(
     model: str,
     cancel_event: asyncio.Event,
     turn_id: str,
+    *,
+    inline_skills: list[dict[str, str]] | None = None,
 ) -> None:
     """后台异步管线：读取上下文 → 匹配工具 → 流式推理 → CHAT/PLAN 落库。"""
     started_ms = time.monotonic()
@@ -1236,13 +1238,25 @@ async def _process_message_turn(
         meta["thinking"] = thinking
         await _flush(force=True)
 
-        prompt = plan_mod.build_prompt(context, user_message, history, results, context_refs)
+        prompt = plan_mod.build_prompt(
+            context,
+            user_message,
+            history,
+            results,
+            context_refs,
+            inline_skills=inline_skills,
+        )
         supports_tools = _supports_native_tools()
         try:
             used_legacy_stream = True
             if supports_tools:
                 harness_messages = harness.build_harness_messages(
-                    context, user_message, history, results, context_refs
+                    context,
+                    user_message,
+                    history,
+                    results,
+                    context_refs,
+                    inline_skills=inline_skills,
                 )
                 last_tool_sig: tuple[int, int] = (0, 0)
                 # 工具只拿到短会话工厂 + 纯快照；每个工具自己开关会话。
@@ -1574,6 +1588,8 @@ async def post_message(
         payload.get("model"), str(state.get("model") or llm.llm_settings()["model"])
     )
     context_refs = _sanitize_context_refs(payload.get("context_refs"))
+    # 前端本地技能随请求透传：只在本轮注入提示词，不入库、不写 message meta。
+    inline_skills = plan_mod.sanitize_inline_skills(payload.get("inline_skills"))
     previous_status = session_row.status
     auto_title = session_row.title in TITLE_PLACEHOLDERS
     turn_id = str(uuid.uuid4())
@@ -1664,6 +1680,7 @@ async def post_message(
             selected_model,
             cancel_event,
             turn_id,
+            inline_skills=inline_skills,
         )
     )
     return success_response(

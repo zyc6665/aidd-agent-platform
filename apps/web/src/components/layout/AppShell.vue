@@ -5,7 +5,7 @@
   >
     <!-- 移动端顶栏（仅窄屏显示）：品牌 + 抽屉开关 -->
     <header class="mobile-topbar">
-      <router-link to="/workspace" class="mobile-brand" :aria-label="t('nav.home')">
+      <router-link :to="loginRoute" class="mobile-brand" :aria-label="PLATFORM_SHORT_NAME">
         <img src="@/assets/logo.svg" :alt="PLATFORM_NAME" class="brand-logo" />
         <span class="mobile-brand-text">{{ PLATFORM_SHORT_NAME }}</span>
       </router-link>
@@ -26,7 +26,7 @@
     <aside class="shell-sidebar">
       <!-- Logo 区 -->
       <div class="sidebar-brand">
-        <router-link to="/workspace" class="brand-link" :aria-label="t('nav.home')">
+        <router-link :to="loginRoute" class="brand-link" :aria-label="PLATFORM_SHORT_NAME">
           <img src="@/assets/logo.svg" :alt="PLATFORM_NAME" class="brand-logo" />
           <span v-if="!collapsed" class="brand-text">{{ PLATFORM_SHORT_NAME }}</span>
         </router-link>
@@ -219,6 +219,9 @@ const currentUserName = computed(() => userStore.user?.display_name ?? userStore
 const userAvatar = computed(() => userStore.avatar)
 
 // ── 导航 ──
+// logo 回到登录页但不退出登录：stay=1 让路由守卫放行已登录用户
+const loginRoute = { path: '/login', query: { stay: '1' } }
+
 interface NavItem {
   key: string
   to: string

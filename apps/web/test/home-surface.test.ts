@@ -27,91 +27,78 @@ test('首页不出现任何公网品牌外链', () => {
   assert.equal(homeSource.includes('<nav class="footer-nav">'), true)
 })
 
-test('首页第二屏应改为 AIDD 平台功能流程', () => {
+test('首页流程区应按药物发现顺序呈现五个环节', () => {
   const homeSource = readSource('src/views/home/index.vue')
   const zhLocaleSource = readSource('src/locales/zh-CN/index.ts')
   const enLocaleSource = readSource('src/locales/en-US/index.ts')
 
-  assert.equal(homeSource.includes('workflowSteps'), true)
-  assert.equal(homeSource.includes("'moleculeGenerationOrVirtualScreening'"), true)
-  assert.equal(homeSource.includes("'molecularDockingAndAffinityPrediction'"), true)
+  assert.equal(homeSource.includes('pipelineSteps'), true)
 
-  const pocketIndex = homeSource.indexOf("'pocketExploration'")
-  const generationIndex = homeSource.indexOf("'moleculeGenerationOrVirtualScreening'")
-  const dockingIndex = homeSource.indexOf("'molecularDockingAndAffinityPrediction'")
-  const propertyIndex = homeSource.indexOf("'propertyPrediction'")
-  const leadIndex = homeSource.indexOf("'leadOptimization'")
-
+  const order = ['pocket', 'candidates', 'binding', 'properties', 'optimization']
+  const positions = order.map((key) => homeSource.indexOf(`key: '${key}'`))
+  assert.equal(positions.every((position) => position >= 0), true)
   assert.equal(
-    pocketIndex < generationIndex &&
-      generationIndex < dockingIndex &&
-      dockingIndex < propertyIndex &&
-      propertyIndex < leadIndex,
+    positions.every((position, i) => i === 0 || position > positions[i - 1]),
     true
   )
 
-  assert.equal(zhLocaleSource.includes("title: '平台功能'"), true)
   assert.equal(zhLocaleSource.includes("title: '口袋探索'"), true)
-  assert.equal(zhLocaleSource.includes("title: '分子生成或虚拟筛选'"), true)
-  assert.equal(zhLocaleSource.includes("title: '分子对接及结合亲和力预测'"), true)
-  assert.equal(zhLocaleSource.includes("title: '性质预测'"), true)
-  assert.equal(zhLocaleSource.includes("title: '先导化合物优化'"), true)
+  assert.equal(zhLocaleSource.includes("title: '候选分子产生'"), true)
+  assert.equal(zhLocaleSource.includes("title: '结合评估'"), true)
+  assert.equal(zhLocaleSource.includes("title: '性质与成药性'"), true)
+  assert.equal(zhLocaleSource.includes("title: '先导优化'"), true)
 
-  assert.equal(enLocaleSource.includes("title: 'Platform Functions'"), true)
-  assert.equal(enLocaleSource.includes("title: 'Pocket Exploration'"), true)
-  assert.equal(enLocaleSource.includes("title: 'Molecule Generation or Virtual Screening'"), true)
-  assert.equal(
-    enLocaleSource.includes("title: 'Molecular Docking and Binding Affinity Prediction'"),
-    true
-  )
-  assert.equal(enLocaleSource.includes("title: 'Property Prediction'"), true)
-  assert.equal(enLocaleSource.includes("title: 'Lead Optimization'"), true)
+  assert.equal(enLocaleSource.includes("title: 'Pocket exploration'"), true)
+  assert.equal(enLocaleSource.includes("title: 'Candidate generation'"), true)
+  assert.equal(enLocaleSource.includes("title: 'Binding assessment'"), true)
+  assert.equal(enLocaleSource.includes("title: 'Properties and developability'"), true)
+  assert.equal(enLocaleSource.includes("title: 'Lead optimization'"), true)
 })
 
-test('首页首屏应提供产品工作台与分子视图预览', () => {
+test('首页首屏应由左对齐标题区与事实栏组成', () => {
   const homeSource = readSource('src/views/home/index.vue')
 
-  assert.equal(homeSource.includes('hero-container'), true)
-  assert.equal(homeSource.includes('hero-preview'), true)
-  assert.equal(homeSource.includes('preview-window'), true)
-  assert.equal(homeSource.includes('preview-molecule'), true)
-  assert.equal(homeSource.includes('mol-scaffold'), true)
+  assert.equal(homeSource.includes('<section class="lede">'), true)
+  assert.equal(homeSource.includes('class="headline"'), true)
+  assert.equal(homeSource.includes('<dl class="facts">'), true)
+  assert.equal(homeSource.includes('class="fact"'), true)
 })
 
-test('首页应由首屏、价值、能力、平台与转化区组成', () => {
+test('首页应由报头、首屏、三个编号章节、收尾与页脚组成', () => {
   const homeSource = readSource('src/views/home/index.vue')
 
-  assert.equal(homeSource.includes('<section class="hero">'), true)
-  assert.equal(homeSource.includes('<section class="values">'), true)
-  assert.equal(homeSource.includes('<section class="capabilities">'), true)
-  assert.equal(homeSource.includes('<section class="platform">'), true)
-  assert.equal(homeSource.includes('<section class="cta">'), true)
+  assert.equal(homeSource.includes('<header class="masthead">'), true)
+  assert.equal(homeSource.includes('<section class="lede">'), true)
+  assert.equal((homeSource.match(/<section class="chapter">/g) || []).length, 3)
+  assert.equal(homeSource.includes('<section class="closing">'), true)
+  assert.equal(homeSource.includes('<footer class="footer">'), true)
 })
 
-test('首页预览应包含工作区导航和内容卡片层级', () => {
+test('首页流程区应使用带编号的有序清单', () => {
   const homeSource = readSource('src/views/home/index.vue')
 
-  assert.equal(homeSource.includes('preview-sidebar'), true)
-  assert.equal(homeSource.includes('preview-nav-item'), true)
-  assert.equal(homeSource.includes('preview-content'), true)
-  assert.equal(homeSource.includes('preview-card'), true)
+  assert.equal(homeSource.includes('<ol class="steps">'), true)
+  assert.equal(homeSource.includes('class="step-index"'), true)
+  assert.equal(homeSource.includes("no: '01'"), true)
+  assert.equal(homeSource.includes("no: '05'"), true)
 })
 
-test('首页平台区域只保留平台内登录入口（自助注册已下线）', () => {
+test('首页底座区应逐条列出三个要点', () => {
   const homeSource = readSource('src/views/home/index.vue')
-  assert.equal(homeSource.includes("t('home.platform.title')"), true)
+
+  assert.equal(homeSource.includes('pillarKeys'), true)
+  assert.equal(homeSource.includes("'traceable'"), true)
+  assert.equal(homeSource.includes("'orchestrated'"), true)
+  assert.equal(homeSource.includes("'governed'"), true)
+})
+
+test('首页只保留平台内登录入口（自助注册已下线）', () => {
+  const homeSource = readSource('src/views/home/index.vue')
+
+  assert.equal(homeSource.includes("t('home.closing.primary')"), true)
   assert.equal(homeSource.includes('to="/register"'), false)
   assert.equal(homeSource.includes('to="/login"'), true)
   assert.equal(homeSource.includes('target="_blank"'), false)
-})
-
-test('首页能力区应将流程步骤按连接关系呈现', () => {
-  const homeSource = readSource('src/views/home/index.vue')
-
-  assert.equal(homeSource.includes('capabilities-track'), true)
-  assert.equal(homeSource.includes('cap-step'), true)
-  assert.equal(homeSource.includes('cap-step-icon'), true)
-  assert.equal(homeSource.includes('cap-connector'), true)
 })
 
 test('首页动画应支持减少动态效果偏好', () => {
@@ -120,11 +107,39 @@ test('首页动画应支持减少动态效果偏好', () => {
   assert.equal(homeSource.includes('prefers-reduced-motion: reduce'), true)
 })
 
-test('首页首屏和平台区应限制内容宽度', () => {
+test('首页版心应统一限制内容宽度', () => {
   const homeSource = readSource('src/views/home/index.vue')
 
-  assert.equal(homeSource.includes('max-width: 640px;'), true)
-  assert.equal(homeSource.includes('.platform-grid'), true)
+  assert.equal(homeSource.includes('.wrap()'), true)
+  assert.equal(homeSource.includes('max-width: @container-xxl;'), true)
+})
+
+test('首页不出现硬编码色值', () => {
+  const homeSource = readSource('src/views/home/index.vue')
+
+  // 视图层只引用 variables.less 的语义 token，色值统一由主题提供
+  assert.equal((homeSource.match(/#[0-9a-fA-F]{6}\b/g) || []).length, 0)
+})
+
+test('首页应包含示意图案与流程标记', () => {
+  const homeSource = readSource('src/views/home/index.vue')
+  const glyphSource = readSource('src/views/home/StepGlyph.vue')
+  const zhLocaleSource = readSource('src/locales/zh-CN/index.ts')
+  const enLocaleSource = readSource('src/locales/en-US/index.ts')
+
+  assert.equal(homeSource.includes('<figure class="lede-figure">'), true)
+  assert.equal(homeSource.includes('libraryDots'), true)
+  assert.equal(homeSource.includes("t('home.figure.caption')"), true)
+  assert.equal(homeSource.includes('<StepGlyph :name="step.key"'), true)
+  assert.equal(homeSource.includes('<StepGlyph :name="key"'), true)
+  assert.equal(zhLocaleSource.includes('图 1 ·'), true)
+  assert.equal(enLocaleSource.includes('Fig. 1 ·'), true)
+
+  // 图案是纯内联 SVG：装饰性、不引入外链资源、不写死色值
+  assert.equal(glyphSource.includes('aria-hidden="true"'), true)
+  assert.equal(glyphSource.includes('http'), false)
+  assert.equal((glyphSource.match(/#[0-9a-fA-F]{6}\b/g) || []).length, 0)
+  assert.equal((homeSource.match(/#[0-9a-fA-F]{6}\b/g) || []).length, 0)
 })
 
 test('首页页脚应提供产品导航', () => {

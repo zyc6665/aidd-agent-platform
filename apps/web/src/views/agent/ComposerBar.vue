@@ -36,6 +36,17 @@
       </span>
     </div>
 
+    <!-- 已启用本地技能 chips -->
+    <div v-if="enabledSkills.length" class="composer__skills" data-testid="agent-enabled-skills">
+      <span v-for="skill in enabledSkills" :key="skill.id" class="skill-chip" :title="skill.content">
+        <BulbOutlined class="skill-chip__icon" />
+        <span class="skill-chip__label">{{ skill.title || skill.name }}</span>
+        <button type="button" class="skill-chip__remove" title="停用该技能" @click="disableSkill(skill)">
+          <CloseOutlined />
+        </button>
+      </span>
+    </div>
+
     <div class="composer__box">
       <textarea
         ref="textareaRef"
@@ -82,6 +93,19 @@
             </div>
           </div>
 
+          <button
+            type="button"
+            class="skill-trigger"
+            :class="{ 'has-skills': enabledSkills.length > 0 }"
+            :disabled="disabled"
+            data-testid="agent-skill-trigger"
+            @click="skillModalOpen = true"
+          >
+            <BulbOutlined />
+            <span>技能</span>
+            <span v-if="enabledSkills.length" class="skill-trigger__count">{{ enabledSkills.length }}</span>
+          </button>
+
           <span class="composer__hint">
             <span class="composer__kbd">@</span> 引用上下文
           </span>
@@ -118,6 +142,12 @@
     <p class="composer__disclaimer">
       智能体生成的方案需人工确认后才会提交计算任务 · 结果仅供科研参考
     </p>
+
+    <SkillManagerModal
+      :open="skillModalOpen"
+      @close="skillModalOpen = false"
+      @changed="refreshLocalSkills"
+    />
   </div>
 </template>
 
@@ -125,6 +155,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   BankOutlined,
+  BulbOutlined,
   CheckOutlined,
   CloseOutlined,
   DownOutlined,
@@ -139,6 +170,13 @@ import type {
   AgentSendMessagePayload
 } from '@/api/agent'
 import { agentEntityId } from '@/api/agent'
+import SkillManagerModal from './SkillManagerModal.vue'
+import {
+  enabledInlineSkills,
+  loadLocalSkills,
+  saveLocalSkills,
+  type LocalSkill
+} from './localSkills'
 
 interface ContextChoice extends AgentContextEntity {
   __kind: 'target' | 'protein'
@@ -179,6 +217,9 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const modelOpen = ref(false)
 const modelWrapRef = ref<HTMLElement | null>(null)
 const contextRefs = ref<AgentContextRef[]>([])
+const skillModalOpen = ref(false)
+const localSkills = ref<LocalSkill[]>([])
+const enabledSkills = computed(() => localSkills.value.filter((skill) => skill.enabled))
 
 const mentionOpen = ref(false)
 const mentionQuery = ref('')
@@ -308,6 +349,17 @@ function removeRef(index: number) {
   contextRefs.value.splice(index, 1)
 }
 
+function refreshLocalSkills() {
+  localSkills.value = loadLocalSkills()
+}
+
+function disableSkill(skill: LocalSkill) {
+  skill.enabled = false
+  skill.updatedAt = Date.now()
+  saveLocalSkills(localSkills.value)
+  refreshLocalSkills()
+}
+
 function handleKeydown(event: KeyboardEvent) {
   if (mentionOpen.value) {
     if (event.key === 'ArrowDown') {
@@ -349,11 +401,16 @@ function submit() {
   if (!text || !canSend.value) {
     return
   }
-  emit('send', {
+  const payload: AgentSendMessagePayload = {
     content: text,
     model: props.modelValue || undefined,
     context_refs: contextRefs.value.length ? [...contextRefs.value] : undefined
-  })
+  }
+  const inlineSkills = enabledInlineSkills(localSkills.value)
+  if (inlineSkills.length) {
+    payload.inline_skills = inlineSkills
+  }
+  emit('send', payload)
   content.value = ''
   contextRefs.value = []
   mentionOpen.value = false
@@ -381,9 +438,14 @@ function handleDocumentClick(event: MouseEvent) {
   }
 }
 
-onMounted(() => document.addEventListener('click', handleDocumentClick))
+onMounted(() => {
+  document.addEventListener('click', handleDocumentClick)
+  refreshLocalSkills()
+  window.addEventListener('storage', refreshLocalSkills)
+})
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocumentClick)
+  window.removeEventListener('storage', refreshLocalSkills)
   if (blurTimer.value !== null) {
     clearTimeout(blurTimer.value)
     blurTimer.value = null
@@ -416,6 +478,81 @@ defineExpose({
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 6px;
+}
+
+.composer__skills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 7px;
+  border: 1px solid @accent-color-border;
+  border-radius: 999px;
+  background: @accent-color-light;
+  color: @accent-color;
+  font-size: 10px;
+  line-height: 17px;
+}
+
+.skill-chip__icon {
+  font-size: 9px;
+}
+
+.skill-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 8px;
+  cursor: pointer;
+}
+
+.skill-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(0, 0, 0, 0.65);
+  font-size: 12px;
+  cursor: pointer;
+
+  &:hover,
+  &.has-skills {
+    border-color: @accent-color-border;
+    color: @accent-color;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+}
+
+.skill-trigger__count {
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: @accent-color;
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
 }
 
 .context-chip {

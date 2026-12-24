@@ -1,124 +1,131 @@
 <template>
   <div class="home-page">
-    <!-- Hero -->
-    <section class="hero">
-      <div class="hero-container">
-        <div class="hero-badge">
-          <span class="badge-dot"></span>
-          {{ t('home.badge') }}
-        </div>
-        <h1 class="hero-title">{{ t('home.hero.title') }}</h1>
-        <p class="hero-subtitle">{{ t('home.hero.description') }}</p>
-        <div class="hero-actions">
+    <!-- 报头：品牌与最小导航，不再是居中的 badge + 大标题 -->
+    <header class="masthead">
+      <router-link to="/" class="masthead-brand">{{ PLATFORM_SHORT_NAME }}</router-link>
+      <nav class="masthead-nav">
+        <router-link to="/tools">{{ t('nav.tools') }}</router-link>
+        <router-link to="/login">{{ t('nav.login') }}</router-link>
+      </nav>
+    </header>
+
+    <!-- 首屏：左对齐标题 + 右侧事实栏 -->
+    <section class="lede">
+      <div class="lede-main">
+        <p class="eyebrow">{{ t('home.eyebrow') }}</p>
+        <h1 class="headline">{{ t('home.headline') }}</h1>
+        <p class="lede-text">{{ t('home.lead') }}</p>
+        <div class="lede-actions">
           <a-button type="primary" size="large" @click="$router.push('/login')">
-            {{ t('home.hero.cta') }}
+            {{ t('home.actions.primary') }}
           </a-button>
-          <a-button size="large" class="btn-ghost" @click="$router.push('/tools')">
-            {{ t('home.hero.secondary') }}
-          </a-button>
+          <router-link to="/tools" class="action-link">
+            {{ t('home.actions.secondary') }}
+          </router-link>
         </div>
       </div>
 
-      <!-- 产品预览面板（真实组件渲染，非 CSS mockup） -->
-      <div class="hero-preview">
-        <span class="preview-label">{{ t('home.hero.previewLabel') }}</span>
-        <div class="preview-window">
-          <div class="preview-chrome">
-            <div class="chrome-dots"><span></span><span></span><span></span></div>
-            <span class="chrome-title">{{ PLATFORM_SHORT_NAME }} Workspace</span>
-          </div>
-          <div class="preview-body">
-            <div class="preview-sidebar">
-              <div class="preview-logo"></div>
-              <div class="preview-nav-item active"></div>
-              <div class="preview-nav-item"></div>
-              <div class="preview-nav-item"></div>
-              <div class="preview-nav-item"></div>
-            </div>
-            <div class="preview-content">
-              <div class="preview-card" v-for="i in 3" :key="i">
-                <div class="preview-card-line w-60"></div>
-                <div class="preview-card-line w-40"></div>
-                <div class="preview-card-line w-80 mt-8"></div>
-              </div>
-            </div>
-          </div>
+      <dl class="facts">
+        <div v-for="key in factKeys" :key="key" class="fact">
+          <dt>{{ t(`home.facts.${key}.label`) }}</dt>
+          <dd>{{ t(`home.facts.${key}.value`) }}</dd>
         </div>
-        <div class="preview-window preview-window-offset">
-          <div class="preview-chrome">
-            <div class="chrome-dots"><span></span><span></span><span></span></div>
-            <span class="chrome-title">Molecular Viewer — Binding Pose Analysis</span>
-          </div>
-          <div class="preview-body preview-molecule">
-            <div class="mol-scaffold">
-              <div class="mol-ring"></div>
-              <div class="mol-bond b1"></div>
-              <div class="mol-bond b2"></div>
-              <div class="mol-bond b3"></div>
-              <div class="mol-atom a1"></div>
-              <div class="mol-atom a2"></div>
-              <div class="mol-atom a3"></div>
-              <div class="mol-pocket"></div>
-            </div>
-          </div>
-        </div>
-      </div>
+      </dl>
+
+      <!-- 图 1：候选库收敛到少数先导的示意线稿 -->
+      <figure class="lede-figure">
+        <svg class="figure-art" viewBox="0 0 740 200" preserveAspectRatio="xMinYMid meet" aria-hidden="true" focusable="false">
+          <ellipse class="art-dash" cx="168" cy="100" rx="132" ry="78" />
+          <path class="art-line" d="M120 70 L146 85 L146 115 L120 130 L94 115 L94 85 Z" />
+          <path class="art-line" d="M172 70 L198 85 L198 115 L172 130 L146 115 L146 85 Z" />
+          <path class="art-line" d="M198 100 L236 100 L262 78" />
+          <path class="art-line" d="M94 100 L62 100" />
+          <circle class="art-atom" cx="262" cy="78" r="5" />
+          <circle class="art-atom-muted" cx="62" cy="100" r="4" />
+          <path class="art-arrow" d="M318 100 L392 100 M384 92 L392 100 L384 108" />
+          <circle
+            v-for="dot in libraryDots"
+            :key="dot.id"
+            :cx="dot.x"
+            :cy="dot.y"
+            :r="dot.picked ? 5 : 3"
+            :class="dot.picked ? 'art-dot-picked' : 'art-dot'"
+          />
+        </svg>
+        <figcaption class="figure-caption">{{ t('home.figure.caption') }}</figcaption>
+      </figure>
     </section>
 
-    <!-- 价值主张 -->
-    <section class="values">
-      <div class="values-grid">
-        <article v-for="v in values" :key="v.key" class="value-card">
-          <component :is="v.icon" class="value-icon" />
-          <h3>{{ t(`home.values.${v.key}.title`) }}</h3>
-          <p>{{ t(`home.values.${v.key}.desc`) }}</p>
+    <!-- 01 流程：纵向编号清单 -->
+    <section class="chapter">
+      <div class="chapter-head">
+        <span class="chapter-index">01</span>
+        <h2>{{ t('home.pipeline.title') }}</h2>
+        <p>{{ t('home.pipeline.desc') }}</p>
+      </div>
+      <ol class="steps">
+        <li v-for="step in pipelineSteps" :key="step.key" class="step">
+          <span class="step-index">{{ step.no }}</span>
+          <div class="step-body">
+            <h3 class="step-title">
+              <StepGlyph :name="step.key" class="step-glyph" />
+              <span>{{ t(`home.pipeline.items.${step.key}.title`) }}</span>
+            </h3>
+            <p>{{ t(`home.pipeline.items.${step.key}.desc`) }}</p>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <!-- 02 底座：标题与说明左右分栏 -->
+    <section class="chapter">
+      <div class="chapter-head">
+        <span class="chapter-index">02</span>
+        <h2>{{ t('home.foundation.title') }}</h2>
+        <p>{{ t('home.foundation.desc') }}</p>
+      </div>
+      <div class="pillars">
+        <article v-for="key in pillarKeys" :key="key" class="pillar">
+          <h3 class="pillar-title">
+            <StepGlyph :name="key" class="pillar-glyph" />
+            <span>{{ t(`home.foundation.items.${key}.title`) }}</span>
+          </h3>
+          <p>{{ t(`home.foundation.items.${key}.desc`) }}</p>
         </article>
       </div>
     </section>
 
-    <!-- 工作流能力 -->
-    <section class="capabilities">
-      <div class="section-head">
-        <h2 class="section-title">{{ t('home.capabilities.title') }}</h2>
-        <p class="section-desc">{{ t('home.capabilities.subtitle') }}</p>
+    <!-- 03 规格：定义列表 -->
+    <section class="chapter">
+      <div class="chapter-head">
+        <span class="chapter-index">03</span>
+        <h2>{{ t('home.specs.title') }}</h2>
+        <p>{{ t('home.specs.desc') }}</p>
       </div>
-      <div class="capabilities-track">
-        <div
-          v-for="(step, i) in workflowSteps"
-          :key="step.key"
-          class="cap-step"
-        >
-          <div class="cap-step-icon">
-            <component :is="step.icon" />
-          </div>
-          <strong>{{ t(`home.workflow.items.${step.key}.title`) }}</strong>
-          <p>{{ t(`home.workflow.items.${step.key}.description`) }}</p>
-          <span v-if="i < workflowSteps.length - 1" class="cap-connector" aria-hidden="true"></span>
+      <dl class="spec-list">
+        <div v-for="key in specKeys" :key="key" class="spec-row">
+          <dt>{{ t(`home.specs.items.${key}.label`) }}</dt>
+          <dd>{{ t(`home.specs.items.${key}.value`) }}</dd>
         </div>
+      </dl>
+    </section>
+
+    <!-- 收尾：左文右操作 -->
+    <section class="closing">
+      <div class="closing-text">
+        <h2>{{ t('home.closing.title') }}</h2>
+        <p>{{ t('home.closing.desc') }}</p>
+      </div>
+      <div class="closing-actions">
+        <a-button type="primary" size="large" @click="$router.push('/login')">
+          {{ t('home.closing.primary') }}
+        </a-button>
+        <router-link to="/tools" class="action-link">
+          {{ t('home.closing.secondary') }}
+        </router-link>
       </div>
     </section>
 
-    <!-- 平台数字 -->
-    <section class="platform">
-      <div class="platform-grid">
-        <div class="platform-panel">
-          <h2 class="platform-title">{{ t('home.platform.title') }}</h2>
-          <p class="platform-desc">{{ t('home.platform.desc') }}</p>
-          <div class="platform-links">
-            <router-link to="/login" class="ant-btn ant-btn-primary ant-btn-lg">{{ t('home.platform.cta') }}</router-link>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Footer CTA -->
-    <section class="cta">
-      <h2 class="cta-title">{{ t('home.cta.title') }}</h2>
-      <p class="cta-desc">{{ t('home.cta.description') }}</p>
-      <router-link to="/login" class="ant-btn ant-btn-primary ant-btn-lg">{{ t('home.cta.button') }}</router-link>
-    </section>
-
-    <!-- Footer -->
     <footer class="footer">
       <div class="footer-inner">
         <span class="footer-brand">{{ PLATFORM_NAME }}</span>
@@ -136,546 +143,488 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { buildCopyright, PLATFORM_NAME, PLATFORM_SHORT_NAME } from '@/config/brand'
-import {
-  ApartmentOutlined,
-  SyncOutlined,
-  SafetyOutlined,
-  SearchOutlined,
-  ExperimentOutlined,
-  NodeIndexOutlined,
-  LineChartOutlined,
-} from '@ant-design/icons-vue'
+import StepGlyph from './StepGlyph.vue'
 
 const { t } = useI18n()
 const year = new Date().getFullYear()
 
-const workflowSteps = [
-  { key: 'pocketExploration', icon: SearchOutlined },
-  { key: 'moleculeGenerationOrVirtualScreening', icon: ExperimentOutlined },
-  { key: 'molecularDockingAndAffinityPrediction', icon: NodeIndexOutlined },
-  { key: 'propertyPrediction', icon: LineChartOutlined },
-  { key: 'leadOptimization', icon: SafetyOutlined },
+// 图 1 右侧的候选库点阵：12 列 × 4 行，其中 3 个被标成入选
+const PICKED_DOT_INDEXES = [5, 19, 41]
+const libraryDots = Array.from({ length: 48 }, (_, index) => ({
+  id: index,
+  x: 420 + (index % 12) * 26,
+  y: 52 + Math.floor(index / 12) * 30,
+  picked: PICKED_DOT_INDEXES.includes(index)
+}))
+
+const factKeys = ['deployment', 'trace', 'scheduling']
+
+const pipelineSteps = [
+  { key: 'pocket', no: '01' },
+  { key: 'candidates', no: '02' },
+  { key: 'binding', no: '03' },
+  { key: 'properties', no: '04' },
+  { key: 'optimization', no: '05' },
 ]
 
-const values = [
-  { key: 'reproducible', icon: SyncOutlined },
-  { key: 'composable', icon: ApartmentOutlined },
-  { key: 'trusted', icon: SafetyOutlined },
-]
+const pillarKeys = ['traceable', 'orchestrated', 'governed']
+
+const specKeys = ['deployment', 'tooling', 'results', 'access']
 </script>
 
 <style scoped lang="less">
 @import '@/assets/styles/variables.less';
 
-// ── 全局 ──
-.home-page {
-  background: @bg-body;
-  color: @text-primary;
-  overflow-x: hidden;
-}
+// ── 版心与通用原子 ──
+.wrap() {
+  max-width: @container-xxl;
+  margin: 0 auto;
+  padding-left: @spacing-xl;
+  padding-right: @spacing-xl;
 
-// ── Hero ──
-.hero {
-  position: relative;
-  padding: 120px @spacing-lg @spacing-xxl;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: @spacing-xxl;
-
-  &::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 800px;
-    height: 600px;
-    background: radial-gradient(ellipse at center, @accent-color-light 0%, transparent 70%);
-    pointer-events: none;
+  @media (max-width: @screen-sm) {
+    padding-left: @spacing-lg;
+    padding-right: @spacing-lg;
   }
 }
 
-.hero-container {
-  position: relative;
-  z-index: 1;
-  text-align: center;
-  max-width: 640px;
-}
-
-.hero-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: @spacing-sm;
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: @bg-elevated;
-  border: 1px solid @border-color;
-  color: @text-secondary;
+.mono-label() {
+  font-family: @font-family-mono;
   font-size: @font-size-xs;
-  font-weight: @font-weight-medium;
-  margin-bottom: @spacing-lg;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: @text-tertiary;
 }
 
-.badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: @border-radius-round;
-  background: @success-color;
-}
-
-.hero-title {
-  font-size: clamp(2.5rem, 5vw, 4rem);
-  font-weight: @font-weight-bold;
-  line-height: 1.08;
-  letter-spacing: -0.03em;
+.home-page {
+  background: @bg-body;
   color: @text-primary;
-  margin: 0 0 @spacing-md;
-  /* 词条里用换行做了语义断行，避免窄屏把「先导化合物」拆开 */
+}
+
+// ── 报头 ──
+.masthead {
+  .wrap();
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: @spacing-lg;
+  padding-top: @spacing-lg;
+  padding-bottom: @spacing-md;
+  border-bottom: 1px solid @border-color;
+}
+
+.masthead-brand {
+  font-family: @font-family-mono;
+  font-size: @font-size-sm;
+  letter-spacing: 0.08em;
+  color: @text-primary;
+  text-decoration: none;
+}
+
+.masthead-nav {
+  display: flex;
+  gap: @spacing-lg;
+
+  a {
+    font-size: @font-size-sm;
+    color: @text-secondary;
+    text-decoration: none;
+    transition: color @transition-fast;
+
+    &:hover {
+      color: @text-primary;
+    }
+  }
+}
+
+// ── 首屏 ──
+.lede {
+  .wrap();
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 4fr);
+  gap: @spacing-xxl;
+  align-items: end;
+  padding-top: 96px;
+  padding-bottom: @spacing-xxl;
+  border-bottom: 1px solid @border-color;
+
+  @media (max-width: @screen-lg) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: @spacing-xl;
+    align-items: start;
+    padding-top: @spacing-xxl;
+  }
+}
+
+.eyebrow {
+  .mono-label();
+  margin: 0 0 @spacing-lg;
+}
+
+.headline {
+  font-size: clamp(2.25rem, 5vw, 3.75rem);
+  font-weight: @font-weight-bold;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  margin: 0 0 @spacing-lg;
+  // 词条里用换行做了语义断行，避免窄屏把关键词拆开
   white-space: pre-line;
   text-wrap: balance;
 
   @media (max-width: @screen-sm) {
     font-size: clamp(1.75rem, 8vw, 2.25rem);
-    line-height: 1.25;
+    line-height: 1.2;
   }
 }
 
-.hero-subtitle {
+.lede-text {
   font-size: @font-size-lg;
   line-height: @line-height-loose;
   color: @text-secondary;
-  max-width: 480px;
-  margin: 0 auto @spacing-xl;
+  max-width: 520px;
+  margin: 0 0 @spacing-xl;
   text-wrap: pretty;
 }
 
-.hero-actions {
+.lede-actions {
   display: flex;
-  gap: @spacing-md;
-  justify-content: center;
+  align-items: center;
+  gap: @spacing-lg;
   flex-wrap: wrap;
 }
 
-.btn-ghost {
-  background: transparent;
-  border: 1px solid @border-color-hover;
+.action-link {
+  font-size: @font-size-sm;
   color: @text-secondary;
+  text-decoration: none;
+  border-bottom: 1px solid @border-color-hover;
+  padding-bottom: 2px;
+  transition: color @transition-fast, border-color @transition-fast;
 
   &:hover {
+    color: @text-primary;
     border-color: @accent-color-border;
-    color: @text-primary;
   }
 }
 
-// ── 预览窗口 ──
-.hero-preview {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  gap: @spacing-lg;
-  align-items: flex-start;
-  max-width: 960px;
-  width: 100%;
-
-  @media (max-width: @screen-md) {
-    flex-direction: column;
-    align-items: stretch;
-  }
+.facts {
+  margin: 0;
+  border-top: 1px solid @border-strong;
 }
 
-.preview-label {
-  position: absolute;
-  top: -28px;
-  right: 4px;
-  padding: 2px 10px;
-  border: 1px dashed @border-color;
-  border-radius: @border-radius-round;
-  background: @bg-elevated;
-  color: @text-secondary;
-  font-size: @font-size-xs;
-  line-height: 18px;
-  pointer-events: none;
-}
-
-.preview-window {
-  flex: 1;
-  border-radius: @border-radius-xl;
-  overflow: hidden;
-  border: 1px solid @border-color;
-  box-shadow: @shadow-xl;
-  background: @bg-surface;
-
-  @media (max-width: @screen-md) {
-    flex: 0 0 auto;
-    width: 100%;
-  }
-}
-
-.preview-window-offset {
-  margin-top: 40px;
-
-  @media (max-width: @screen-md) {
-    margin-top: 0;
-  }
-}
-
-.preview-chrome {
-  display: flex;
-  align-items: center;
-  gap: @spacing-sm;
-  padding: @spacing-sm @spacing-md;
-  background: @bg-elevated;
-  border-bottom: 1px solid @border-color;
-}
-
-.chrome-dots {
-  display: flex;
-  gap: 6px;
-
-  span {
-    width: 10px;
-    height: 10px;
-    border-radius: @border-radius-round;
-    background: @text-disabled;
-
-    // 三个圆点是模仿窗口控制按钮的装饰，红黄绿本身就是它的语义，
-    // 不跟随主题改色（浅色主题下也应保持这三个固定色）。
-    &:nth-child(1) { background: @error-color; }
-    &:nth-child(2) { background: @warning-color; }
-    &:nth-child(3) { background: @success-color; }
-  }
-}
-
-.chrome-title {
-  font-size: @font-size-xs;
-  color: @text-tertiary;
-  font-family: @font-family;
-}
-
-.preview-body {
-  display: flex;
-  min-height: 200px;
-  padding: @spacing-sm;
-  gap: @spacing-sm;
-}
-
-.preview-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: 40px;
-  flex-shrink: 0;
-  padding: @spacing-xs 4px;
-  background: @bg-elevated;
-  border-radius: @border-radius-md;
-}
-
-.preview-logo {
-  width: 20px;
-  height: 20px;
-  border-radius: @border-radius-sm;
-  background: @accent-color;
-  margin-bottom: @spacing-sm;
-  align-self: center;
-}
-
-.preview-nav-item {
-  height: 6px;
-  width: 100%;
-  border-radius: 2px;
-  background: @text-disabled;
-
-  &.active {
-    background: @accent-color;
-  }
-}
-
-.preview-content {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: @spacing-sm;
-}
-
-.preview-card {
-  padding: @spacing-sm;
-  background: @bg-elevated;
-  border-radius: @border-radius-md;
-  border: 1px solid @border-color;
-}
-
-.preview-card-line {
-  height: 8px;
-  border-radius: 2px;
-  background: @text-disabled;
-  margin-bottom: 4px;
-
-  &.w-60 { width: 60%; }
-  &.w-40 { width: 40%; }
-  &.w-80 { width: 80%; }
-  &.mt-8 { margin-top: 8px; }
-}
-
-// ── 分子预览 ──
-.preview-molecule {
-  min-height: 180px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background:
-    radial-gradient(circle at 40% 50%, @accent-color-light, transparent 50%),
-    @bg-surface;
-}
-
-.mol-scaffold {
-  position: relative;
-  width: 180px;
-  height: 180px;
-}
-
-.mol-ring {
-  position: absolute;
-  top: 30px;
-  left: 40px;
-  width: 100px;
-  height: 100px;
-  border: 2px solid @accent-color-border;
-  border-radius: @border-radius-round;
-}
-
-.mol-bond {
-  position: absolute;
-  height: 2px;
-  background: @text-disabled;
-  transform-origin: left center;
-}
-
-.b1 { top: 80px; left: 140px; width: 40px; transform: rotate(-30deg); }
-.b2 { top: 120px; left: 150px; width: 35px; transform: rotate(20deg); }
-.b3 { top: 60px; left: 30px; width: 30px; transform: rotate(-45deg); }
-
-.mol-atom {
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  border-radius: @border-radius-round;
-  background: @accent-color;
-  box-shadow: @shadow-glow;
-}
-
-.a1 { top: 73px; left: 133px; }
-.a2 { top: 110px; left: 155px; }
-.a3 { top: 83px; left: 175px; background: @success-color; box-shadow: 0 0 12px @success-color-light; }
-
-.mol-pocket {
-  position: absolute;
-  top: 20px;
-  left: 50px;
-  width: 80px;
-  height: 80px;
-  border: 1px dashed @accent-color-border;
-  border-radius: @border-radius-round;
-}
-
-// ── 价值主张 ──
-.values {
-  padding: @spacing-xxl @spacing-lg;
-  max-width: @container-xl;
-  margin: 0 auto;
-}
-
-.values-grid {
+.fact {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: @spacing-lg;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: @spacing-md;
+  padding: @spacing-md 0;
+  border-bottom: 1px solid @border-color;
 
-  @media (max-width: @screen-md) {
-    grid-template-columns: 1fr;
+  dt {
+    .mono-label();
+    padding-top: 2px;
+  }
+
+  dd {
+    margin: 0;
+    font-size: @font-size-sm;
+    line-height: @line-height-base;
+    color: @text-secondary;
   }
 }
 
-.value-card {
-  text-align: center;
-  padding: @spacing-xl @spacing-lg;
+// ── 首屏示意图 ──
+.lede-figure {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding-top: @spacing-xl;
+  border-top: 1px solid @border-color;
+}
 
-  h3 {
-    font-size: @font-size-lg;
+.figure-art {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 220px;
+}
+
+.art-line {
+  fill: none;
+  stroke: @text-tertiary;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.art-dash {
+  fill: none;
+  stroke: @border-strong;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 5;
+}
+
+.art-arrow {
+  fill: none;
+  stroke: @text-tertiary;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.art-atom {
+  fill: @accent-color;
+}
+
+.art-atom-muted {
+  fill: @text-tertiary;
+}
+
+.art-dot {
+  fill: @text-tertiary;
+}
+
+.art-dot-picked {
+  fill: @accent-color;
+}
+
+.figure-caption {
+  margin-top: @spacing-md;
+  font-family: @font-family-mono;
+  font-size: @font-size-xs;
+  letter-spacing: 0.04em;
+  color: @text-tertiary;
+}
+
+// ── 章节：左标题右内容 ──
+.chapter {
+  .wrap();
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: @spacing-xxl;
+  padding-top: @spacing-xxl;
+  padding-bottom: @spacing-xxl;
+  border-bottom: 1px solid @border-color;
+
+  @media (max-width: @screen-lg) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: @spacing-xl;
+  }
+}
+
+.chapter-head {
+  align-self: start;
+
+  @media (min-width: (@screen-lg + 1)) {
+    position: sticky;
+    top: @spacing-xl;
+  }
+
+  h2 {
+    font-size: @font-size-xxl;
     font-weight: @font-weight-semibold;
-    color: @text-primary;
-    margin: @spacing-md 0 @spacing-sm;
+    letter-spacing: -0.01em;
+    text-wrap: balance;
+    margin: 0 0 @spacing-sm;
   }
 
   p {
     font-size: @font-size-sm;
-    color: @text-secondary;
     line-height: @line-height-loose;
+    color: @text-secondary;
+    max-width: 320px;
+    margin: 0;
+    text-wrap: pretty;
+  }
+}
+
+.chapter-index {
+  display: block;
+  .mono-label();
+  color: @accent-color;
+  margin-bottom: @spacing-md;
+}
+
+// ── 01 流程清单 ──
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.step {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: @spacing-lg;
+  padding: @spacing-lg 0;
+  border-top: 1px solid @border-color;
+
+  &:last-child {
+    border-bottom: 1px solid @border-color;
+  }
+
+  @media (max-width: @screen-sm) {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: @spacing-md;
+  }
+}
+
+.step-title {
+  display: flex;
+  align-items: center;
+  gap: @spacing-sm;
+}
+
+.step-glyph {
+  flex-shrink: 0;
+}
+
+.step-index {
+  font-family: @font-family-mono;
+  font-size: @font-size-sm;
+  color: @text-tertiary;
+  padding-top: 3px;
+}
+
+.step-body {
+  h3 {
+    font-size: @font-size-lg;
+    font-weight: @font-weight-semibold;
+    margin: 0 0 @spacing-xs;
+  }
+
+  p {
+    font-size: @font-size-sm;
+    line-height: @line-height-loose;
+    color: @text-secondary;
+    max-width: 60ch;
     margin: 0;
   }
 }
 
-.value-icon {
-  font-size: 28px;
-  color: @accent-color;
+// ── 02 底座 ──
+.pillar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: @spacing-lg;
+  padding: @spacing-lg 0;
+  border-top: 1px solid @border-color;
+
+  &:last-child {
+    border-bottom: 1px solid @border-color;
+  }
+
+  @media (max-width: @screen-sm) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: @spacing-xs;
+  }
+
+  h3 {
+    font-size: @font-size-md;
+    font-weight: @font-weight-semibold;
+    margin: 0;
+  }
+
+  p {
+    font-size: @font-size-sm;
+    line-height: @line-height-loose;
+    color: @text-secondary;
+    margin: 0;
+  }
 }
 
-// ── 工作流能力 ──
-.capabilities {
-  padding: @spacing-xxl @spacing-lg;
-  max-width: @container-xxl;
-  margin: 0 auto;
+.pillar-title {
+  display: flex;
+  align-items: center;
+  gap: @spacing-sm;
 }
 
-.section-head {
-  text-align: center;
-  margin-bottom: @spacing-xl;
+.pillar-glyph {
+  flex-shrink: 0;
 }
 
-.section-title {
-  font-size: @font-size-xxxl;
-  font-weight: @font-weight-bold;
-  color: @text-primary;
-  margin: 0 0 @spacing-sm;
-  letter-spacing: -0.02em;
-}
-
-.section-desc {
-  font-size: @font-size-md;
-  color: @text-secondary;
+// ── 03 规格表 ──
+.spec-list {
   margin: 0;
 }
 
-.capabilities-track {
+.spec-row {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: @spacing-lg;
+  padding: @spacing-md 0;
+  border-top: 1px solid @border-color;
+
+  &:last-child {
+    border-bottom: 1px solid @border-color;
+  }
+
+  @media (max-width: @screen-sm) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: @spacing-xs;
+  }
+
+  dt {
+    .mono-label();
+    padding-top: 2px;
+  }
+
+  dd {
+    margin: 0;
+    font-size: @font-size-sm;
+    line-height: @line-height-loose;
+    color: @text-secondary;
+  }
+}
+
+// ── 收尾 ──
+.closing {
+  .wrap();
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: @spacing-xl;
+  flex-wrap: wrap;
+  padding-top: @spacing-xxl;
+  padding-bottom: @spacing-xxl;
+
+  h2 {
+    font-size: @font-size-xxl;
+    font-weight: @font-weight-semibold;
+    letter-spacing: -0.01em;
+    text-wrap: balance;
+    margin: 0 0 @spacing-sm;
+  }
+
+  p {
+    font-size: @font-size-sm;
+    line-height: @line-height-loose;
+    color: @text-secondary;
+    max-width: 460px;
+    margin: 0;
+    text-wrap: pretty;
+  }
+}
+
+.closing-actions {
+  display: flex;
+  align-items: center;
   gap: @spacing-lg;
   flex-wrap: wrap;
 }
 
-.cap-step {
-  position: relative;
-  flex: 1 1 160px;
-  max-width: 200px;
-  text-align: center;
-  padding: @spacing-lg @spacing-sm;
-
-  strong {
-    display: block;
-    font-size: @font-size-md;
-    font-weight: @font-weight-semibold;
-    color: @text-primary;
-    margin: @spacing-sm 0;
-  }
-
-  p {
-    font-size: @font-size-xs;
-    color: @text-secondary;
-    line-height: @line-height-loose;
-    margin: 0;
-  }
-}
-
-.cap-step-icon {
-  width: 48px;
-  height: 48px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: @accent-color-light;
-  border-radius: @border-radius-lg;
-  font-size: 22px;
-  color: @accent-color;
-}
-
-.cap-connector {
-  position: absolute;
-  top: 24px;
-  right: -50%;
-  width: 100%;
-  height: 1px;
-  background: @border-color;
-
-  @media (max-width: @screen-md) {
-    display: none;
-  }
-}
-
-// ── 平台面板 ──
-.platform {
-  padding: @spacing-xxl @spacing-lg;
-}
-
-.platform-grid {
-  max-width: @container-lg;
-  margin: 0 auto;
-}
-
-.platform-panel {
-  text-align: center;
-  padding: @spacing-xxl;
-  background: @bg-elevated;
-  border: 1px solid @border-color;
-  border-radius: @border-radius-xl;
-}
-
-.platform-title {
-  font-size: @font-size-xxl;
-  font-weight: @font-weight-bold;
-  color: @text-primary;
-  margin: 0 0 @spacing-sm;
-}
-
-.platform-desc {
-  font-size: @font-size-md;
-  color: @text-secondary;
-  max-width: 480px;
-  margin: 0 auto @spacing-xl;
-}
-
-.platform-links {
-  display: flex;
-  gap: @spacing-md;
-  justify-content: center;
-  flex-wrap: wrap;
-}
-
-// ── CTA ──
-.cta {
-  padding: @spacing-xxl @spacing-lg;
-  text-align: center;
-}
-
-.cta-title {
-  font-size: @font-size-xxxl;
-  font-weight: @font-weight-bold;
-  color: @text-primary;
-  margin: 0 0 @spacing-sm;
-  letter-spacing: -0.02em;
-}
-
-.cta-desc {
-  font-size: @font-size-md;
-  color: @text-secondary;
-  margin: 0 auto @spacing-xl;
-  max-width: 480px;
-}
-
-// ── Footer ──
+// ── 页脚 ──
 .footer {
-  padding: @spacing-xl @spacing-lg;
   border-top: 1px solid @border-color;
 }
 
 .footer-inner {
-  max-width: @container-xxl;
-  margin: 0 auto;
+  .wrap();
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: @spacing-md;
   flex-wrap: wrap;
+  padding-top: @spacing-lg;
+  padding-bottom: @spacing-lg;
 }
 
 .footer-brand {
@@ -700,6 +649,7 @@ const values = [
 }
 
 .footer-copy {
+  font-family: @font-family-mono;
   font-size: @font-size-xs;
   color: @text-tertiary;
 }

@@ -2975,6 +2975,52 @@ async def test_custom_deploy_model_listed_and_accepted_by_messages(
     assert response.json()["data"]["mode"] == "pending"
 
 
+@pytest.mark.asyncio
+async def test_inline_skills_reach_turn_but_are_not_persisted(
+    api_client, db_env, monkeypatch
+):
+    """请求级 inline_skills 只透传给本轮处理，不写消息内容也不落 meta。"""
+    await _add_session(db_env, session_id="sess-inline-skill", status="idle")
+    captured: dict = {}
+
+    async def fake_turn(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return None
+
+    monkeypatch.setattr(agent_api, "_process_message_turn", fake_turn)
+    response = await api_client.post(
+        "/api/v1/agent/sessions/sess-inline-skill/messages",
+        json={
+            "content": "帮我优化这批分子",
+            "inline_skills": [
+                {"name": "lead-opt", "content": "SECRET-SKILL-BODY"},
+                {"name": "Bad Name", "content": "should-drop"},
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["kwargs"].get("inline_skills") == [
+        {"name": "lead-opt", "content": "SECRET-SKILL-BODY"}
+    ]
+    assert "SECRET-SKILL-BODY" not in response.text
+    assert "inline_skills" not in response.text
+
+    async with db_env.factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentMessage).where(
+                    AgentMessage.session_id == "sess-inline-skill"
+                )
+            )
+        ).scalars().all()
+    assert rows
+    for row in rows:
+        assert "SECRET-SKILL-BODY" not in (row.content or "")
+        assert "inline_skills" not in (row.meta or {})
+        assert "SECRET-SKILL-BODY" not in str(row.meta or {})
+
+
 # ---------------------------------------------------------------------------
 # Wave 3g：claim 找回不受历史任务条数限制；恢复者已绑定的任务不得被取消
 # ---------------------------------------------------------------------------

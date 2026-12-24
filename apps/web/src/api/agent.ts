@@ -271,10 +271,18 @@ export interface AgentModelCatalog {
   items: AgentModelOption[]
 }
 
+export interface InlineSkillPayload {
+  /** 技能标识（小写字母/数字/-/_，最长 64 位）。 */
+  name: string
+  /** 方法论正文；由前端本地技能库随请求透传，后端仅本轮注入、不落库。 */
+  content: string
+}
+
 export interface AgentSendMessagePayload {
   content: string
   model?: string
   context_refs?: AgentContextRef[]
+  inline_skills?: InlineSkillPayload[]
 }
 
 export interface AgentSendMessageResult {
