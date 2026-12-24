@@ -249,75 +249,106 @@ export default {
   // Home
   home: {
     title: 'Home',
-    badge: 'AI-Powered Scientific Computing',
-    hero: {
-      title: 'From target to lead compound,\nin one workspace',
-      description: 'Pocket identification, virtual screening, molecular docking, ADMET prediction — all computational steps orchestrated, executed, and traced on one platform',
-      cta: 'Sign In',
-      secondary: 'Browse Tools',
-      previewLabel: 'UI illustration',
+    eyebrow: 'Computational Drug Discovery',
+    headline: 'From pocket to lead,\nwith a record of every step',
+    lead: 'Structure, pockets, candidates, binding assessment and property prediction run on one task and data foundation. Inputs are versioned, artifacts are traceable, failures can be replayed.',
+    actions: {
+      primary: 'Enter the platform',
+      secondary: 'Browse the tool catalog',
     },
-    values: {
-      reproducible: {
-        title: 'Reproducible',
-        desc: 'Full input chain tracing, versioned workflows, immutable artifacts — every computation is auditable.',
+    figure: {
+      caption: 'Fig. 1 · From a candidate library down to a few leads (illustrative)',
+    },
+    facts: {
+      deployment: {
+        label: 'Deploy',
+        value: 'On-premise inside your network — data and compute stay in your environment',
       },
-      composable: {
-        title: 'Composable',
-        desc: 'Chain tools into workflow DAGs with conditionals, loops, and parallel execution.',
+      trace: {
+        label: 'Trace',
+        value: 'Inputs, parameters and artifacts are kept per version and link back to the source',
       },
-      trusted: {
-        title: 'Trusted',
-        desc: 'GPU scheduling, file deduplication, access control — production infrastructure for research computing.',
+      scheduling: {
+        label: 'Schedule',
+        value: 'CPU and GPU jobs share one queue and one scheduler',
       },
     },
-    capabilities: {
-      title: 'Full AIDD Pipeline Coverage',
-      subtitle: 'From target analysis to lead optimization, tools for every stage of the drug discovery pipeline.',
+    pipeline: {
+      title: 'Five stages, one chain',
+      desc: 'The output of each stage is the input of the next, and intermediate results are never overwritten.',
+      items: {
+        pocket: {
+          title: 'Pocket exploration',
+          desc: 'Start from the target structure, identify and compare candidate binding sites, and pick the starting point for design.',
+        },
+        candidates: {
+          title: 'Candidate generation',
+          desc: 'Generate new molecules around the chosen pocket, or screen an existing library to narrow the search space quickly.',
+        },
+        binding: {
+          title: 'Binding assessment',
+          desc: 'Predict binding poses and affinity in the pocket to decide which candidates are worth carrying forward.',
+        },
+        properties: {
+          title: 'Properties and developability',
+          desc: 'Evaluate potency, physicochemical properties and ADMET together to rule out molecules that will not progress.',
+        },
+        optimization: {
+          title: 'Lead optimization',
+          desc: 'Iterate on the design against multi-objective results and converge on a small set of lead compounds.',
+        },
+      },
     },
-    platform: {
-      title: 'Open Platform',
-      desc: 'Tools, images and runtimes are managed in one place, with task scheduling and result traceability closed inside the same platform.',
-      cta: 'Get Started',
+    foundation: {
+      title: 'Computable, and auditable',
+      desc: 'The foundation decides whether a result can be reproduced, reviewed and handed over.',
+      items: {
+        traceable: {
+          title: 'Reproducible',
+          desc: 'Every run is bound to its input versions, parameters and runtime, so a re-run gives the same result; artifacts gain versions instead of being overwritten.',
+        },
+        orchestrated: {
+          title: 'Composable',
+          desc: 'Chain tools into workflows with conditionals, loops and parallel execution, all sharing the same project data.',
+        },
+        governed: {
+          title: 'Governed',
+          desc: 'Access is isolated per project, GPU queues are scheduled centrally, duplicate files are deduplicated, and job state is visible end to end.',
+        },
+      },
     },
+    specs: {
+      title: 'Platform specifications',
+      desc: 'How it is delivered and how it is used.',
+      items: {
+        deployment: {
+          label: 'Deployment',
+          value: 'On-premise and offline, with frontend, backend and platform services on Kubernetes',
+        },
+        tooling: {
+          label: 'Tooling',
+          value: 'Tools, images and runtimes are registered centrally and invoked by version',
+        },
+        results: {
+          label: 'Results',
+          value: 'Artifacts keep versions and lineage; scheduling and traceability close inside the same platform',
+        },
+        access: {
+          label: 'Access',
+          value: 'Sign in from a browser — nothing to install locally',
+        },
+      },
+    },
+    closing: {
+      title: 'Start with one target and run your first pipeline',
+      desc: 'Sign in to create a project, submit jobs and read results. The tool catalog is open without signing in.',
+      primary: 'Sign in',
+      secondary: 'Browse the tool catalog',
+    },
+    // Canvas presets (workflow/canvas-presets.ts) still read the step copy from these keys
     workflow: {
-      title: 'Platform Functions',
-      subtitle: 'Connect the core AIDD steps from pocket identification to lead optimization',
       items: workflowSteps
     },
-    features: {
-      title: 'Platform Features',
-      subtitle: 'Professional, Efficient, User-friendly',
-      items: {
-        gpu: {
-          title: 'GPU Acceleration',
-          description: 'NVIDIA GPU accelerated computing for faster processing'
-        },
-        cloud: {
-          title: 'Cloud Processing',
-          description: 'No local installation required, access anywhere anytime'
-        },
-        api: {
-          title: 'API Integration',
-          description: 'Complete RESTful API for easy workflow integration'
-        },
-        security: {
-          title: 'Data Security',
-          description: 'Enterprise-grade encryption and privacy protection'
-        }
-      }
-    },
-    tools: {
-
-      title: 'Popular Tools',
-      subtitle: 'Most popular computational tools',
-      viewAll: 'View All Tools'
-    },
-    cta: {
-      title: 'Start Your Research Today',
-      description: 'Sign in to use the platform core features and begin your computational biology journey',
-      button: 'Sign In'
-    }
   },
 
   workflow: {
@@ -1001,6 +1032,7 @@ export default {
     loginSuccess: 'Login successful',
     logoutSuccess: 'Logout successful',
     loginRequired: 'Please login first',
+    backToWorkspace: 'Back to workspace',
     validation: {
       accountRequired: 'Please enter account',
       usernameRequired: 'Please enter username',

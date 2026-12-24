@@ -469,7 +469,9 @@ router.beforeEach(async (to, _from, next) => {
   document.title = buildDocumentTitle(translatedTitle)
 
   // 认证页面（已登录用户重定向到工作台）
-  if (to.meta.redirectAuthenticated && userStore.isLoggedIn) {
+  // 带 stay=1（点侧栏 logo）时放行：回到登录页但不退出登录。
+  const stayOnLogin = to.query.stay === '1'
+  if (to.meta.redirectAuthenticated && userStore.isLoggedIn && !stayOnLogin) {
     next('/workspace')
     return
   }
