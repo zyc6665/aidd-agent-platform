@@ -4,6 +4,8 @@
     <router-view v-if="isShellLess" />
     <!-- 所有其他页面：AppShell 侧边栏壳层 -->
     <AppShell v-else />
+    <!-- 无壳层页面没有侧栏，主题开关在这里补齐 -->
+    <ThemeToggle v-if="isShellLess" class="shell-less-theme-toggle" />
   </a-config-provider>
 </template>
 
@@ -14,6 +16,7 @@ import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import enUS from 'ant-design-vue/es/locale/en_US'
 import { theme } from 'ant-design-vue'
 import AppShell from '@/components/layout/AppShell.vue'
+import ThemeToggle from '@/components/common/ThemeToggle.vue'
 import { useAppStore, useUserStore } from '@/stores'
 
 const route = useRoute()
@@ -57,4 +60,12 @@ onMounted(async () => {
 <style lang="less">
 @import '@/assets/styles/global.less';
 @import '@/assets/styles/antd-override.less';
+
+// 无壳层页面的主题开关：固定右下角，避开首页报头导航与登录表单
+.shell-less-theme-toggle {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: @z-index-sticky;
+}
 </style>
