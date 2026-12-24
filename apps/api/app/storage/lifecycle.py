@@ -45,7 +45,7 @@
 * ``_uploads/`` 的 ``AbortIncompleteMultipartUpload(7)`` + ``Expiration(30)``；
 * 各业务前缀的 ``NoncurrentVersionExpiration``（仅当桶开启了版本化才有意义）。
 
-等甲方 MinIO 配好分层存储后，把 storage class 填进配置即可一并启用过渡规则。
+待 MinIO 配好分层存储后，把 storage class 填进配置即可一并启用过渡规则。
 """
 
 from __future__ import annotations

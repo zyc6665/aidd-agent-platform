@@ -46,7 +46,6 @@ apps/api/logs/
 .env
 apps/api/.env
 *.local
-/deploy/compose/.env.k100-test
 
 # OS / editor
 .DS_Store
